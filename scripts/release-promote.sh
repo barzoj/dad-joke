@@ -87,25 +87,38 @@ verify_ref_digest() {
   local inspect_cmd="${3:-default_inspect_manifest}"
   local max_attempts="${RELEASE_PROMOTE_MAX_ATTEMPTS:-10}"
   local sleep_s="${RELEASE_PROMOTE_RETRY_SLEEP:-2}"
-  local attempt json
+  local attempt json irc assert_err arc errf
 
+  errf="$(mktemp)"
   for attempt in $(seq 1 "${max_attempts}"); do
+    : >"${errf}"
     set +e
-    json="$("${inspect_cmd}" "${ref}" 2>/dev/null)"
-    local irc=$?
+    json="$("${inspect_cmd}" "${ref}" 2>"${errf}")"
+    irc=$?
     set -e
+    if [[ -s "${errf}" ]]; then
+      echo "inspect ${ref} stderr (attempt ${attempt}/${max_attempts}):" >&2
+      cat "${errf}" >&2
+    fi
     if [[ "${irc}" -eq 0 && -n "${json}" ]]; then
-      if printf '%s' "${json}" | assert_manifest_matches "${want_digest}"; then
-        echo "verified ${ref} -> ${want_digest} (attempt ${attempt})"
+      set +e
+      assert_err="$(printf '%s' "${json}" | assert_manifest_matches "${want_digest}" 2>&1)"
+      arc=$?
+      set -e
+      if [[ "${arc}" -eq 0 ]]; then
+        rm -f "${errf}"
+        echo "verified ${ref} -> ${want_digest} (attempt ${attempt}/${max_attempts})"
         return 0
       fi
+      echo "manifest check failed (attempt ${attempt}/${max_attempts}): ${assert_err}" >&2
     else
-      echo "inspect ${ref} failed (attempt ${attempt}/${max_attempts})" >&2
+      echo "inspect ${ref} failed (attempt ${attempt}/${max_attempts}, exit ${irc})" >&2
     fi
     if [[ "${attempt}" -lt "${max_attempts}" ]]; then
       sleep "${sleep_s}"
     fi
   done
+  rm -f "${errf}"
   echo "failed to verify ${ref} resolves to ${want_digest} with linux/amd64+linux/arm64" >&2
   # One final inspect for diagnostics (best-effort).
   "${inspect_cmd}" "${ref}" >&2 || true

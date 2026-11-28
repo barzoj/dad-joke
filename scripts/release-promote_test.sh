@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-test for scripts/release-promote.sh (bats-free).
-# Exercises manifest JSON digest/platform verification with recorded fixtures:
-# happy path, missing digest, mismatched digest, single-arch index.
+# Covers: digest extract; missing/mismatched digest; single-arch; retry-through-lag;
+# create-255-with-good-verify; create-255-with-bad-verify (mismatch + single-arch).
 #
 # Usage: ./scripts/release-promote_test.sh
 
@@ -267,6 +267,31 @@ run_promote_single_arch() {
 
 assert_fails_with "promote fails closed when platforms missing" "linux/arm64" \
   run_promote_single_arch
+
+# --- create exit 255 must NOT mask a bad verify (fail closed) ---
+fake_inspect_mismatch() {
+  cat "${TMP}/mismatched-digest.json"
+}
+
+run_promote_create_255_mismatch() {
+  RELEASE_PROMOTE_MAX_ATTEMPTS=1 RELEASE_PROMOTE_RETRY_SLEEP=0 \
+    promote_image "example.com/app" "v1.2.3" "${WANT_DIGEST}" fake_create_255 fake_inspect_mismatch
+}
+
+assert_fails_with "create-255-with-bad-verify (mismatched digest)" "failed to verify" \
+  run_promote_create_255_mismatch
+
+fake_inspect_single_arch() {
+  cat "${TMP}/single-arch.json"
+}
+
+run_promote_create_255_single_arch() {
+  RELEASE_PROMOTE_MAX_ATTEMPTS=1 RELEASE_PROMOTE_RETRY_SLEEP=0 \
+    promote_image "example.com/app" "v1.2.3" "${WANT_DIGEST}" fake_create_255 fake_inspect_single_arch
+}
+
+assert_fails_with "create-255-with-bad-verify (single-arch)" "failed to verify" \
+  run_promote_create_255_single_arch
 
 echo
 echo "release-promote_test: ${PASS} passed, ${FAIL} failed"
