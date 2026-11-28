@@ -22,9 +22,11 @@
 //	hello_ack   {type, protocol, interval_seconds, server_time}
 //	reject      {type, code, message}
 //	ping / pong {type}
-//	msg         {type:"msg", msg_type, payload}  // extension envelope (T-23+)
+//	msg         {type:"msg", msg_type, payload}  // extension envelope
 //
-// Unknown type values are ignored and counted; they never crash the peer.
+// Known msg_type values: "fg.sample" (foreground sample payload:
+// exe, path, pid, title, idle_s). Unknown type / msg_type values are ignored
+// and counted; they never crash the peer.
 //
 // # Transport
 //
@@ -32,7 +34,10 @@
 // FILE_FLAG_FIRST_PIPE_INSTANCE and PIPE_REJECT_REMOTE_CLIENTS. DACL allows
 // SYSTEM and the interactive session's user SID only. After ConnectNamedPipe
 // the service verifies GetNamedPipeClientProcessId and
-// GetNamedPipeClientSessionId against the child it launched.
+// GetNamedPipeClientSessionId against the child it launched. Pipes are
+// synchronous (no FILE_FLAG_OVERLAPPED); the session-agent client therefore
+// serializes all Read/Write on one goroutine (PeekNamedPipe before Read) so
+// foreground sampling never deadlocks against the reader.
 //
 // Non-Windows: in-memory net.Pipe fakes so protocol tests run on Linux.
 //
