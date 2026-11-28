@@ -3,6 +3,7 @@
 package sessionagent
 
 import (
+	"context"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 // (user-writable; no ProgramData / admin required for the session agent):
 //   - force_protocol  — integer protocol advertised in hello
 //   - oversize        — send an oversized frame header after hello
+//   - hold_reconnect  — block dial/reconnect while the marker exists
 // Supervisor still writes ProgramData\DadJoke\ipc-status.json / ipc-control.json
 // for drop commands and counters (admin E2E process).
 
@@ -40,6 +42,20 @@ func forcedProtocol() int {
 		return 0
 	}
 	return n
+}
+
+func e2eWaitReconnectGate(ctx context.Context) error {
+	marker := filepath.Join(e2eCmdDir(), "hold_reconnect")
+	for {
+		if _, err := os.Stat(marker); err != nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 func e2eAfterHello(c *ipc.Conn) error {

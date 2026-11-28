@@ -2,6 +2,7 @@ package sessionagent
 
 import (
 	"context"
+	"io"
 	"os"
 
 	"github.com/barzoj/dad-joke/internal/buildinfo"
@@ -34,6 +35,12 @@ func Run(ctx context.Context) error {
 		Protocol:     protocol,
 		Log:          func(string, ...any) {},
 		AfterHello:   e2eAfterHello,
+		Dial: func(ctx context.Context, sid uint32) (io.ReadWriteCloser, error) {
+			if err := e2eWaitReconnectGate(ctx); err != nil {
+				return nil, err
+			}
+			return ipc.DefaultDial(ctx, sid)
+		},
 	})
 	return client.Run(ctx)
 }

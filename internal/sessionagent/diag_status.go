@@ -20,8 +20,9 @@ const StatusFile = "ipc-status.json"
 const ControlFile = "ipc-control.json"
 
 type ipcStatusFile struct {
-	Connected map[string]bool `json:"connected"`
-	Stats     ipc.Snapshot    `json:"stats"`
+	Connected map[string]bool   `json:"connected"`
+	PipeSDDL  map[string]string `json:"pipe_sddl"`
+	Stats     ipc.Snapshot      `json:"stats"`
 }
 
 func (s *Supervisor) runDiagLoop(ctx context.Context) {
@@ -44,15 +45,24 @@ func (s *Supervisor) runDiagLoop(ctx context.Context) {
 func (s *Supervisor) writeStatus(path string) {
 	s.mu.Lock()
 	connected := make(map[string]bool, len(s.children))
+	pipeSDDL := make(map[string]string, len(s.children))
 	for id, t := range s.children {
-		if t != nil && t.ipcServer != nil && t.ipcServer.Connected() {
-			connected[itoa(id)] = true
+		if t == nil || t.ipcServer == nil {
+			continue
+		}
+		key := itoa(id)
+		if t.ipcServer.Connected() {
+			connected[key] = true
+		}
+		if sddl := t.ipcServer.PipeSDDL(); sddl != "" {
+			pipeSDDL[key] = sddl
 		}
 	}
 	stats := s.IPCStats
 	s.mu.Unlock()
 	body, err := json.Marshal(ipcStatusFile{
 		Connected: connected,
+		PipeSDDL:  pipeSDDL,
 		Stats:     stats.Snap(),
 	})
 	if err != nil {

@@ -26,10 +26,11 @@ type SessionServer struct {
 	Stats           *Stats
 	HelloTimeout    time.Duration
 
-	mu         sync.Mutex
-	connected  bool
-	connGen    uint64
-	cancelConn context.CancelFunc
+	mu           sync.Mutex
+	connected    bool
+	connGen      uint64
+	cancelConn   context.CancelFunc
+	lastPipeSDDL string
 }
 
 // Connected reports whether a post-handshake connection is active.
@@ -37,6 +38,14 @@ func (s *SessionServer) Connected() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.connected
+}
+
+// PipeSDDL returns the last effective named-pipe SDDL captured at CreateNamedPipe
+// (e2ediag Windows builds). Empty when unavailable.
+func (s *SessionServer) PipeSDDL() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastPipeSDDL
 }
 
 // SetExpectedPID updates the PID accepted after ConnectNamedPipe (after launch).
@@ -126,6 +135,11 @@ func (s *SessionServer) oneConnection(ctx context.Context) error {
 		return fmt.Errorf("listen: %w", err)
 	}
 	defer func() { _ = acc.Close() }()
+	if sddl := acceptorSDDL(acc); sddl != "" {
+		s.mu.Lock()
+		s.lastPipeSDDL = sddl
+		s.mu.Unlock()
+	}
 
 	stream, client, err := acc.Accept(ctx)
 	if err != nil {

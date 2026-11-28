@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/barzoj/dad-joke/internal/ipc"
 	"golang.org/x/sys/windows"
@@ -22,8 +21,9 @@ const (
 )
 
 type ipcStatus struct {
-	Connected map[string]bool `json:"connected"`
-	Stats     ipc.Snapshot    `json:"stats"`
+	Connected map[string]bool   `json:"connected"`
+	PipeSDDL  map[string]string `json:"pipe_sddl"`
+	Stats     ipc.Snapshot      `json:"stats"`
 }
 
 func ipcCmdDir(t *testing.T) string {
@@ -43,6 +43,18 @@ func writeForceProtocol(t *testing.T, n int) {
 		return
 	}
 	if err := os.WriteFile(path, []byte(fmt.Sprintf("%d\n", n)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setHoldReconnect(t *testing.T, hold bool) {
+	t.Helper()
+	path := filepath.Join(ipcCmdDir(t), "hold_reconnect")
+	if !hold {
+		_ = os.Remove(path)
+		return
+	}
+	if err := os.WriteFile(path, []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -81,17 +93,25 @@ func TestT22_VersionedIPC(t *testing.T) {
 
 	sessionID := firstConnectedSession(t, status)
 	pipeName := ipc.PipeName(sessionID)
-	assertPipeACL(t, pipeName, pid)
+	assertPipeACLFromStatus(t, sessionID, pid)
 
-	// Spoof: same user, different PID — open pipe and send hello; must be refused.
+	// Spoof: hold agent reconnect, drop, open as wrong PID — must be refused.
 	refusedBefore := readIPCStatus(t).Stats.RefusedClient
+	setHoldReconnect(t, true)
+	t.Cleanup(func() { setHoldReconnect(t, false) })
+	writeIPCControl(t, map[string]any{"action": "drop"})
+	waitIPCStat(t, func(s ipcStatus) bool {
+		return !anyConnected(s)
+	}, 15*time.Second, "disconnected before spoof")
 	spoofHello(t, pipeName, sessionID, uint32(pid+100000))
 	waitIPCStat(t, func(s ipcStatus) bool {
 		return s.Stats.RefusedClient > refusedBefore
 	}, 15*time.Second, "refused_client")
+	setHoldReconnect(t, false)
+	waitIPCConnected(t, 45*time.Second)
 
 	// Drop/reconnect: PID unchanged.
-	pidBefore := pid
+	pidBefore := waitSessionAgent(t, 15*time.Second)
 	writeIPCControl(t, map[string]any{"action": "drop"})
 	waitIPCStat(t, func(s ipcStatus) bool {
 		return !anyConnected(s)
@@ -154,15 +174,22 @@ func TestT22_VersionedIPC(t *testing.T) {
 	_ = waitSessionAgentNot(t, newPID, 45*time.Second)
 	waitIPCConnected(t, 45*time.Second)
 
-	// ACL: different standard user cannot open the pipe.
+	// ACL: different standard user cannot open the pipe (listen window with hold).
 	user, pass := createStandardUser(t, "djipc")
+	setHoldReconnect(t, true)
+	writeIPCControl(t, map[string]any{"action": "drop"})
+	waitIPCStat(t, func(s ipcStatus) bool {
+		return !anyConnected(s)
+	}, 15*time.Second, "disconnected before other-user ACL")
 	err = attemptOpenPipeAs(user, pass, pipeName)
+	setHoldReconnect(t, false)
 	if err == nil {
 		t.Fatal("other user opened pipe")
 	}
 	if !isAccessDeniedErr(err) {
 		t.Fatalf("other user pipe open: %v (want access denied)", err)
 	}
+	waitIPCConnected(t, 45*time.Second)
 
 	// No secrets on session agent.
 	cmdLine := sessionAgentCommandLine(t, waitSessionAgent(t, 10*time.Second))
@@ -205,14 +232,17 @@ func readIPCStatus(t *testing.T) ipcStatus {
 	t.Helper()
 	raw, err := os.ReadFile(ipcStatusPath)
 	if err != nil {
-		return ipcStatus{Connected: map[string]bool{}}
+		return ipcStatus{Connected: map[string]bool{}, PipeSDDL: map[string]string{}}
 	}
 	var st ipcStatus
 	if err := json.Unmarshal(raw, &st); err != nil {
-		return ipcStatus{Connected: map[string]bool{}}
+		return ipcStatus{Connected: map[string]bool{}, PipeSDDL: map[string]string{}}
 	}
 	if st.Connected == nil {
 		st.Connected = map[string]bool{}
+	}
+	if st.PipeSDDL == nil {
+		st.PipeSDDL = map[string]string{}
 	}
 	return st
 }
@@ -273,12 +303,10 @@ func spoofHello(t *testing.T, pipeName string, sessionID, fakePID uint32) {
 		if err == nil {
 			break
 		}
-		// Pipe may not be listening while a connection is active — drop and retry.
-		writeIPCControl(t, map[string]any{"action": "drop"})
 		if time.Now().After(deadline) {
 			t.Fatalf("spoof CreateFile(%s) after retries: %v", pipeName, err)
 		}
-		time.Sleep(300 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
 	f := os.NewFile(uintptr(h), pipeName)
 	defer func() { _ = f.Close() }()
@@ -293,57 +321,28 @@ func spoofHello(t *testing.T, pipeName string, sessionID, fakePID uint32) {
 	time.Sleep(200 * time.Millisecond)
 }
 
-func assertPipeACL(t *testing.T, pipeName string, sessionAgentPID int) {
+func assertPipeACLFromStatus(t *testing.T, sessionID uint32, sessionAgentPID int) {
 	t.Helper()
-	// GetNamedSecurityInfo on a connected single-instance pipe fails with
-	// ERROR_PIPE_BUSY. Drop the agent so the service recreates a listening
-	// instance, then open with READ_CONTROL and query the handle SD.
-	path, err := windows.UTF16PtrFromString(pipeName)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var (
-		h       windows.Handle
-		lastErr error
-		sd      *windows.SECURITY_DESCRIPTOR
-	)
-	deadline := time.Now().Add(30 * time.Second)
+	key := fmt.Sprintf("%d", sessionID)
+	var sddl string
+	deadline := time.Now().Add(15 * time.Second)
 	for {
-		writeIPCControl(t, map[string]any{"action": "drop"})
-		waitIPCStat(t, func(s ipcStatus) bool {
-			return !anyConnected(s)
-		}, 10*time.Second, "drop before pipe ACL probe")
-
-		_ = waitNamedPipe(pipeName, 2000)
-		h, lastErr = windows.CreateFile(
-			path,
-			windows.READ_CONTROL,
-			0,
-			nil,
-			windows.OPEN_EXISTING,
-			windows.FILE_ATTRIBUTE_NORMAL,
-			0,
-		)
-		if lastErr == nil {
-			sd, err = windows.GetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION)
-			if err != nil {
-				sd, err = windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-			}
-			_ = windows.CloseHandle(h)
-			if err == nil {
-				break
-			}
-			lastErr = err
+		st := readIPCStatus(t)
+		if v := st.PipeSDDL[key]; v != "" {
+			sddl = v
+			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("pipe ACL open/query %s: %v", pipeName, lastErr)
+			t.Fatalf("pipe_sddl missing for session %s; status=%+v", key, st)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 
-	sddl := sd.String()
 	up := strings.ToUpper(sddl)
+	// Protected DACL shows as D:P... in SDDL (possibly after O:/G: prefixes).
+	if !strings.Contains(up, "D:P") {
+		t.Fatalf("pipe ACL not protected (want D:P): %s", sddl)
+	}
 	if !strings.Contains(up, "SY") {
 		t.Fatalf("pipe ACL missing SYSTEM: %s", sddl)
 	}
@@ -357,28 +356,13 @@ func assertPipeACL(t *testing.T, pipeName string, sessionAgentPID int) {
 	if err != nil {
 		t.Fatalf("session agent SID: %v", err)
 	}
-	if owner != "" && !strings.Contains(strings.ToUpper(sddl), strings.ToUpper(owner)) {
+	if owner == "" {
+		t.Fatal("empty session agent SID")
+	}
+	if !strings.Contains(strings.ToUpper(sddl), strings.ToUpper(owner)) {
 		t.Fatalf("pipe ACL missing session user SID %s: %s", owner, sddl)
 	}
-
-	// Probe consumed the listen instance (refused as wrong PID); agent must reconnect.
-	waitIPCConnected(t, 45*time.Second)
 }
-
-// waitNamedPipe wraps WaitNamedPipeW (not exported by x/sys).
-func waitNamedPipe(name string, timeoutMs uint32) error {
-	p, err := windows.UTF16PtrFromString(name)
-	if err != nil {
-		return err
-	}
-	r1, _, e1 := procWaitNamedPipeW.Call(uintptr(unsafe.Pointer(p)), uintptr(timeoutMs))
-	if r1 == 0 {
-		return e1
-	}
-	return nil
-}
-
-var procWaitNamedPipeW = windows.NewLazySystemDLL("kernel32.dll").NewProc("WaitNamedPipeW")
 
 func processOwnerSID(pid uint32) (string, error) {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_INFORMATION, false, pid)

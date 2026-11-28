@@ -73,3 +73,12 @@ type Acceptor interface {
 	// Name is the pipe / endpoint name (diagnostics).
 	Name() string
 }
+
+// acceptorSDDL returns a pipe SDDL when the acceptor exposes one (Windows e2ediag).
+func acceptorSDDL(acc Acceptor) string {
+	type withSDDL interface{ SDDL() string }
+	if a, ok := acc.(withSDDL); ok {
+		return a.SDDL()
+	}
+	return ""
+}

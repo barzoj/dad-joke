@@ -52,7 +52,12 @@ func ListenWindows(_ context.Context, sessionID uint32, userSID string) (Accepto
 	if err != nil {
 		return nil, fmt.Errorf("ipc: CreateNamedPipe(%s): %w", name, err)
 	}
-	return &winAcceptor{handle: h, name: name, sessionID: sessionID}, nil
+	return &winAcceptor{
+		handle:    h,
+		name:      name,
+		sessionID: sessionID,
+		sddl:      capturePipeSDDL(h),
+	}, nil
 }
 
 func pipeSecurityAttributes(userSID string) (*windows.SecurityAttributes, error) {
@@ -78,11 +83,15 @@ type winAcceptor struct {
 	handle    windows.Handle
 	name      string
 	sessionID uint32
+	sddl      string
 	mu        sync.Mutex
 	closed    bool
 }
 
 func (a *winAcceptor) Name() string { return a.name }
+
+// SDDL returns the effective pipe ACL captured from the server handle at create.
+func (a *winAcceptor) SDDL() string { return a.sddl }
 
 func (a *winAcceptor) Close() error {
 	a.mu.Lock()
