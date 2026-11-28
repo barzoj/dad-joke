@@ -158,6 +158,14 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 					},
 					Options: options.Index().SetName("idx_facts_tenant_machine_ts_server"),
 				},
+				{
+					Keys: bson.D{
+						{Key: "tenant_id", Value: 1},
+						{Key: "machine_id", Value: 1},
+						{Key: "ts", Value: 1},
+					},
+					Options: options.Index().SetName("idx_facts_tenant_machine_ts"),
+				},
 				// TTL index is created/reconciled separately (CreateMany cannot
 				// change expireAfterSeconds on an existing index).
 			},

@@ -112,14 +112,17 @@ const (
 
 // Fact ingest hard limits (mirrored in api/common/facts.tsp).
 const (
-	FactBatchMaxCount         = 500
-	FactBatchMaxBytes         = 256 * 1024
-	FactDurMaxSeconds         = 300
-	FactTitleMaxLen           = 256 // characters/runes, not bytes
-	FactRetentionDaysDefault  = 30
-	FactRetentionDaysMin      = 1
-	FactRetentionDaysMax      = 365
-	FactTTLSeconds            = FactRetentionDaysDefault * 24 * 60 * 60 // default 30 days
+	FactBatchMaxCount        = 500
+	FactBatchMaxBytes        = 256 * 1024
+	FactDurMaxSeconds        = 300
+	FactTitleMaxLen          = 256 // characters/runes, not bytes
+	FactRetentionDaysDefault = 30
+	FactRetentionDaysMin     = 1
+	FactRetentionDaysMax     = 365
+	FactTTLSeconds           = FactRetentionDaysDefault * 24 * 60 * 60 // default 30 days
+	FactListDefaultLimit     = 50
+	FactListMinLimit         = 1
+	FactListMaxLimit         = 100
 )
 
 // FactTTLSecondsFor returns expireAfterSeconds for the given retention days.
@@ -165,7 +168,31 @@ type EventStore interface {
 	List(ctx context.Context, q EventQuery) (EventPage, error)
 }
 
-// FactStore persists append-only agent facts. Insert only — no update/delete.
+// FactQuery filters control-plane fact reads.
+// Results are ordered by ts ascending, then id ascending (tie-breaker).
+// Cursor resumes strictly after the encoded (ts, id) pair.
+// From/To bound agent-reported ts (from inclusive, to exclusive).
+// MinTSServer, when set, excludes facts whose ts_server is strictly before it
+// (retention floor).
+type FactQuery struct {
+	TenantID    string
+	MachineID   string
+	Kind        string
+	From        time.Time
+	To          time.Time
+	MinTSServer *time.Time
+	Limit       int
+	Cursor      string // opaque; empty = start
+}
+
+// FactPage is a deterministic page of facts plus an optional next cursor.
+type FactPage struct {
+	Facts      []Fact
+	NextCursor string // empty when no further results
+}
+
+// FactStore persists append-only agent facts. Insert only — no update/delete
+// from application code (TTL may expire rows).
 //
 // InsertBatch semantics:
 //   - Callers must validate the batch before calling.
@@ -174,6 +201,7 @@ type EventStore interface {
 //   - Returns the number of newly inserted rows.
 type FactStore interface {
 	InsertBatch(ctx context.Context, facts []Fact) (inserted int, err error)
+	List(ctx context.Context, q FactQuery) (FactPage, error)
 }
 
 // UsageStore maintains per-machine local-day × bucket aggregates.

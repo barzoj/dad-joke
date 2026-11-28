@@ -377,6 +377,44 @@ func (s controlStub) GetMachineUsage(_ context.Context, req controlapi.GetMachin
 	}, nil
 }
 
+func (s controlStub) ListMachineFacts(_ context.Context, req controlapi.ListMachineFactsRequestObject) (controlapi.ListMachineFactsResponseObject, error) {
+	switch s.mode {
+	case "unauthorized":
+		return controlapi.ListMachineFacts401JSONResponse{
+			Code: "unauthorized", Message: "missing or invalid control token", RequestId: "req-facts-401",
+		}, nil
+	case "rate_limited":
+		return controlapi.ListMachineFacts429JSONResponse{
+			Body: controlapi.ErrorResponse{
+				Code: "rate_limited", Message: "too many fact reads", RequestId: "req-facts-429",
+			},
+			Headers: controlapi.ListMachineFacts429ResponseHeaders{RetryAfter: "20"},
+		}, nil
+	case "not_found":
+		return controlapi.ListMachineFacts404JSONResponse{
+			Code: "not_found", Message: "machine not found", RequestId: "req-facts-404",
+		}, nil
+	}
+	title := "экран 🎮"
+	exe := controlapi.DadJokeCommonExeName("msedge.exe")
+	idle := int32(0)
+	pid := int32(42)
+	return controlapi.ListMachineFacts200JSONResponse{
+		Facts: []controlapi.MachineFact{
+			{
+				Ts:     req.Params.From,
+				Kind:   controlapi.FgSample,
+				Plugin: "sensor",
+				DurS:   60,
+				Exe:    &exe,
+				Pid:    &pid,
+				Title:  &title,
+				IdleS:  &idle,
+			},
+		},
+	}, nil
+}
+
 func (s controlStub) ListMachineJobs(_ context.Context, req controlapi.ListMachineJobsRequestObject) (controlapi.ListMachineJobsResponseObject, error) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	return controlapi.ListMachineJobs200JSONResponse{

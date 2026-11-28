@@ -225,6 +225,20 @@ func factToDoc(f *store.Fact) factDoc {
 	}
 }
 
+func factFromDoc(d factDoc) *store.Fact {
+	data := json.RawMessage(nil)
+	if d.Data != nil {
+		data = append(json.RawMessage(nil), d.Data...)
+	}
+	return &store.Fact{
+		ID: d.ID, TenantID: d.TenantID, MachineID: d.MachineID,
+		StreamID: d.StreamID, Seq: d.Seq, Idx: d.Idx,
+		TS: d.TS.UTC(), TSServer: d.TSServer.UTC(),
+		Kind: d.Kind, Plugin: d.Plugin, UserSID: d.UserSID,
+		DurS: d.DurS, Data: data, TimeZone: d.TimeZone, SentAt: d.SentAt.UTC(),
+	}
+}
+
 type usageDailyDoc struct {
 	ID        string           `bson:"_id"`
 	TenantID  string           `bson:"tenant_id"`

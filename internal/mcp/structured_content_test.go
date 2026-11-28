@@ -16,7 +16,7 @@ import (
 )
 
 // TestMCP_StructuredContentWireObject asserts the MCP CallToolResult contract on
-// the raw JSON-RPC wire for all eight tools: every successful call MUST include
+// the raw JSON-RPC wire for all tools: every successful call MUST include
 // a JSON-object structuredContent; content[0].text matches; empty lists are [].
 func TestMCP_StructuredContentWireObject(t *testing.T) {
 	t.Parallel()
@@ -125,6 +125,19 @@ func TestMCP_StructuredContentWireObject(t *testing.T) {
 		t.Fatalf("list_events events must be array, got %T %v", eventsObj["events"], eventsObj)
 	}
 
+	from := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+	to := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	facts := callToolWire(t, mcpURL, pat, 22, "list_facts", map[string]any{
+		"machine_id": machineID,
+		"from":       from,
+		"to":         to,
+	})
+	assertWireObjectResult(t, facts, false)
+	factsObj := wirePayloadObject(t, facts)
+	if _, ok := factsObj["facts"].([]any); !ok {
+		t.Fatalf("list_facts facts must be array, got %T %v", factsObj["facts"], factsObj)
+	}
+
 	listedTokens := callToolWire(t, mcpURL, pat, 20, "manage_agent_tokens", map[string]any{
 		"action": "list",
 	})
@@ -173,6 +186,20 @@ func TestMCP_StructuredContentWireObject(t *testing.T) {
 		"machine_id": "not-a-uuid",
 	})
 	assertWireObjectResult(t, errEvents, true)
+
+	errFacts := callToolWire(t, mcpURL, pat, 37, "list_facts", map[string]any{
+		"machine_id": "not-a-uuid",
+		"from":       from,
+		"to":         to,
+	})
+	assertWireObjectResult(t, errFacts, true)
+
+	errFactsArgs := callToolWire(t, mcpURL, pat, 38, "list_facts", map[string]any{
+		"machine_id": machineID,
+		"from":       "not-rfc3339",
+		"to":         to,
+	})
+	assertWireObjectResult(t, errFactsArgs, true)
 
 	errRevoke := callToolWire(t, mcpURL, pat, 36, "manage_agent_tokens", map[string]any{
 		"action": "revoke", "id": uuid.NewString(),

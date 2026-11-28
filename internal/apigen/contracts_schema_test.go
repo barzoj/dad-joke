@@ -118,6 +118,12 @@ func TestOpenAPI_SeparateSecuritySchemes(t *testing.T) {
 	if !strings.Contains(controlText, "MachineUsage:") || !strings.Contains(controlText, "AppUsage:") {
 		t.Fatal("control OpenAPI missing MachineUsage / AppUsage schemas")
 	}
+	if !strings.Contains(controlText, "/v1/machines/{machine_id}/facts:") {
+		t.Fatal("control OpenAPI missing /v1/machines/{machine_id}/facts")
+	}
+	if !strings.Contains(controlText, "FactListResponse:") || !strings.Contains(controlText, "MachineFact:") {
+		t.Fatal("control OpenAPI missing FactListResponse / MachineFact schemas")
+	}
 }
 
 func TestOpenAPI_FactsAndUsageContractShapes(t *testing.T) {
@@ -236,6 +242,27 @@ func TestOpenAPI_FactsAndUsageContractShapes(t *testing.T) {
 		if !strings.Contains(appUsage, "- "+req) {
 			t.Fatalf("AppUsage required missing %q", req)
 		}
+	}
+
+	factsListPath := pathBlock(t, controlText, "/v1/machines/{machine_id}/facts")
+	for _, q := range []string{"name: from", "name: to"} {
+		if !strings.Contains(factsListPath, q) {
+			t.Fatalf("facts list missing query %s", q)
+		}
+	}
+	for _, code := range []string{"'200'", "'400'", "'401'", "'404'", "'429'", "'503'"} {
+		if !strings.Contains(factsListPath, code+":") {
+			t.Fatalf("facts list missing response %s", code)
+		}
+	}
+	machineFact := schemaBlock(t, controlText, "MachineFact")
+	for _, req := range []string{"ts", "kind", "plugin", "dur_s"} {
+		if !strings.Contains(machineFact, "- "+req) {
+			t.Fatalf("MachineFact required missing %q", req)
+		}
+	}
+	if !strings.Contains(machineFact, "title:") {
+		t.Fatal("MachineFact missing title")
 	}
 }
 

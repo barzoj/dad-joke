@@ -587,6 +587,45 @@ interface Machines {
     @header contentType: "application/json";
     @body body: MachineUsage;
   } | MachineUsageErrors;
+
+  /**
+   * List raw facts for a machine over a time range (tenant-scoped).
+   * Ordered by `ts` ascending with fact `id` as tie-breaker (same direction
+   * as `listEvents`). `from` and `to` are required RFC 3339 (`from` inclusive,
+   * `to` exclusive); missing/invalid or `from >= to` → `400`. Optional exact
+   * `kind` filter (unknown kind → empty page). `limit` 1..100 (default 50);
+   * invalid limit or cursor → `400`. Unknown / cross-tenant machine → `404`.
+   * Facts older than retention are omitted.
+   */
+  @get
+  @route("{machine_id}/facts")
+  @operationId("listMachineFacts")
+  op listFacts(
+    /** Machine id (UUIDv4). */
+    @path @format("uuid") machine_id: string,
+
+    /** Inclusive lower bound on fact `ts` (RFC 3339). Required. */
+    @query from: utcDateTime,
+
+    /** Exclusive upper bound on fact `ts` (RFC 3339). Required. */
+    @query to: utcDateTime,
+
+    /** Optional fact kind filter (exact match, e.g. `fg.sample`). */
+    @query kind?: string,
+
+    /**
+     * Page size (1..100). Default 50 when omitted.
+     * Values outside the range → `400`.
+     */
+    @query @minValue(1) @maxValue(100) limit?: int32,
+
+    /** Opaque cursor from a previous `next_cursor` (resume after that fact). */
+    @query cursor?: string
+  ): {
+    @statusCode _: 200;
+    @header contentType: "application/json";
+    @body body: FactListResponse;
+  } | MachineUsageErrors;
 }
 
 /** Documented failure statuses for ControlAPI machine usage. */

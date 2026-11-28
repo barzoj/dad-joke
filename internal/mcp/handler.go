@@ -30,7 +30,7 @@ type Server struct {
 }
 
 // New builds a Streamable HTTP MCP handler that authorizes every request and
-// exposes exactly eight ControlAPI-backed tools.
+// exposes the ControlAPI-backed tools registered in ToolNames.
 func New(cfg Config) (*Server, error) {
 	if cfg.Client == nil {
 		return nil, fmt.Errorf("mcp: Client is required")

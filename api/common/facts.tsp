@@ -35,6 +35,16 @@ using TypeSpec.Http;
  * - `date` is a required calendar day (`YYYY-MM-DD`); there is no `tz`
  *   query parameter (zone comes from ingested facts/heartbeats).
  * - Response lists per-app totals for that machine-local day.
+ *
+ * ControlAPI fact listing (`GET /v1/machines/{machine_id}/facts`):
+ * - Required `from` (inclusive) and `to` (exclusive) as RFC 3339; missing or
+ *   invalid → `400`; `from >= to` → `400`.
+ * - Ordered by `ts` ascending with fact `id` as tie-breaker (same direction
+ *   as event listing). Opaque cursor resumes strictly after the last row.
+ * - Optional exact `kind` filter (unknown kind → empty page, not an error).
+ * - `limit` 1..100 (default 50); out of range → `400`.
+ * - Tenant-scoped; unknown / cross-tenant machine → `404`.
+ * - Facts older than retention (`ts_server`) are not returned.
  */
 namespace DadJoke.Common;
 
@@ -241,4 +251,98 @@ model MachineUsage {
 
   /** Per-app totals for the day (empty list when none). */
   apps: AppUsage[];
+}
+
+/** Default page size for ControlAPI fact listing. */
+const FactListDefaultLimit = 50;
+
+/** Minimum allowed `limit` for ControlAPI fact listing. */
+const FactListMinLimit = 1;
+
+/** Maximum allowed `limit` for ControlAPI fact listing. */
+const FactListMaxLimit = 100;
+
+/**
+ * One stored fact returned by ControlAPI listing.
+ * Kind-specific payload fields are flattened (same optional members as FactData)
+ * so parents can read titles without nesting.
+ */
+@friendlyName("MachineFact")
+model MachineFact {
+  /** Fact wall-clock time (RFC 3339 UTC) as reported by the agent. */
+  ts: utcDateTime;
+
+  /** Fact kind discriminator. */
+  kind: FactKind;
+
+  /** Plugin / collector id that produced this fact. */
+  plugin: string;
+
+  /** Optional Windows user SID. */
+  user_sid?: string;
+
+  /** Duration this sample covers in seconds. */
+  @minValue(0)
+  @maxValue(FactDurMaxSeconds)
+  dur_s: int32;
+
+  /** Session identity (`session.state` / markers). */
+  session_id?: string;
+
+  /** Windows username (`session.state`). */
+  username?: string;
+
+  /** Session state (`session.state`). */
+  state?: FactSessionState;
+
+  /** Process image names (`proc.sample`). */
+  @maxItems(200)
+  exes?: ExeName[];
+
+  /** Foreground executable name (`fg.sample`). */
+  exe?: ExeName;
+
+  /** Full path of the foreground executable (`fg.sample`). */
+  @maxLength(1024)
+  path?: string;
+
+  /** Process id (`fg.sample`). */
+  @minValue(0)
+  pid?: int32;
+
+  /**
+   * Foreground window title (`fg.sample`), exactly as stored
+   * (≤ FactTitleMaxLen runes; may be empty).
+   */
+  @maxLength(FactTitleMaxLen)
+  title?: string;
+
+  /** Seconds the user has been idle (`fg.sample`). */
+  @minValue(0)
+  idle_s?: int32;
+
+  /** Count of dropped fact batches (`queue.dropped`). */
+  @minValue(0)
+  dropped_batches?: int32;
+
+  /** Bytes dropped from the local fact queue (`queue.dropped`). */
+  @minValue(0)
+  dropped_bytes?: int64;
+}
+
+/**
+ * ControlAPI paginated fact list response.
+ * Ordered by `ts` ascending with fact `id` as tie-breaker (same direction as
+ * event listing).
+ */
+@friendlyName("FactListResponse")
+model FactListResponse {
+  /** Facts matching the query (empty list when none). */
+  facts: MachineFact[];
+
+  /**
+   * Opaque cursor for the next page. Omitted / null when there are no further results.
+   * Pass as `cursor` on the subsequent list request.
+   */
+  next_cursor?: string | null;
 }

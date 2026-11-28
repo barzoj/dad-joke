@@ -23,9 +23,10 @@ type ControlAPI struct {
 	Clock  func() time.Time
 	Online time.Duration // machine considered online if last_seen within this window
 
-	AllowSignup   bool               // when false, Register returns 403
-	CookieSecure  bool               // Secure flag on session cookies (default true)
-	LoginFailures *ratelimit.Limiter // per-IP and per-email failed logins
+	AllowSignup        bool               // when false, Register returns 403
+	CookieSecure       bool               // Secure flag on session cookies (default true)
+	LoginFailures      *ratelimit.Limiter // per-IP and per-email failed logins
+	FactsRetentionDays int                // 1..365; 0 → store.FactRetentionDaysDefault
 }
 
 func (c *ControlAPI) now() time.Time {
@@ -33,6 +34,13 @@ func (c *ControlAPI) now() time.Time {
 		return c.Clock().UTC()
 	}
 	return time.Now().UTC()
+}
+
+func (c *ControlAPI) factsRetentionDays() int {
+	if c != nil && c.FactsRetentionDays >= store.FactRetentionDaysMin && c.FactsRetentionDays <= store.FactRetentionDaysMax {
+		return c.FactsRetentionDays
+	}
+	return store.FactRetentionDaysDefault
 }
 
 func (c *ControlAPI) onlineWindow() time.Duration {

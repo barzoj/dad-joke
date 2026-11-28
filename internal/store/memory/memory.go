@@ -800,6 +800,67 @@ func (f factStore) InsertBatch(_ context.Context, facts []store.Fact) (int, erro
 	return inserted, nil
 }
 
+func (f factStore) List(_ context.Context, q store.FactQuery) (store.FactPage, error) {
+	if q.TenantID == "" || q.MachineID == "" {
+		return store.FactPage{}, store.ErrInvalid
+	}
+	if q.From.IsZero() || q.To.IsZero() || !q.From.Before(q.To) {
+		return store.FactPage{}, store.ErrInvalid
+	}
+
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+
+	var cursorTS time.Time
+	var cursorID string
+	if q.Cursor != "" {
+		ts, id, err := store.DecodeFactCursor(q.Cursor)
+		if err != nil {
+			return store.FactPage{}, err
+		}
+		cursorTS, cursorID = ts, id
+	}
+
+	out := make([]store.Fact, 0)
+	for _, ft := range f.s.facts {
+		if ft.TenantID != q.TenantID || ft.MachineID != q.MachineID {
+			continue
+		}
+		if q.Kind != "" && ft.Kind != q.Kind {
+			continue
+		}
+		if ft.TS.Before(q.From) || !ft.TS.Before(q.To) {
+			continue
+		}
+		if q.MinTSServer != nil && ft.TSServer.Before(*q.MinTSServer) {
+			continue
+		}
+		if q.Cursor != "" && !store.FactAfterCursor(ft, cursorTS, cursorID) {
+			continue
+		}
+		cp := ft
+		if ft.Data != nil {
+			cp.Data = append(json.RawMessage(nil), ft.Data...)
+		}
+		out = append(out, cp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return store.CompareFacts(out[i], out[j]) < 0
+	})
+
+	limit := q.Limit
+	if limit <= 0 {
+		limit = store.FactListDefaultLimit
+	}
+	page := store.FactPage{Facts: out}
+	if len(out) > limit {
+		last := out[limit-1]
+		page.Facts = out[:limit]
+		page.NextCursor = store.EncodeFactCursor(last.TS, last.ID)
+	}
+	return page, nil
+}
+
 // FactCount returns the number of stored facts (test helper).
 func (s *Store) FactCount() int {
 	s.mu.Lock()

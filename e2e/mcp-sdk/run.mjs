@@ -99,6 +99,7 @@ async function main() {
       "run_script",
       "get_job",
       "list_events",
+      "list_facts",
       "get_usage",
       "manage_agent_tokens",
     ];
@@ -211,6 +212,18 @@ async function main() {
     assertArrayField(payload, "apps", 0);
     if (!Array.isArray(payload.apps)) fail("get_usage apps must be array");
     console.log("get_usage empty-day ok");
+
+    const from = new Date(Date.now() - 3600_000).toISOString();
+    const to = new Date(Date.now() + 3600_000).toISOString();
+    res = await callTool(client, "list_facts", {
+      machine_id: machineID,
+      from,
+      to,
+    });
+    payload = structuredPayload(res);
+    assertArrayField(payload, "facts", 0);
+    if (!Array.isArray(payload.facts)) fail("list_facts facts must be array");
+    console.log("list_facts empty-range ok");
 
     res = await callTool(client, "manage_agent_tokens", { action: "revoke", id: tokID });
     payload = structuredPayload(res);

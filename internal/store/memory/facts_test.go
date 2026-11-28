@@ -173,3 +173,60 @@ func TestUsage_TenantIsolationAndEmpty(t *testing.T) {
 		t.Fatalf("sorted=%v", rows)
 	}
 }
+
+func TestFactStore_ListRangeCursorKindRetention(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	ctx := context.Background()
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	same := now.Add(-time.Minute)
+	facts := []store.Fact{
+		{TenantID: "t", MachineID: "m", StreamID: "s", Seq: 1, Idx: 0, ID: "a", TS: same, TSServer: same, Kind: "fg.sample", Plugin: "p", DurS: 1, Data: []byte(`{"title":"1"}`)},
+		{TenantID: "t", MachineID: "m", StreamID: "s", Seq: 2, Idx: 0, ID: "b", TS: same, TSServer: same, Kind: "fg.sample", Plugin: "p", DurS: 1, Data: []byte(`{"title":"2"}`)},
+		{TenantID: "t", MachineID: "m", StreamID: "s", Seq: 3, Idx: 0, ID: "c", TS: now.Add(-30 * time.Second), TSServer: now.Add(-30 * time.Second), Kind: "proc.sample", Plugin: "p", DurS: 1},
+		{TenantID: "t", MachineID: "m", StreamID: "s", Seq: 4, Idx: 0, ID: "d", TS: now.Add(-10 * 24 * time.Hour), TSServer: now.Add(-10 * 24 * time.Hour), Kind: "fg.sample", Plugin: "p", DurS: 1},
+	}
+	if n, err := st.Facts().InsertBatch(ctx, facts); err != nil || n != 4 {
+		t.Fatalf("insert n=%d err=%v", n, err)
+	}
+	minTS := now.Add(-7 * 24 * time.Hour)
+	page, err := st.Facts().List(ctx, store.FactQuery{
+		TenantID: "t", MachineID: "m",
+		From: now.Add(-time.Hour), To: now,
+		MinTSServer: &minTS, Limit: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Facts) != 1 || page.NextCursor == "" {
+		t.Fatalf("page=%+v", page)
+	}
+	page2, err := st.Facts().List(ctx, store.FactQuery{
+		TenantID: "t", MachineID: "m",
+		From: now.Add(-time.Hour), To: now,
+		MinTSServer: &minTS, Limit: 10, Cursor: page.NextCursor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page2.Facts) != 2 {
+		t.Fatalf("page2=%+v", page2)
+	}
+	ids := map[string]bool{page.Facts[0].ID: true}
+	for _, f := range page2.Facts {
+		if ids[f.ID] {
+			t.Fatalf("dup %s", f.ID)
+		}
+		ids[f.ID] = true
+	}
+	if len(ids) != 3 {
+		t.Fatalf("ids=%v", ids)
+	}
+	empty, err := st.Facts().List(ctx, store.FactQuery{
+		TenantID: "t", MachineID: "m", Kind: "nope",
+		From: now.Add(-time.Hour), To: now, MinTSServer: &minTS,
+	})
+	if err != nil || len(empty.Facts) != 0 {
+		t.Fatalf("kind filter=%+v err=%v", empty, err)
+	}
+}

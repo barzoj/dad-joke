@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/barzoj/dad-joke/gen/go/agentapi"
 	"github.com/barzoj/dad-joke/gen/go/controlapi"
@@ -180,6 +181,158 @@ func (a *AgentAPI) PostFacts(ctx context.Context, req agentapi.PostFactsRequestO
 		AcceptedSeq: body.Seq,
 		Duplicate:   duplicate,
 	}, nil
+}
+
+// ListMachineFacts returns tenant-scoped raw facts for a machine over [from, to).
+func (c *ControlAPI) ListMachineFacts(ctx context.Context, req controlapi.ListMachineFactsRequestObject) (controlapi.ListMachineFactsResponseObject, error) {
+	tenantID, err := authctx.TenantID(ctx)
+	if err != nil {
+		return controlapi.ListMachineFacts401JSONResponse{
+			Code: "unauthorized", Message: "missing auth context", RequestId: uuid.NewString(),
+		}, nil
+	}
+	machineID := req.MachineId.String()
+	if err := config.ValidateMachineID(machineID); err != nil {
+		return controlapi.ListMachineFacts400JSONResponse{
+			Code: "bad_request", Message: "machine_id must be a UUIDv4", RequestId: uuid.NewString(),
+		}, nil
+	}
+
+	from := req.Params.From.UTC()
+	to := req.Params.To.UTC()
+	if from.IsZero() || to.IsZero() {
+		return controlapi.ListMachineFacts400JSONResponse{
+			Code: "bad_request", Message: "from and to are required RFC 3339 timestamps", RequestId: uuid.NewString(),
+		}, nil
+	}
+	if !from.Before(to) {
+		return controlapi.ListMachineFacts400JSONResponse{
+			Code: "bad_request", Message: "from must be before to", RequestId: uuid.NewString(),
+		}, nil
+	}
+
+	limit := store.FactListDefaultLimit
+	if req.Params.Limit != nil {
+		lim := int(*req.Params.Limit)
+		if lim < store.FactListMinLimit || lim > store.FactListMaxLimit {
+			return controlapi.ListMachineFacts400JSONResponse{
+				Code:      "bad_request",
+				Message:   fmt.Sprintf("limit must be between %d and %d", store.FactListMinLimit, store.FactListMaxLimit),
+				RequestId: uuid.NewString(),
+			}, nil
+		}
+		limit = lim
+	}
+
+	var cursor string
+	if req.Params.Cursor != nil {
+		cursor = *req.Params.Cursor
+		if cursor != "" {
+			if _, _, err := store.DecodeFactCursor(cursor); err != nil {
+				return controlapi.ListMachineFacts400JSONResponse{
+					Code: "bad_request", Message: "invalid cursor", RequestId: uuid.NewString(),
+				}, nil
+			}
+		}
+	}
+
+	if _, err := c.Store.Machines().Get(ctx, tenantID, machineID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return controlapi.ListMachineFacts404JSONResponse{
+				Code: "not_found", Message: "machine not found", RequestId: uuid.NewString(),
+			}, nil
+		}
+		return controlapi.ListMachineFacts503JSONResponse{
+			Code: "unavailable", Message: "machine lookup failed", RequestId: uuid.NewString(),
+		}, nil
+	}
+
+	retentionDays := c.factsRetentionDays()
+	minTS := c.now().Add(-time.Duration(retentionDays) * 24 * time.Hour)
+
+	q := store.FactQuery{
+		TenantID:    tenantID,
+		MachineID:   machineID,
+		From:        from,
+		To:          to,
+		MinTSServer: &minTS,
+		Limit:       limit,
+		Cursor:      cursor,
+	}
+	if req.Params.Kind != nil {
+		q.Kind = *req.Params.Kind
+	}
+
+	page, err := c.Store.Facts().List(ctx, q)
+	if err != nil {
+		if errors.Is(err, store.ErrInvalid) {
+			return controlapi.ListMachineFacts400JSONResponse{
+				Code: "bad_request", Message: "invalid query", RequestId: uuid.NewString(),
+			}, nil
+		}
+		return controlapi.ListMachineFacts503JSONResponse{
+			Code: "unavailable", Message: "list facts failed", RequestId: uuid.NewString(),
+		}, nil
+	}
+
+	out := controlapi.FactListResponse{
+		Facts: make([]controlapi.MachineFact, 0, len(page.Facts)),
+	}
+	for i := range page.Facts {
+		mf, err := toMachineFact(page.Facts[i])
+		if err != nil {
+			return controlapi.ListMachineFacts503JSONResponse{
+				Code: "unavailable", Message: "fact decode failed", RequestId: uuid.NewString(),
+			}, nil
+		}
+		out.Facts = append(out.Facts, mf)
+	}
+	if page.NextCursor != "" {
+		c := page.NextCursor
+		out.NextCursor = &c
+	}
+	return controlapi.ListMachineFacts200JSONResponse(out), nil
+}
+
+func toMachineFact(ft store.Fact) (controlapi.MachineFact, error) {
+	mf := controlapi.MachineFact{
+		Ts:     ft.TS.UTC(),
+		Kind:   controlapi.DadJokeCommonFactKind(ft.Kind),
+		Plugin: ft.Plugin,
+		DurS:   ft.DurS,
+	}
+	if ft.UserSID != "" {
+		sid := ft.UserSID
+		mf.UserSid = &sid
+	}
+	if len(ft.Data) == 0 {
+		return mf, nil
+	}
+	var data agentapi.FactData
+	if err := json.Unmarshal(ft.Data, &data); err != nil {
+		return controlapi.MachineFact{}, err
+	}
+	mf.SessionId = data.SessionId
+	mf.Username = data.Username
+	if data.State != nil {
+		st := controlapi.DadJokeCommonFactSessionState(*data.State)
+		mf.State = &st
+	}
+	// DadJokeCommonExeName is a string alias in both generated packages.
+	mf.Exes = data.Exes
+	mf.Exe = data.Exe
+	mf.Path = data.Path
+	mf.Pid = data.Pid
+	mf.Title = data.Title
+	mf.IdleS = data.IdleS
+	mf.DroppedBatches = data.DroppedBatches
+	mf.DroppedBytes = data.DroppedBytes
+	// Empty titles omit from stored JSON (omitempty); restore "" for fg.sample.
+	if mf.Kind == controlapi.FgSample && mf.Title == nil {
+		empty := ""
+		mf.Title = &empty
+	}
+	return mf, nil
 }
 
 // GetMachineUsage returns per-app usage for one machine-local calendar day.
