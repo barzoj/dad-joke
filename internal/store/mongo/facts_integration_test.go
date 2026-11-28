@@ -96,6 +96,71 @@ func TestFacts_IndexTTLDefaultAndCollMod(t *testing.T) {
 	if expire != store.FactTTLSecondsFor(7) {
 		t.Fatalf("collMod TTL=%d want %d", expire, store.FactTTLSecondsFor(7))
 	}
+
+	cur, err := st.coll(collFacts).Indexes().List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeCursor(ctx, cur)
+	var haveTS bool
+	for cur.Next(ctx) {
+		var idx bson.M
+		if err := cur.Decode(&idx); err != nil {
+			t.Fatal(err)
+		}
+		if idx["name"] == "idx_facts_tenant_machine_ts" {
+			haveTS = true
+		}
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !haveTS {
+		t.Fatal("missing idx_facts_tenant_machine_ts")
+	}
+}
+
+func TestFactStore_ListPagination(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	stream := uuid.NewString()
+	same := now.Add(-time.Minute)
+	for i := 0; i < 3; i++ {
+		ft := store.Fact{
+			TenantID: "t", MachineID: "m", StreamID: stream, Seq: int64(i + 1), Idx: 0,
+			TS: same, TSServer: same, Kind: "fg.sample", Plugin: "p", DurS: 1,
+			Data: []byte(`{"exe":"x.exe","pid":1,"title":"t","idle_s":0}`),
+		}
+		if n, err := st.Facts().InsertBatch(ctx, []store.Fact{ft}); err != nil || n != 1 {
+			t.Fatalf("insert %d: n=%d err=%v", i, n, err)
+		}
+	}
+	page, err := st.Facts().List(ctx, store.FactQuery{
+		TenantID: "t", MachineID: "m",
+		From: same.Add(-time.Second), To: now.Add(time.Second),
+		Limit: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Facts) != 2 || page.NextCursor == "" {
+		t.Fatalf("page=%+v", page)
+	}
+	page2, err := st.Facts().List(ctx, store.FactQuery{
+		TenantID: "t", MachineID: "m",
+		From: same.Add(-time.Second), To: now.Add(time.Second),
+		Limit: 2, Cursor: page.NextCursor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page2.Facts) != 1 {
+		t.Fatalf("page2=%+v", page2)
+	}
+	if page.Facts[0].ID == page2.Facts[0].ID || page.Facts[1].ID == page2.Facts[0].ID {
+		t.Fatal("cursor duplicated a row")
+	}
 }
 
 func readFactsTTL(t *testing.T, st *Store) int32 {

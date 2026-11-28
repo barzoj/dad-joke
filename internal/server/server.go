@@ -133,12 +133,13 @@ func New(cfg Config) (*Server, error) {
 
 	auditLogger := audit.Logger{Store: cfg.Store.Audits(), Clock: clock}
 	control := &ControlAPI{
-		Store:         cfg.Store,
-		Audit:         auditLogger,
-		Clock:         clock,
-		AllowSignup:   allowSignup,
-		CookieSecure:  cookieSecure,
-		LoginFailures: loginFail,
+		Store:              cfg.Store,
+		Audit:              auditLogger,
+		Clock:              clock,
+		AllowSignup:        allowSignup,
+		CookieSecure:       cookieSecure,
+		LoginFailures:      loginFail,
+		FactsRetentionDays: cfg.FactsRetentionDays,
 	}
 	agent := &AgentAPI{
 		Store:              cfg.Store,

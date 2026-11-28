@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -450,6 +451,47 @@ func TestTC16_FullStackAccountTokenAgentMCPScript(t *testing.T) {
 		t.Fatal("unknown machine get_usage should error")
 	}
 
+	// ControlAPI + MCP list_facts (raw fg.sample titles).
+	fromQ := sentAt.Add(-time.Minute).UTC().Format(time.RFC3339)
+	toQ := sentAt.Add(time.Minute).UTC().Format(time.RFC3339)
+	code, raw = postJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/facts?from="+url.QueryEscape(fromQ)+"&to="+url.QueryEscape(toQ)+"&kind=fg.sample", patA, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET facts want 200, got %d %s", code, raw)
+	}
+	var factPage map[string]any
+	if err := json.Unmarshal(raw, &factPage); err != nil {
+		t.Fatal(err)
+	}
+	factRows, _ := factPage["facts"].([]any)
+	if len(factRows) != 1 {
+		t.Fatalf("facts page=%v", factPage)
+	}
+	fgRow := factRows[0].(map[string]any)
+	if fgRow["kind"] != "fg.sample" || fgRow["title"] != "n" || fgRow["exe"] != "notepad.exe" {
+		t.Fatalf("fg fact=%v", fgRow)
+	}
+	code, raw = postJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/facts?from="+url.QueryEscape(fromQ)+"&to="+url.QueryEscape(toQ), "", nil)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("GET facts unauthenticated want 401, got %d %s", code, raw)
+	}
+	factsTool := decodeToolJSON(t, callTool(t, mcpA, "list_facts", map[string]any{
+		"machine_id": machineID, "from": fromQ, "to": toQ, "kind": "fg.sample",
+	})).(map[string]any)
+	toolFacts, _ := factsTool["facts"].([]any)
+	if len(toolFacts) != 1 {
+		t.Fatalf("list_facts=%v", factsTool)
+	}
+	toolFg := toolFacts[0].(map[string]any)
+	if toolFg["title"] != "n" {
+		t.Fatalf("list_facts title=%v", toolFg)
+	}
+	badFactsList := callTool(t, mcpA, "list_facts", map[string]any{
+		"machine_id": uuid.NewString(), "from": fromQ, "to": toQ,
+	})
+	if !badFactsList.IsError {
+		t.Fatal("unknown machine list_facts should error")
+	}
+
 	// Production-path contract validation.
 	code, raw = postJSON(t, http.MethodPost, base+"/v1/heartbeat", agentTok, map[string]any{
 		"machine_id": machineID, "agent_version": "0.0.1-e2e", "hostname": "e2e-linux",
@@ -566,6 +608,14 @@ func TestTC16_FullStackAccountTokenAgentMCPScript(t *testing.T) {
 	resUsageB := callTool(t, mcpB, "get_usage", map[string]any{"machine_id": machineID, "date": usageDate})
 	if !resUsageB.IsError {
 		t.Fatal("tenant B get_usage should fail")
+	}
+	code, raw = postJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/facts?from="+url.QueryEscape(fromQ)+"&to="+url.QueryEscape(toQ), patB, nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("GET facts cross-tenant want 404, got %d %s", code, raw)
+	}
+	resFactsB := callTool(t, mcpB, "list_facts", map[string]any{"machine_id": machineID, "from": fromQ, "to": toQ})
+	if !resFactsB.IsError {
+		t.Fatal("tenant B list_facts should fail")
 	}
 
 	listBObj := decodeToolJSON(t, callTool(t, mcpB, "list_machines", nil)).(map[string]any)

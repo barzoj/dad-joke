@@ -13,7 +13,7 @@ import (
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
-// ToolNames returns the exact eight tool names exposed by this server.
+// ToolNames returns the exact tool names exposed by this server.
 func ToolNames() []string {
 	return []string{
 		"list_machines",
@@ -22,6 +22,7 @@ func ToolNames() []string {
 		"run_script",
 		"get_job",
 		"list_events",
+		"list_facts",
 		"get_usage",
 		"manage_agent_tokens",
 	}
@@ -57,6 +58,11 @@ func (s *Server) registerTools(srv *mcpsdk.Server) {
 		Name:        "list_events",
 		Description: "List telemetry events for a machine",
 	}, s.listEvents)
+
+	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+		Name:        "list_facts",
+		Description: "List raw facts for a machine over a required from/to time range (e.g. fg.sample titles)",
+	}, s.listFacts)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "get_usage",
@@ -99,6 +105,15 @@ type listEventsArgs struct {
 	Type      string `json:"type,omitempty" jsonschema:"Optional exact event type filter"`
 	From      string `json:"from,omitempty" jsonschema:"Inclusive lower bound RFC 3339"`
 	To        string `json:"to,omitempty" jsonschema:"Exclusive upper bound RFC 3339"`
+	Limit     *int32 `json:"limit,omitempty" jsonschema:"Page size 1..100 (default 50)"`
+	Cursor    string `json:"cursor,omitempty" jsonschema:"Opaque cursor from a previous next_cursor"`
+}
+
+type listFactsArgs struct {
+	MachineID string `json:"machine_id" jsonschema:"Machine id (UUIDv4)"`
+	From      string `json:"from" jsonschema:"Inclusive lower bound RFC 3339 (required)"`
+	To        string `json:"to" jsonschema:"Exclusive upper bound RFC 3339 (required)"`
+	Kind      string `json:"kind,omitempty" jsonschema:"Optional exact fact kind filter (e.g. fg.sample)"`
 	Limit     *int32 `json:"limit,omitempty" jsonschema:"Page size 1..100 (default 50)"`
 	Cursor    string `json:"cursor,omitempty" jsonschema:"Opaque cursor from a previous next_cursor"`
 }
@@ -294,6 +309,52 @@ func (s *Server) listEvents(ctx context.Context, req *mcpsdk.CallToolRequest, in
 	page := *resp.JSON200
 	if page.Events == nil {
 		page.Events = []controlapi.MachineEvent{}
+	}
+	return jsonToolResult(page)
+}
+
+func (s *Server) listFacts(ctx context.Context, req *mcpsdk.CallToolRequest, in listFactsArgs) (*mcpsdk.CallToolResult, any, error) {
+	editors, secret, err := s.toolEditors(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	id, err := parseUUID("machine_id", in.MachineID)
+	if err != nil {
+		return nil, nil, err
+	}
+	from, err := parseTime("from", in.From)
+	if err != nil {
+		return nil, nil, err
+	}
+	to, err := parseTime("to", in.To)
+	if err != nil {
+		return nil, nil, err
+	}
+	params := &controlapi.ListMachineFactsParams{
+		From: from,
+		To:   to,
+	}
+	if strings.TrimSpace(in.Kind) != "" {
+		k := strings.TrimSpace(in.Kind)
+		params.Kind = &k
+	}
+	if in.Limit != nil {
+		params.Limit = in.Limit
+	}
+	if strings.TrimSpace(in.Cursor) != "" {
+		c := strings.TrimSpace(in.Cursor)
+		params.Cursor = &c
+	}
+	resp, err := s.client.ListMachineFactsWithResponse(ctx, id, params, editors...)
+	if err != nil {
+		return nil, nil, mapClientErr(err, secret)
+	}
+	if resp.StatusCode() != http.StatusOK || resp.JSON200 == nil {
+		return nil, nil, mapResponseStatus(resp.StatusCode(), resp.Body, resp.HTTPResponse, secret)
+	}
+	page := *resp.JSON200
+	if page.Facts == nil {
+		page.Facts = []controlapi.MachineFact{}
 	}
 	return jsonToolResult(page)
 }

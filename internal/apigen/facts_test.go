@@ -214,3 +214,76 @@ func TestControlAPI_GetMachineUsage_ErrorShapes401429(t *testing.T) {
 		}
 	})
 }
+
+func TestControlAPI_ListMachineFacts_RoundTripAndErrors(t *testing.T) {
+	t.Parallel()
+	machineID := mustUUID("33333333-3333-4333-8333-333333333333")
+	from := time.Date(2026, 11, 28, 11, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 11, 28, 13, 0, 0, 0, time.UTC)
+
+	t.Run("200", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(controlapi.Handler(controlapi.NewStrictHandler(controlStub{}, nil)))
+		t.Cleanup(srv.Close)
+		client, err := controlapi.NewClientWithResponses(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.ListMachineFactsWithResponse(context.Background(), machineID, &controlapi.ListMachineFactsParams{
+			From: from, To: to,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode() != http.StatusOK || resp.JSON200 == nil {
+			t.Fatalf("status=%d body=%s", resp.StatusCode(), resp.Body)
+		}
+		if len(resp.JSON200.Facts) != 1 || resp.JSON200.Facts[0].Title == nil {
+			t.Fatalf("facts=%+v", resp.JSON200)
+		}
+		if *resp.JSON200.Facts[0].Title != "экран 🎮" {
+			t.Fatalf("title=%q", *resp.JSON200.Facts[0].Title)
+		}
+	})
+
+	t.Run("401", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(controlapi.Handler(controlapi.NewStrictHandler(controlStub{mode: "unauthorized"}, nil)))
+		t.Cleanup(srv.Close)
+		client, err := controlapi.NewClientWithResponses(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.ListMachineFactsWithResponse(context.Background(), machineID, &controlapi.ListMachineFactsParams{
+			From: from, To: to,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode() != http.StatusUnauthorized || resp.JSON401 == nil {
+			t.Fatalf("status=%d body=%s", resp.StatusCode(), resp.Body)
+		}
+	})
+
+	t.Run("429", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(controlapi.Handler(controlapi.NewStrictHandler(controlStub{mode: "rate_limited"}, nil)))
+		t.Cleanup(srv.Close)
+		client, err := controlapi.NewClientWithResponses(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.ListMachineFactsWithResponse(context.Background(), machineID, &controlapi.ListMachineFactsParams{
+			From: from, To: to,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode() != http.StatusTooManyRequests || resp.JSON429 == nil {
+			t.Fatalf("status=%d body=%s", resp.StatusCode(), resp.Body)
+		}
+		if resp.HTTPResponse.Header.Get("Retry-After") != "20" {
+			t.Fatalf("Retry-After=%q", resp.HTTPResponse.Header.Get("Retry-After"))
+		}
+	})
+}
