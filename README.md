@@ -374,6 +374,7 @@ Docs gate (links, install flags, env vars, Mermaid):
 ./scripts/docs-check.sh
 ./scripts/docs-check_test.sh
 ./scripts/no-leak-check.sh
+./scripts/release-promote_test.sh
 ```
 
 ## License

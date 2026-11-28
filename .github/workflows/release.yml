@@ -255,27 +255,10 @@ jobs:
       - name: Promote verified digest to v* and latest
         run: |
           set -euo pipefail
-          img="${{ steps.meta.outputs.image }}"
-          tag="${{ steps.meta.outputs.tag }}"
-          digest="${{ steps.digest.outputs.digest }}"
-          ref="${img}@${digest}"
-          docker buildx imagetools create \
-            -t "${img}:${tag}" \
-            -t "${img}:latest" \
-            "${ref}"
-
-          # Assert both tags resolve to the exact verified multi-arch digest.
-          tag_digest="$(docker buildx imagetools inspect "${img}:${tag}" | awk '/^Digest:/{print $2; exit}')"
-          latest_digest="$(docker buildx imagetools inspect "${img}:latest" | awk '/^Digest:/{print $2; exit}')"
-          echo "candidate=${digest}"
-          echo "tag=${tag_digest}"
-          echo "latest=${latest_digest}"
-          test "${tag_digest}" = "${digest}"
-          test "${latest_digest}" = "${digest}"
-
-          docker buildx imagetools inspect "${img}:${tag}" | tee /tmp/inspect-tag.txt
-          grep -q 'linux/amd64' /tmp/inspect-tag.txt
-          grep -q 'linux/arm64' /tmp/inspect-tag.txt
+          ./scripts/release-promote.sh \
+            "${{ steps.meta.outputs.image }}" \
+            "${{ steps.meta.outputs.tag }}" \
+            "${{ steps.digest.outputs.digest }}"
 
       - name: Cleanup smoke containers
         if: always()
