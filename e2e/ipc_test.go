@@ -4,10 +4,12 @@ package e2e_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -130,11 +132,14 @@ func TestT22_VersionedIPC(t *testing.T) {
 	}
 	writeIPCControl(t, map[string]any{"action": "drop"})
 	waitIPCStat(t, func(s ipcStatus) bool {
+		return !anyConnected(s)
+	}, 15*time.Second, "disconnected before oversize")
+	waitIPCStat(t, func(s ipcStatus) bool {
 		return s.Stats.Oversize > overBefore
 	}, 30*time.Second, "oversize counter")
 	waitServiceState(t, "Running", 30*time.Second)
 	_ = os.Remove(overMarker)
-	// Legitimate reconnect after oversize must succeed.
+	// Legitimate reconnect after oversize must succeed (marker already consumed).
 	waitIPCConnected(t, 45*time.Second)
 	pidAfter = waitSessionAgent(t, 15*time.Second)
 
@@ -144,6 +149,9 @@ func TestT22_VersionedIPC(t *testing.T) {
 	writeForceProtocol(t, 99)
 	mustPowershell(t, fmt.Sprintf(`Stop-Process -Id %d -Force`, pidAfter))
 	newPID := waitSessionAgentNot(t, pidAfter, 45*time.Second)
+	waitIPCStat(t, func(s ipcStatus) bool {
+		return !anyConnected(s)
+	}, 15*time.Second, "disconnected after mismatch kill")
 	waitIPCStat(t, func(s ipcStatus) bool {
 		return s.Stats.VersionMismatch > mismatchBefore
 	}, 30*time.Second, "version_mismatch counter")
@@ -181,13 +189,10 @@ func TestT22_VersionedIPC(t *testing.T) {
 	waitIPCStat(t, func(s ipcStatus) bool {
 		return !anyConnected(s)
 	}, 15*time.Second, "disconnected before other-user ACL")
-	err = attemptOpenPipeAs(user, pass, pipeName)
+	err = waitOtherUserPipeDenied(t, user, pass, pipeName, 20*time.Second)
 	setHoldReconnect(t, false)
-	if err == nil {
-		t.Fatal("other user opened pipe")
-	}
-	if !isAccessDeniedErr(err) {
-		t.Fatalf("other user pipe open: %v (want access denied)", err)
+	if err != nil {
+		t.Fatal(err)
 	}
 	waitIPCConnected(t, 45*time.Second)
 
@@ -288,10 +293,15 @@ func spoofHello(t *testing.T, pipeName string, sessionID, fakePID uint32) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var h windows.Handle
+	msg := ipc.NewHello(ipc.ProtocolVersion, "spoof", sessionID, fakePID)
+	payload, err := ipc.EncodeMessage(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		h, err = windows.CreateFile(
+		h, err := windows.CreateFile(
 			path,
 			windows.GENERIC_READ|windows.GENERIC_WRITE,
 			0,
@@ -300,25 +310,92 @@ func spoofHello(t *testing.T, pipeName string, sessionID, fakePID uint32) {
 			windows.FILE_ATTRIBUTE_NORMAL,
 			0,
 		)
-		if err == nil {
-			break
+		if err != nil {
+			// Listen window not ready yet, or server already refused/closed a prior attempt.
+			if isExpectedRefusalPipeErr(err) || isPipeBusyErr(err) {
+				if time.Now().After(deadline) {
+					t.Fatalf("spoof CreateFile(%s) after retries: %v", pipeName, err)
+				}
+				time.Sleep(100 * time.Millisecond)
+				continue
+			}
+			t.Fatalf("spoof CreateFile(%s): %v", pipeName, err)
+		}
+		f := os.NewFile(uintptr(h), pipeName)
+		writeErr := ipc.WriteFrame(f, payload)
+		_ = f.Close()
+		if writeErr == nil {
+			time.Sleep(200 * time.Millisecond)
+			return
+		}
+		// Server verifies OS PID at Accept and closes before reading hello; a
+		// write/close race is an expected refusal. RefusedClient is the proof.
+		if isExpectedRefusalPipeErr(writeErr) {
+			return
+		}
+		t.Fatalf("spoof WriteFrame: %v", writeErr)
+	}
+}
+
+func isExpectedRefusalPipeErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		// windows.Errno is an alias of syscall.Errno on Windows.
+		if errno, ok := e.(syscall.Errno); ok {
+			switch windows.Errno(errno) {
+			case windows.ERROR_NO_DATA, windows.ERROR_BROKEN_PIPE, windows.ERROR_PIPE_NOT_CONNECTED:
+				return true
+			}
+		}
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "pipe is being closed") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "pipe not connected") ||
+		strings.Contains(low, "no data is available")
+}
+
+func isPipeBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if errno, ok := e.(syscall.Errno); ok {
+			switch windows.Errno(errno) {
+			case windows.ERROR_PIPE_BUSY, windows.ERROR_FILE_NOT_FOUND:
+				return true
+			}
+		}
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "all pipe instances are busy") ||
+		strings.Contains(low, "the system cannot find the file")
+}
+
+// waitOtherUserPipeDenied retries until the listen instance exists and open is
+// ACCESS_DENIED (not PIPE_BUSY from a still-connected instance).
+func waitOtherUserPipeDenied(t *testing.T, user, pass, pipeName string, timeout time.Duration) error {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var last error
+	for {
+		last = attemptOpenPipeAs(user, pass, pipeName)
+		if last == nil {
+			return fmt.Errorf("other user opened pipe")
+		}
+		if isAccessDeniedErr(last) {
+			return nil
+		}
+		if !isPipeBusyErr(last) && !isExpectedRefusalPipeErr(last) {
+			return fmt.Errorf("other user pipe open: %v (want access denied)", last)
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("spoof CreateFile(%s) after retries: %v", pipeName, err)
+			return fmt.Errorf("other user pipe open after retries: %v (want access denied)", last)
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(150 * time.Millisecond)
 	}
-	f := os.NewFile(uintptr(h), pipeName)
-	defer func() { _ = f.Close() }()
-	msg := ipc.NewHello(ipc.ProtocolVersion, "spoof", sessionID, fakePID)
-	payload, err := ipc.EncodeMessage(msg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ipc.WriteFrame(f, payload); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(200 * time.Millisecond)
 }
 
 func assertPipeACLFromStatus(t *testing.T, sessionID uint32, sessionAgentPID int) {
