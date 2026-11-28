@@ -124,6 +124,8 @@ func TestT23_ForegroundSampler(t *testing.T) {
 	waitIPCConnected(t, 45*time.Second)
 
 	// idle_s raw: wait ≥5s without input, then synthetic input.
+	// Next sample may land up to one interval (~15s) after SendInput, so
+	// "small" means strictly below the sample interval (not <5).
 	restoreNotepadForeground(t, notePID, "idle-check")
 	time.Sleep(6 * time.Second)
 	mock.clearHits()
@@ -133,12 +135,15 @@ func TestT23_ForegroundSampler(t *testing.T) {
 	if idleSample.IdleS < 5 {
 		t.Fatalf("idle_s=%d want ≥5", idleSample.IdleS)
 	}
+	restoreNotepadForeground(t, notePID, "idle-check")
 	sendSyntheticInput(t)
-	time.Sleep(time.Second)
 	mock.clearHits()
-	_ = waitForFgSample(t, mock, func(f fgFact) bool {
-		return strings.EqualFold(f.Exe, "notepad.exe") && f.PID == notePID && f.IdleS < 5
+	after := waitForFgSample(t, mock, func(f fgFact) bool {
+		return strings.EqualFold(f.Exe, "notepad.exe") && f.PID == notePID && f.IdleS < 15
 	}, 45*time.Second)
+	if after.IdleS >= idleSample.IdleS {
+		t.Fatalf("idle_s after input=%d; before=%d (want decrease)", after.IdleS, idleSample.IdleS)
+	}
 }
 
 type fgFact struct {
@@ -197,7 +202,8 @@ func waitForFgSample(t *testing.T, mock *mockFactsAPI, match func(fgFact) bool, 
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for fg.sample; hits=%d fg=%d", len(mock.Hits()), len(collectFgFacts(mock)))
+			facts := collectFgFacts(mock)
+			t.Fatalf("timed out waiting for fg.sample; hits=%d fg=%d facts=%+v", len(mock.Hits()), len(facts), facts)
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
@@ -279,6 +285,7 @@ $p = Get-Process -Id %d
 
 func sendSyntheticInput(t *testing.T) {
 	t.Helper()
+	// Non-zero mouse move + a key up so GetLastInputInfo advances for this session.
 	mustPowershell(t, `
 Add-Type -TypeDefinition @"
 using System;
@@ -286,17 +293,32 @@ using System.Runtime.InteropServices;
 public class FgInput {
   [StructLayout(LayoutKind.Sequential)] public struct INPUT {
     public uint type;
-    public MOUSEINPUT mi;
+    public INPUTUNION u;
+  }
+  [StructLayout(LayoutKind.Explicit)] public struct INPUTUNION {
+    [FieldOffset(0)] public MOUSEINPUT mi;
+    [FieldOffset(0)] public KEYBDINPUT ki;
   }
   [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT {
     public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo;
   }
+  [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT {
+    public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo;
+  }
   [DllImport("user32.dll", SetLastError=true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 }
 "@
-$i = New-Object FgInput+INPUT
-$i.type = 0
-$i.mi.dwFlags = 1 # MOUSEEVENTF_MOVE
-[void][FgInput]::SendInput(1, @($i), [System.Runtime.InteropServices.Marshal]::SizeOf([type][FgInput+INPUT]))
+$mouse = New-Object FgInput+INPUT
+$mouse.type = 0
+$mouse.u.mi.dx = 1
+$mouse.u.mi.dy = 1
+$mouse.u.mi.dwFlags = 1 # MOUSEEVENTF_MOVE
+$key = New-Object FgInput+INPUT
+$key.type = 1
+$key.u.ki.wVk = 0x11 # VK_CONTROL
+$key.u.ki.dwFlags = 2 # KEYEVENTF_KEYUP
+$size = [System.Runtime.InteropServices.Marshal]::SizeOf([type][FgInput+INPUT])
+$n = [FgInput]::SendInput(2, @($mouse, $key), $size)
+if ($n -lt 1) { throw "SendInput failed" }
 `)
 }
