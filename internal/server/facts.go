@@ -318,17 +318,9 @@ func toMachineFact(ft store.Fact) (controlapi.MachineFact, error) {
 		st := controlapi.DadJokeCommonFactSessionState(*data.State)
 		mf.State = &st
 	}
-	if data.Exes != nil {
-		exes := make([]controlapi.DadJokeCommonExeName, len(*data.Exes))
-		for i, e := range *data.Exes {
-			exes[i] = controlapi.DadJokeCommonExeName(e)
-		}
-		mf.Exes = &exes
-	}
-	if data.Exe != nil {
-		exe := controlapi.DadJokeCommonExeName(*data.Exe)
-		mf.Exe = &exe
-	}
+	// DadJokeCommonExeName is a string alias in both generated packages.
+	mf.Exes = data.Exes
+	mf.Exe = data.Exe
 	mf.Path = data.Path
 	mf.Pid = data.Pid
 	mf.Title = data.Title
