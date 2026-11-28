@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime"
 	"sync"
 	"time"
 )
@@ -112,9 +111,9 @@ func (c *Client) session(ctx context.Context) error {
 		return fmt.Errorf("ipc: expected hello_ack, got %q", ack.Type)
 	}
 
-	// Windows synchronous named pipes deadlock on concurrent Read+Write on the
-	// same handle. Serialize all I/O there. net.Pipe (tests) is fine concurrent.
-	if runtime.GOOS == "windows" {
+	// Windows synchronous named pipes deadlock on concurrent Read+Write —
+	// serialize I/O for real pipe files. MemHub net.Pipe is concurrent-safe.
+	if mustSerializePipeIO(stream) {
 		return c.postHandshakeSerialized(ctx, conn, stream, ack)
 	}
 	return c.postHandshakeConcurrent(ctx, conn, ack)
