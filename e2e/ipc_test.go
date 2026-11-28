@@ -338,20 +338,6 @@ func assertPipeACLFromStatus(t *testing.T, sessionID uint32, sessionAgentPID int
 		time.Sleep(200 * time.Millisecond)
 	}
 
-	up := strings.ToUpper(sddl)
-	// Protected DACL shows as D:P... in SDDL (possibly after O:/G: prefixes).
-	if !strings.Contains(up, "D:P") {
-		t.Fatalf("pipe ACL not protected (want D:P): %s", sddl)
-	}
-	if !strings.Contains(up, "SY") {
-		t.Fatalf("pipe ACL missing SYSTEM: %s", sddl)
-	}
-	if hasAllowTrustee(sddl, "WD") || hasAllowTrustee(sddl, "AU") || hasAllowTrustee(sddl, "BU") {
-		t.Fatalf("pipe ACL too open: %s", sddl)
-	}
-	if hasAllowTrustee(sddl, "BA") {
-		t.Fatalf("pipe ACL must not grant Administrators: %s", sddl)
-	}
 	owner, err := processOwnerSID(uint32(sessionAgentPID))
 	if err != nil {
 		t.Fatalf("session agent SID: %v", err)
@@ -359,8 +345,9 @@ func assertPipeACLFromStatus(t *testing.T, sessionID uint32, sessionAgentPID int
 	if owner == "" {
 		t.Fatal("empty session agent SID")
 	}
-	if !strings.Contains(strings.ToUpper(sddl), strings.ToUpper(owner)) {
-		t.Fatalf("pipe ACL missing session user SID %s: %s", owner, sddl)
+	// Compare binary SIDs (LA alias ≡ S-1-5-21-…-500); do not string-match SDDL.
+	if err := verifySessionPipeSDDL(sddl, owner); err != nil {
+		t.Fatalf("pipe ACL: %v", err)
 	}
 }
 
