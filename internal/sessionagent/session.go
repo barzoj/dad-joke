@@ -7,13 +7,15 @@ import (
 
 	"github.com/barzoj/dad-joke/internal/buildinfo"
 	"github.com/barzoj/dad-joke/internal/ipc"
+	"github.com/barzoj/dad-joke/internal/sessionagent/fg"
 	"github.com/barzoj/dad-joke/internal/winsess"
 )
 
 // Run is the session-agent entrypoint (`dad-joke.exe session`).
 // It takes no configuration, performs no I/O against ProgramData, and opens
-// no network connections. It connects to the service over versioned IPC and
-// blocks until ctx is cancelled.
+// no network connections. It connects to the service over versioned IPC,
+// samples the foreground window on the hello_ack interval, and blocks until
+// ctx is cancelled.
 func Run(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -28,6 +30,10 @@ func Run(ctx context.Context) error {
 	if v := forcedProtocol(); v != 0 {
 		protocol = v
 	}
+	loop := &fg.Loop{
+		Collector: &fg.Collector{Source: fg.DefaultSource()},
+		Log:       func(string, ...any) {},
+	}
 	client := ipc.NewClient(ipc.ClientConfig{
 		SessionID:    sessionID,
 		PID:          pidU32(os.Getpid()),
@@ -35,6 +41,7 @@ func Run(ctx context.Context) error {
 		Protocol:     protocol,
 		Log:          func(string, ...any) {},
 		AfterHello:   e2eAfterHello,
+		AfterAck:     loop.AfterAck,
 		Dial: func(ctx context.Context, sid uint32) (io.ReadWriteCloser, error) {
 			if err := e2eWaitReconnectGate(ctx); err != nil {
 				return nil, err

@@ -56,6 +56,10 @@ type ClientConfig struct {
 	OnAck func(ack Message)
 	// AfterHello may send extra frames (e2e oversize injection); optional.
 	AfterHello func(c *Conn) error
+	// AfterAck runs concurrently with the read/pong loop after a successful
+	// handshake (foreground sampling). It must return when ctx is cancelled.
+	// Conn.WriteMessage is safe to call concurrently with the reader.
+	AfterAck func(ctx context.Context, conn *Conn, ack Message) error
 }
 
 // DialFunc opens a client stream to the pipe for sessionID.

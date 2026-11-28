@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"time"
 )
 
@@ -110,6 +111,53 @@ func (c *Client) session(ctx context.Context) error {
 		return fmt.Errorf("ipc: expected hello_ack, got %q", ack.Type)
 	}
 
+	sessionCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+
+	if c.cfg.AfterAck != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := c.cfg.AfterAck(sessionCtx, conn, ack)
+			if err != nil && !errors.Is(err, context.Canceled) {
+				select {
+				case errCh <- err:
+				default:
+				}
+			}
+			cancel()
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		err := c.readLoop(sessionCtx, conn)
+		if err != nil {
+			select {
+			case errCh <- err:
+			default:
+			}
+		}
+		cancel()
+	}()
+
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return context.Canceled
+		}
+		return err
+	default:
+		return sessionCtx.Err()
+	}
+}
+
+func (c *Client) readLoop(ctx context.Context, conn *Conn) error {
 	for {
 		msg, err := readMessageContext(ctx, conn)
 		if err != nil {

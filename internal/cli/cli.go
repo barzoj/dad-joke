@@ -37,6 +37,7 @@ import (
 	"github.com/barzoj/dad-joke/internal/installer"
 	"github.com/barzoj/dad-joke/internal/jobs"
 	"github.com/barzoj/dad-joke/internal/sampler"
+	sensorfg "github.com/barzoj/dad-joke/internal/sensor/fg"
 	"github.com/barzoj/dad-joke/internal/service"
 	"github.com/barzoj/dad-joke/internal/sessionagent"
 	"github.com/barzoj/dad-joke/internal/updater"
@@ -76,8 +77,15 @@ func DefaultServiceOptions() service.Options {
 	paths := installer.DefaultPaths()
 	factsQ := &factsq.Queue{Dir: filepath.Join(paths.DataDir, "facts")}
 	samp := sampler.New(factsQ)
-	sup := sessionagent.New(events, sessionagent.NewQueueSink())
-	sup.OnPowerResume = samp.Reset
+	sink := sessionagent.NewQueueSink()
+	sink.Queue = factsQ
+	sup := sessionagent.New(events, sink)
+	fgHandler := sensorfg.New(factsQ, sup.SessionIdentity, sup.IntervalSeconds)
+	sup.IPCHandler = fgHandler
+	sup.OnPowerResume = func() {
+		samp.Reset()
+		fgHandler.Reset()
+	}
 	return service.Options{
 		Agent: service.Group{
 			updater.NewPoller(),

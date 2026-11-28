@@ -8,7 +8,8 @@
 //  1. Session agent (`dad-joke.exe session`): runs in an interactive user
 //     session. Takes no secrets, no agent token, no backend URL, no network.
 //     Does not read config.json or ProgramData. Connects to the service over
-//     the versioned named-pipe IPC (`internal/ipc`, ProtocolVersion=1) and
+//     the versioned named-pipe IPC (`internal/ipc`, ProtocolVersion=1),
+//     samples the foreground window on hello_ack.interval_seconds, and
 //     blocks until context cancel.
 //
 //  2. Supervisor (`Supervisor`, a service.Agent): runs in the Windows Service

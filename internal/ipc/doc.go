@@ -22,9 +22,11 @@
 //	hello_ack   {type, protocol, interval_seconds, server_time}
 //	reject      {type, code, message}
 //	ping / pong {type}
-//	msg         {type:"msg", msg_type, payload}  // extension envelope (T-23+)
+//	msg         {type:"msg", msg_type, payload}  // extension envelope
 //
-// Unknown type values are ignored and counted; they never crash the peer.
+// Known msg_type values: "fg.sample" (foreground sample payload:
+// exe, path, pid, title, idle_s). Unknown type / msg_type values are ignored
+// and counted; they never crash the peer.
 //
 // # Transport
 //

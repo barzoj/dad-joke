@@ -13,4 +13,6 @@
 // E2E seeds durable queue batch files while the service is stopped and waits
 // for those seqs specifically (Windows runners may have interactive sessions
 // that also produce live samples).
+// Issue #46 / T-23: TC-23 foreground sampler via IPC (notepad title cap,
+// minimise empty/no-stale, agent-kill gap, spoof refuse, raw idle_s).
 package e2e_test
