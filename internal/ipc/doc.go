@@ -34,7 +34,10 @@
 // FILE_FLAG_FIRST_PIPE_INSTANCE and PIPE_REJECT_REMOTE_CLIENTS. DACL allows
 // SYSTEM and the interactive session's user SID only. After ConnectNamedPipe
 // the service verifies GetNamedPipeClientProcessId and
-// GetNamedPipeClientSessionId against the child it launched.
+// GetNamedPipeClientSessionId against the child it launched. Pipes are
+// synchronous (no FILE_FLAG_OVERLAPPED); the session-agent client therefore
+// serializes all Read/Write on one goroutine (PeekNamedPipe before Read) so
+// foreground sampling never deadlocks against the reader.
 //
 // Non-Windows: in-memory net.Pipe fakes so protocol tests run on Linux.
 //

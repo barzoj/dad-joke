@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -111,6 +112,15 @@ func (c *Client) session(ctx context.Context) error {
 		return fmt.Errorf("ipc: expected hello_ack, got %q", ack.Type)
 	}
 
+	// Windows synchronous named pipes deadlock on concurrent Read+Write on the
+	// same handle. Serialize all I/O there. net.Pipe (tests) is fine concurrent.
+	if runtime.GOOS == "windows" {
+		return c.postHandshakeSerialized(ctx, conn, stream, ack)
+	}
+	return c.postHandshakeConcurrent(ctx, conn, ack)
+}
+
+func (c *Client) postHandshakeConcurrent(ctx context.Context, conn *Conn, ack Message) error {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -121,7 +131,7 @@ func (c *Client) session(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			err := c.cfg.AfterAck(sessionCtx, conn, ack)
+			err := c.cfg.AfterAck(sessionCtx, conn.WriteMessage, ack)
 			if err != nil && !errors.Is(err, context.Canceled) {
 				select {
 				case errCh <- err:
@@ -154,6 +164,111 @@ func (c *Client) session(ctx context.Context) error {
 		return err
 	default:
 		return sessionCtx.Err()
+	}
+}
+
+func (c *Client) postHandshakeSerialized(ctx context.Context, conn *Conn, stream io.ReadWriteCloser, ack Message) error {
+	sessionCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	writeCh := make(chan Message, 8)
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+
+	send := func(m Message) error {
+		select {
+		case <-sessionCtx.Done():
+			return sessionCtx.Err()
+		case writeCh <- m:
+			return nil
+		}
+	}
+
+	if c.cfg.AfterAck != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := c.cfg.AfterAck(sessionCtx, send, ack)
+			if err != nil && !errors.Is(err, context.Canceled) {
+				select {
+				case errCh <- err:
+				default:
+				}
+			}
+			cancel()
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		err := c.ioLoopSerialized(sessionCtx, conn, stream, writeCh)
+		if err != nil {
+			select {
+			case errCh <- err:
+			default:
+			}
+		}
+		cancel()
+	}()
+
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return context.Canceled
+		}
+		return err
+	default:
+		return sessionCtx.Err()
+	}
+}
+
+func (c *Client) ioLoopSerialized(ctx context.Context, conn *Conn, stream io.ReadWriteCloser, writeCh <-chan Message) error {
+	poll := 50 * time.Millisecond
+	for {
+		if err := ctx.Err(); err != nil {
+			return context.Canceled
+		}
+
+		select {
+		case m := <-writeCh:
+			if err := conn.WriteMessage(m); err != nil {
+				return fmt.Errorf("%w: %v", errDropAfterHandshake, err)
+			}
+			continue
+		default:
+		}
+
+		n, err := bytesAvailable(stream)
+		if err != nil {
+			return fmt.Errorf("%w: %v", errDropAfterHandshake, err)
+		}
+		if n > 0 {
+			msg, err := conn.ReadMessage()
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return context.Canceled
+				}
+				return fmt.Errorf("%w: %v", errDropAfterHandshake, err)
+			}
+			if msg.Type == TypePing {
+				if err := conn.WriteMessage(NewPong()); err != nil {
+					return fmt.Errorf("%w: %v", errDropAfterHandshake, err)
+				}
+			}
+			continue
+		}
+
+		select {
+		case <-ctx.Done():
+			return context.Canceled
+		case m := <-writeCh:
+			if err := conn.WriteMessage(m); err != nil {
+				return fmt.Errorf("%w: %v", errDropAfterHandshake, err)
+			}
+		case <-time.After(poll):
+		}
 	}
 }
 

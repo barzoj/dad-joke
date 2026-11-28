@@ -140,16 +140,18 @@ func (s *Supervisor) Connected(sessionID uint32) bool {
 	return t.ipcServer.Connected()
 }
 
-// SessionIdentity returns the verified user SID for a connected session.
-// ok is false when there is no post-handshake IPC connection.
+// SessionIdentity returns the verified user SID for a session the supervisor
+// launched. ok is false when the session is unknown or has no user SID.
+// Callers that receive IPC messages are already post-handshake; this does not
+// re-check Connected() (avoids dropping samples under diag status lock races).
 func (s *Supervisor) SessionIdentity(sessionID uint32) (userSID string, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := s.children[sessionID]
-	if t == nil || t.ipcServer == nil || !t.ipcServer.Connected() {
+	if t == nil || t.userSID == "" {
 		return "", false
 	}
-	return t.userSID, t.userSID != ""
+	return t.userSID, true
 }
 
 // DropIPC closes the active IPC connection for sessionID without killing the child.

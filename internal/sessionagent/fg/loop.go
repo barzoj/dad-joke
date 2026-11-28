@@ -69,7 +69,8 @@ func (l *Loop) Run(ctx context.Context, intervalSec int, send Sender) error {
 	}
 }
 
-// AfterAck adapts Loop for ipc.ClientConfig.AfterAck.
-func (l *Loop) AfterAck(ctx context.Context, conn *ipc.Conn, ack ipc.Message) error {
-	return l.Run(ctx, ack.IntervalSeconds, conn.WriteMessage)
+// AfterAck adapts Loop for ipc.ClientConfig.AfterAck. send must only enqueue
+// for the client's serialized I/O loop (never write the pipe directly).
+func (l *Loop) AfterAck(ctx context.Context, send func(ipc.Message) error, ack ipc.Message) error {
+	return l.Run(ctx, ack.IntervalSeconds, send)
 }

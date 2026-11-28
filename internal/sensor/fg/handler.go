@@ -137,9 +137,12 @@ func (h *Handler) OnMessage(ctx context.Context, sessionID uint32, msg ipc.Messa
 	if h.Identity == nil {
 		return nil
 	}
+	// OnMessage is only invoked from a post-handshake ServeConn, so the
+	// connection is already verified. Identity looks up the SID; Connected()
+	// must not be required here (avoids dropping under status-lock races).
 	userSID, ok := h.Identity(sessionID)
 	if !ok {
-		// No verified connection / unknown session — drop (never fabricate).
+		// Unknown session / no SID — drop (never fabricate).
 		return nil
 	}
 	parsed, ok := parsePayload(msg.Payload)
