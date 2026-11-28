@@ -349,6 +349,9 @@ jobs:
       - name: Docs check self-test
         run: ./scripts/docs-check_test.sh
 
+      - name: Release promote self-test
+        run: ./scripts/release-promote_test.sh
+
   coverage:
     name: Coverage (linux-amd64)
     runs-on: ubuntu-latest
