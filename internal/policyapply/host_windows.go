@@ -184,23 +184,32 @@ try {
 }
 
 // appIDPolicyConvertFn is prepended to Set/Flush scripts. Converts XML AppLocker
-// policy into the binary form appid.sys enforces.
+// policy into the binary form appid.sys enforces. Prefer the SYSTEM scheduled
+// task: direct AppIdPolicyConverter.exe returns ERROR_ACCESS_DENIED (5) for
+// non-SYSTEM callers (hosted E2E clear ran as the runner admin).
 const appIDPolicyConvertFn = `
 function Invoke-DadJokeAppIDPolicyConvert {
   $ErrorActionPreference='Stop'
   $convTask = '\Microsoft\Windows\AppID\PolicyConverter'
-  & schtasks.exe /Change /TN $convTask /ENABLE 2>&1 | Out-Null
-  $convExe = Join-Path $env:WINDIR 'System32\AppIdPolicyConverter.exe'
-  if (Test-Path -LiteralPath $convExe) {
+  $chg = & schtasks.exe /Change /TN $convTask /ENABLE 2>&1 | Out-String
+  $run = & schtasks.exe /Run /TN $convTask 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) {
+    $convExe = Join-Path $env:WINDIR 'System32\AppIdPolicyConverter.exe'
+    if (-not (Test-Path -LiteralPath $convExe)) {
+      throw "PolicyConverter schtasks failed exit=$LASTEXITCODE enable=$chg run=$run; converter exe missing"
+    }
     $p = Start-Process -FilePath $convExe -Wait -PassThru -WindowStyle Hidden
     if ($null -ne $p.ExitCode -and $p.ExitCode -ne 0) {
-      throw "AppIdPolicyConverter.exe exit=$($p.ExitCode)"
+      throw "PolicyConverter schtasks failed; AppIdPolicyConverter.exe exit=$($p.ExitCode) enable=$chg run=$run"
     }
-  } else {
-    & schtasks.exe /Run /TN $convTask
-    if ($LASTEXITCODE -ne 0) { throw "schtasks PolicyConverter run failed exit=$LASTEXITCODE" }
-    Start-Sleep -Seconds 3
+    return
   }
+  $deadline = (Get-Date).AddSeconds(30)
+  do {
+    Start-Sleep -Milliseconds 400
+    $st = (& schtasks.exe /Query /TN $convTask /FO LIST /V 2>&1 | Out-String)
+    if ($st -match 'Status:\s+Ready' -or $st -match 'Status:\s+Disabled') { break }
+  } while ((Get-Date) -lt $deadline)
 }
 `
 
