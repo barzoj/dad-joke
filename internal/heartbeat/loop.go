@@ -46,8 +46,14 @@ type Loop struct {
 	// NewClient overrides client construction (tests).
 	NewClient ClientFactory
 
-	// AppliedPolicyVersion is reported in heartbeats (0 until policy apply exists).
+	// AppliedPolicyVersion is reported in heartbeats when AppliedVersion is nil.
 	AppliedPolicyVersion int32
+
+	// AppliedVersion, when set, is read on every beat (policy apply loop).
+	AppliedVersion func() int32
+
+	// Policy receives desired_policy_version from successful heartbeats. Nil disables.
+	Policy PolicySink
 
 	// Jobs receives pending_job_ids asynchronously (non-blocking). Nil disables handoff.
 	Jobs jobs.PendingSink
@@ -225,7 +231,7 @@ func (l *Loop) beatOnce(ctx context.Context, client HeartbeatClient, cfg config.
 		AgentVersion:         l.Version,
 		Hostname:             hostname,
 		OsVersion:            l.Host.OSVersion(),
-		AppliedPolicyVersion: l.AppliedPolicyVersion,
+		AppliedPolicyVersion: l.appliedVersion(),
 		TimeZone:             zone,
 		UtcOffsetMinutes:     &offset,
 	}
@@ -240,6 +246,16 @@ func (l *Loop) beatOnce(ctx context.Context, client HeartbeatClient, cfg config.
 		// Non-blocking handoff — never stall heartbeat on a slow job.
 		l.Jobs.Enqueue(append([]string(nil), resp.JSON200.PendingJobIds...))
 	}
+	if l.Policy != nil && resp.JSON200 != nil {
+		l.Policy.NotifyDesired(resp.JSON200.DesiredPolicyVersion)
+	}
 	l.Log.Log("heartbeat: ok (machine_id=%s version=%s)", cfg.MachineID, l.Version)
 	return nil
+}
+
+func (l *Loop) appliedVersion() int32 {
+	if l.AppliedVersion != nil {
+		return l.AppliedVersion()
+	}
+	return l.AppliedPolicyVersion
 }

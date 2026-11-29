@@ -1,0 +1,353 @@
+package policyapply
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"github.com/barzoj/dad-joke/gen/go/agentapi"
+	"github.com/barzoj/dad-joke/internal/config"
+	"github.com/barzoj/dad-joke/internal/factsq"
+	"github.com/barzoj/dad-joke/internal/installer"
+	"github.com/barzoj/dad-joke/internal/policy"
+	"github.com/barzoj/dad-joke/internal/tzmap"
+	openapi_types "github.com/oapi-codegen/runtime/types"
+)
+
+// Logger is a minimal log sink.
+type Logger interface {
+	Log(format string, args ...any)
+}
+
+// NopLogger discards logs.
+type NopLogger struct{}
+
+// Log implements Logger.
+func (NopLogger) Log(string, ...any) {}
+
+// WriterLogger logs to stderr-style writers.
+type WriterLogger struct {
+	Printf func(format string, args ...any)
+}
+
+// Log implements Logger.
+func (l WriterLogger) Log(format string, args ...any) {
+	if l.Printf != nil {
+		l.Printf(format+"\n", args...)
+	}
+}
+
+// Applied holds the last cleanly applied policy version for heartbeats.
+type Applied struct {
+	n atomic.Int32
+}
+
+// Get returns the applied version.
+func (a *Applied) Get() int32 {
+	if a == nil {
+		return 0
+	}
+	return a.n.Load()
+}
+
+// Set stores the applied version.
+func (a *Applied) Set(v int32) {
+	if a == nil {
+		return
+	}
+	a.n.Store(v)
+}
+
+// ClientFactory builds an AgentAPI client for a validated backend URL.
+type ClientFactory func(backendURL string) (API, error)
+
+// API is the subset of the generated AgentAPI client used to fetch policy.
+type API interface {
+	GetPolicyWithResponse(ctx context.Context, params *agentapi.GetPolicyParams, reqEditors ...agentapi.RequestEditorFn) (*agentapi.GetPolicyResponse, error)
+}
+
+// BuildEnqueuer stores immutable fact batches.
+type BuildEnqueuer interface {
+	StreamID() string
+	EnqueueBuild(build func(streamID string, seq int64, dropped factsq.Dropped) ([]byte, error)) (seq int64, dropped factsq.Dropped, err error)
+}
+
+// Loop reconciles desired Administrative Templates when heartbeat reports a
+// newer desired_policy_version. Apply is serialized.
+type Loop struct {
+	ConfigPath string
+	Config     *config.Config
+	Log        Logger
+	Queue      BuildEnqueuer
+	Applied    *Applied
+	Paths      Paths
+	Host       Host
+	HTTPClient *http.Client
+	NewClient  ClientFactory
+	Zone       func() (iana string, offsetMinutes int32)
+	Now        func() time.Time
+
+	mu      sync.Mutex
+	desired atomic.Int32
+	wake    chan struct{}
+}
+
+// New returns a production policy apply loop sharing the facts queue and
+// applied-version store with heartbeat.
+func New(q BuildEnqueuer, applied *Applied) *Loop {
+	if applied == nil {
+		applied = &Applied{}
+	}
+	return &Loop{
+		ConfigPath: installer.DefaultPaths().ConfigPath,
+		Queue:      q,
+		Applied:    applied,
+		Paths:      DefaultPaths(),
+		Log: WriterLogger{Printf: func(format string, args ...any) {
+			_, _ = fmt.Fprintf(os.Stderr, format, args...)
+		}},
+		wake: make(chan struct{}, 1),
+	}
+}
+
+// NotifyDesired is the heartbeat sink. It must not block.
+func (l *Loop) NotifyDesired(version int32) {
+	if l == nil {
+		return
+	}
+	l.desired.Store(version)
+	if l.wake == nil {
+		return
+	}
+	select {
+	case l.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Run implements service.Agent.
+func (l *Loop) Run(ctx context.Context) error {
+	l.init()
+	l.loadApplied()
+	l.safeReconcile(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			l.logf("policyapply: loop stopping")
+			return ctx.Err()
+		case <-l.wake:
+			l.safeReconcile(ctx)
+		}
+	}
+}
+
+func (l *Loop) init() {
+	if l.Log == nil {
+		l.Log = NopLogger{}
+	}
+	if l.wake == nil {
+		l.wake = make(chan struct{}, 1)
+	}
+	if l.Applied == nil {
+		l.Applied = &Applied{}
+	}
+	if l.NewClient == nil {
+		l.NewClient = l.defaultNewClient
+	}
+	if l.Host == nil {
+		l.Host = defaultHost()
+	}
+	if l.ConfigPath == "" {
+		l.ConfigPath = installer.DefaultPaths().ConfigPath
+	}
+}
+
+func (l *Loop) host() Host {
+	if l.Host == nil {
+		l.Host = defaultHost()
+	}
+	return l.Host
+}
+
+func (l *Loop) paths() Paths {
+	p := l.Paths
+	if p.DataDir == "" {
+		p.DataDir = installer.DefaultPaths().DataDir
+	}
+	if p.GroupPolicyRoot == "" {
+		p.GroupPolicyRoot = defaultMachineGPO
+	}
+	if p.GroupPolicyUsersRoot == "" {
+		p.GroupPolicyUsersRoot = defaultUserGPO
+	}
+	return p
+}
+
+func (l *Loop) logf(format string, args ...any) {
+	if l.Log != nil {
+		l.Log.Log(format, args...)
+	}
+}
+
+func (l *Loop) loadApplied() {
+	man, err := loadManifest(l.host(), l.paths().ManifestPath())
+	if err != nil {
+		l.logf("policyapply: load manifest failed (fail closed): %v", err)
+		return
+	}
+	l.Applied.Set(man.AppliedVersion)
+}
+
+func (l *Loop) safeReconcile(ctx context.Context) {
+	if err := ctx.Err(); err != nil {
+		return
+	}
+	if err := l.reconcile(ctx); err != nil {
+		l.logf("policyapply: reconcile failed (continuing): %v", err)
+	}
+}
+
+func (l *Loop) reconcile(ctx context.Context) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	desired := l.desired.Load()
+	applied := l.Applied.Get()
+	if desired <= applied {
+		return nil
+	}
+
+	cfg, err := l.loadConfig()
+	if err != nil {
+		return err
+	}
+	backend := strings.TrimSpace(cfg.BackendURL)
+	if backend == "" {
+		return nil
+	}
+	client, err := l.NewClient(backend)
+	if err != nil {
+		l.emitResult(cfg, applied, false, "client: "+redactErr(err, cfg.Token))
+		return err
+	}
+
+	raw, version, status, err := fetchPolicy(ctx, client, cfg)
+	if err != nil {
+		l.emitResult(cfg, applied, false, redactErr(err, cfg.Token))
+		return err
+	}
+	if status == http.StatusNotFound {
+		l.emitResult(cfg, applied, false, "GET /v1/policy: 404")
+		return nil
+	}
+	if status != http.StatusOK {
+		l.emitResult(cfg, applied, false, fmt.Sprintf("GET /v1/policy: HTTP %d", status))
+		return nil
+	}
+
+	doc, err := policy.Decode(raw)
+	if err != nil {
+		l.emitResult(cfg, applied, false, err.Error())
+		return nil
+	}
+	if version <= 0 {
+		version = desired
+	}
+
+	errs := l.applyDocument(ctx, version, doc)
+	if len(errs) > 0 {
+		msg := formatElementErrors(errs)
+		l.emitResult(cfg, applied, false, msg)
+		return nil
+	}
+	l.Applied.Set(version)
+	l.emitResult(cfg, version, true, "")
+	l.logf("policyapply: applied version %d", version)
+	return nil
+}
+
+func (l *Loop) loadConfig() (config.Config, error) {
+	if l.Config != nil {
+		if err := l.Config.Validate(); err != nil {
+			return config.Config{}, err
+		}
+		return *l.Config, nil
+	}
+	return config.LoadFile(l.ConfigPath)
+}
+
+func (l *Loop) emitResult(cfg config.Config, version int32, ok bool, errMsg string) {
+	if l.Queue == nil {
+		return
+	}
+	zone := "UTC"
+	var offset int32
+	if l.Zone != nil {
+		zone, offset = l.Zone()
+	} else {
+		zone, offset = tzmap.Resolve(l.now())
+	}
+	var machineID openapi_types.UUID
+	if err := machineID.UnmarshalText([]byte(cfg.MachineID)); err != nil {
+		l.logf("policyapply: skip fact (machine_id): %v", err)
+		return
+	}
+	now := l.now().UTC()
+	data := agentapi.FactData{
+		Version: &version,
+		Ok:      &ok,
+	}
+	if !ok && errMsg != "" {
+		title := errMsg
+		if utf8.RuneCountInString(title) > 256 {
+			title = string([]rune(title)[:256])
+		}
+		data.Title = &title
+	}
+	item := agentapi.FactItem{
+		Ts:     now,
+		Kind:   agentapi.PolicyResult,
+		Plugin: pluginName,
+		DurS:   0,
+		Data:   data,
+	}
+	_, _, err := l.Queue.EnqueueBuild(func(streamID string, seq int64, dropped factsq.Dropped) ([]byte, error) {
+		sid, err := parseUUID(streamID)
+		if err != nil {
+			return nil, err
+		}
+		body := agentapi.PostFactsRequest{
+			MachineId:        machineID,
+			StreamId:         sid,
+			Seq:              seq,
+			SentAt:           now,
+			TimeZone:         zone,
+			UtcOffsetMinutes: &offset,
+			Facts:            []agentapi.FactItem{item},
+		}
+		return json.Marshal(body)
+	})
+	if err != nil {
+		l.logf("policyapply: enqueue policy.result failed: %v", err)
+	}
+}
+
+func (l *Loop) now() time.Time {
+	if l.Now != nil {
+		return l.Now()
+	}
+	return time.Now()
+}
+
+func parseUUID(s string) (openapi_types.UUID, error) {
+	var id openapi_types.UUID
+	err := id.UnmarshalText([]byte(strings.TrimSpace(s)))
+	return id, err
+}

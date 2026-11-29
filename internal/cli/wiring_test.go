@@ -13,6 +13,7 @@ import (
 	"github.com/barzoj/dad-joke/internal/factsq"
 	"github.com/barzoj/dad-joke/internal/factsup"
 	"github.com/barzoj/dad-joke/internal/installer"
+	"github.com/barzoj/dad-joke/internal/policyapply"
 	"github.com/barzoj/dad-joke/internal/sampler"
 	"github.com/barzoj/dad-joke/internal/service"
 	"github.com/barzoj/dad-joke/internal/sessionagent"
@@ -38,10 +39,10 @@ func TestInstallParsesSampleInterval(t *testing.T) {
 func TestDefaultAgentGroupHasSamplerUploaderAndSessionSupervisor(t *testing.T) {
 	t.Parallel()
 	g := DefaultAgentGroup()
-	if len(g) < 6 {
-		t.Fatalf("DefaultAgentGroup len=%d, want ≥6 (updater,heartbeat,jobs,sampler,factsup,sessionagent)", len(g))
+	if len(g) < 7 {
+		t.Fatalf("DefaultAgentGroup len=%d, want ≥7 (updater,heartbeat,jobs,sampler,factsup,sessionagent,policyapply)", len(g))
 	}
-	var sawSampler, sawUploader, sawSession bool
+	var sawSampler, sawUploader, sawSession, sawPolicy bool
 	for _, a := range g {
 		switch a.(type) {
 		case *sampler.Loop:
@@ -50,10 +51,12 @@ func TestDefaultAgentGroupHasSamplerUploaderAndSessionSupervisor(t *testing.T) {
 			sawUploader = true
 		case *sessionagent.Supervisor:
 			sawSession = true
+		case *policyapply.Loop:
+			sawPolicy = true
 		}
 	}
-	if !sawSampler || !sawUploader || !sawSession {
-		t.Fatalf("sampler=%v uploader=%v session=%v", sawSampler, sawUploader, sawSession)
+	if !sawSampler || !sawUploader || !sawSession || !sawPolicy {
+		t.Fatalf("sampler=%v uploader=%v session=%v policy=%v", sawSampler, sawUploader, sawSession, sawPolicy)
 	}
 	opts := DefaultServiceOptions()
 	if opts.Events == nil {
