@@ -11,9 +11,9 @@ import (
 )
 
 const (
-	alAllowGUID = "a61c8b2c-a319-4cd0-9690-d2177cad7b51"
-	alDenyGUID  = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-	alPathGUID  = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+	alAllowGUID   = "a61c8b2c-a319-4cd0-9690-d2177cad7b51"
+	alDenyGUID    = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	alPathGUID    = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 	alForeignGUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 )
 
@@ -119,6 +119,11 @@ func TestAppLocker_AppIDSvcStoppedAgentStartsIt(t *testing.T) {
 	user, pass := createStandardUser(t, "djal2_")
 	sid := userSID(t, user)
 	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
+
+	// Baseline: user can launch before deny (rules out leftover kernel policy).
+	if code, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err != nil {
+		t.Fatalf("pre-deny launch should succeed: exit=%d err=%v", code, err)
+	}
 
 	mustPowershell(t, `
 $ErrorActionPreference='SilentlyContinue'

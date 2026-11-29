@@ -4,6 +4,7 @@ package e2e_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -36,13 +37,30 @@ func quoteArg(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
 }
 
+// isAppLockerCreateDenied reports a CreateProcess failure caused by AppLocker /
+// Software Restriction Policy (Win32 ERROR_ACCESS_DISABLED_BY_POLICY / 1260),
+// including the localized "blocked by group policy" message. Other errors
+// (1314 privilege, scheduled-task registration, etc.) are not AppLocker blocks.
+func isAppLockerCreateDenied(err error) bool {
+	if err == nil {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) && errno == windows.ERROR_ACCESS_DISABLED_BY_POLICY {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "blocked by group policy")
+}
+
 // runAsUserCreateProcess launches exe as user. Prefers CreateProcessWithLogonW
 // (no SeAssignPrimaryTokenPrivilege). Falls back to CreateProcessAsUser, then
 // to a password scheduled task only when CreateProcess itself fails to create
-// a process. If CreateProcess succeeds but the process exits non-zero (AppLocker
-// often creates then kills on first thread), that is returned as an error and
-// we do not fall through — the deny already acted. A nil error means the probe
-// image ran to exit 0.
+// a process for a non-AppLocker reason. If CreateProcess fails to create with
+// ERROR_ACCESS_DISABLED_BY_POLICY / "blocked by group policy", that error is
+// returned immediately (no CPAU / scheduled-task fallthrough). If CreateProcess
+// succeeds but the process exits non-zero, that is returned and we do not fall
+// through. A nil error means the probe image ran to exit 0.
 func runAsUserCreateProcess(t *testing.T, user, pass, exe string, args []string, wait time.Duration) (exitCode int, err error) {
 	t.Helper()
 	code, created, err := createProcessWithLogonDetailed(t, user, pass, exe, args, wait)
@@ -50,11 +68,19 @@ func runAsUserCreateProcess(t *testing.T, user, pass, exe string, args []string,
 		t.Logf("CPWL created process exit=%d (0x%X) err=%v", code, uint32(code), err)
 		return code, err
 	}
+	if isAppLockerCreateDenied(err) {
+		t.Logf("CreateProcessWithLogonW blocked by AppLocker/group policy: %v", err)
+		return -1, err
+	}
 	t.Logf("CreateProcessWithLogonW did not create process (%v); trying CreateProcessAsUser", err)
 	code, created, err = createProcessAsUserDetailed(t, user, pass, exe, args, wait)
 	if created {
 		t.Logf("CPAU created process exit=%d (0x%X) err=%v", code, uint32(code), err)
 		return code, err
+	}
+	if isAppLockerCreateDenied(err) {
+		t.Logf("CreateProcessAsUser blocked by AppLocker/group policy: %v", err)
+		return -1, err
 	}
 	t.Logf("CreateProcessAsUser did not create process (%v); falling back to scheduled task", err)
 	return runAsUserViaTask(t, user, pass, exe, args, wait)
@@ -611,14 +637,39 @@ Remove-Item -LiteralPath %s -Force
 }
 
 // assertUserDeniedByAppLocker requires CreateProcess of the probe as the target
-// user to fail (API failure or non-zero exit after create). Test-AppLockerPolicy
-// and Effective XML are failure diagnostics only, not substitutes for a block.
+// user to fail to create with AppLocker / group policy (Win32 1260 /
+// ERROR_ACCESS_DISABLED_BY_POLICY, or "blocked by group policy"). Enforcement
+// can lag Set-AppLockerPolicy by a few seconds, so exit=0 is retried briefly.
+// 1314, Register-ScheduledTask failures, and other errs are not a pass.
+// Test-AppLockerPolicy and Effective XML are failure diagnostics only.
 func assertUserDeniedByAppLocker(t *testing.T, user, pass, sid, exe string, denyGUIDs ...string) {
 	t.Helper()
-	code, err := runAsUserCreateProcess(t, user, pass, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
-	if err != nil {
-		t.Logf("probe launch blocked as required: exit=%d err=%v", code, err)
-		return
+	deadline := time.Now().Add(10 * time.Second)
+	var code int
+	var err error
+	for {
+		code, err = runAsUserCreateProcess(t, user, pass, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
+		if isAppLockerCreateDenied(err) {
+			t.Logf("probe CreateProcess blocked by AppLocker as required: %v", err)
+			return
+		}
+		if err == nil {
+			// Still allowed — wait for appid.sys to pick up the deny.
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+			continue
+		}
+		// Non-AppLocker error is not a block (do not soft-pass on task/1314).
+		ctrl := controlDirectSetAppLocker(t, user, pass, sid, exe)
+		diag := dumpAppLockerLaunchDiagnostics(t, user, pass, sid, exe, code, err)
+		for _, id := range denyGUIDs {
+			if id != "" && !strings.Contains(strings.ToLower(diag), strings.ToLower(id)) {
+				t.Logf("note: deny GUID %s not found in diagnostic dump", id)
+			}
+		}
+		t.Fatalf("target user CreateProcess of probe must fail with AppLocker/group policy (1260); got exit=%d err=%v; %s\ndiagnostics:\n%s", code, err, ctrl, diag)
 	}
 	ctrl := controlDirectSetAppLocker(t, user, pass, sid, exe)
 	diag := dumpAppLockerLaunchDiagnostics(t, user, pass, sid, exe, code, err)
@@ -627,7 +678,7 @@ func assertUserDeniedByAppLocker(t *testing.T, user, pass, sid, exe string, deny
 			t.Logf("note: deny GUID %s not found in diagnostic dump", id)
 		}
 	}
-	t.Fatalf("target user CreateProcess of probe must fail after AppLocker deny (got exit=0); %s\ndiagnostics:\n%s", ctrl, diag)
+	t.Fatalf("target user CreateProcess of probe must fail with AppLocker/group policy (1260) after deny (got exit=0); %s\ndiagnostics:\n%s", ctrl, diag)
 }
 
 func ensureFileExists(t *testing.T, path string) {
