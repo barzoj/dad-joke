@@ -21,9 +21,18 @@ import (
 
 const (
 	createUnicodeEnvironment = 0x00000400
-	createNewConsole         = 0x00000010
-	logonWithProfile         = 0x00000001
+	// CREATE_NO_WINDOW: console apps (ping) must not require a window station.
+	// CREATE_NEW_CONSOLE yields STATUS_DLL_INIT_FAILED (0xC0000142) under elevated
+	// SSH / no interactive desktop on Windows 11 Pro; hosted windows-latest has a
+	// session so NEW_CONSOLE happened to exit 0 there — NO_WINDOW works on both.
+	createNoWindow   = 0x08000000
+	logonWithProfile = 0x00000001
+
+	statusDLLInitFailed = 0xC0000142
 )
+
+// createProcessFlags for CPWL/CPAU of probe/ping as a standard user.
+const createProcessFlags = createUnicodeEnvironment | createNoWindow
 
 var procCreateProcessWithLogonW = modAdvapi32.NewProc("CreateProcessWithLogonW")
 
@@ -89,6 +98,9 @@ func runAsUserCreateProcess(t *testing.T, user, pass, exe string, args []string,
 func exitCodeAsLaunchError(code int) error {
 	if code == 0 {
 		return nil
+	}
+	if uint32(code) == statusDLLInitFailed {
+		return fmt.Errorf("launch exit=0xC0000142 (STATUS_DLL_INIT_FAILED / no window station — helper failure, not AppLocker)")
 	}
 	return fmt.Errorf("launch exit=%d (0x%X)", code, uint32(code))
 }
@@ -158,7 +170,7 @@ func createProcessWithLogonDetailed(t *testing.T, user, pass, exe string, args [
 		uintptr(logonWithProfile),
 		uintptr(unsafe.Pointer(appName)),
 		uintptr(unsafe.Pointer(cmdPtr)),
-		uintptr(createUnicodeEnvironment|createNewConsole),
+		uintptr(createProcessFlags),
 		0,
 		0,
 		uintptr(unsafe.Pointer(&si)),
@@ -212,7 +224,7 @@ func createProcessAsUserDetailed(t *testing.T, user, pass, exe string, args []st
 		nil,
 		nil,
 		false,
-		createUnicodeEnvironment|createNewConsole,
+		createProcessFlags,
 		nil,
 		nil,
 		&si,
@@ -292,54 +304,53 @@ func truncateAL(s string, n int) string {
 	return s[:n] + "..."
 }
 
+// startAsUserAsync starts exe as user via CreateProcessWithLogonW and returns
+// the PID without waiting. Does not use CreateProcessAsUser (needs
+// SeAssignPrimaryTokenPrivilege, absent for elevated admin on Pro). Uses
+// CREATE_NO_WINDOW so console probes run without an interactive window station.
 func startAsUserAsync(t *testing.T, user, pass, exe string, args []string) (pid uint32, err error) {
 	t.Helper()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	token, err := logonUser(user, ".", pass, logonInteractive)
-	if err != nil {
-		token, err = logonUser(user, ".", pass, logonNetwork)
-		if err != nil {
-			return 0, fmt.Errorf("LogonUser: %w", err)
-		}
-	}
-	defer token.Close()
-
-	var primary windows.Token
-	if err := windows.DuplicateTokenEx(token, windows.MAXIMUM_ALLOWED, nil, windows.SecurityImpersonation, windows.TokenPrimary, &primary); err != nil {
-		return 0, fmt.Errorf("DuplicateTokenEx: %w", err)
-	}
-	defer primary.Close()
-
-	parts := []string{quoteArg(exe)}
-	for _, a := range args {
-		parts = append(parts, quoteArg(a))
-	}
-	cmdline := strings.Join(parts, " ")
-	cmdPtr, err := syscall.UTF16PtrFromString(cmdline)
+	u, err := syscall.UTF16PtrFromString(user)
 	if err != nil {
 		return 0, err
 	}
-	appName, _ := syscall.UTF16PtrFromString(exe)
+	d, err := syscall.UTF16PtrFromString(".")
+	if err != nil {
+		return 0, err
+	}
+	p, err := syscall.UTF16PtrFromString(pass)
+	if err != nil {
+		return 0, err
+	}
+	appName, cmdPtr, err := buildCmdline(exe, args)
+	if err != nil {
+		return 0, err
+	}
 
 	var si windows.StartupInfo
 	si.Cb = uint32(unsafe.Sizeof(si))
 	var pi windows.ProcessInformation
-	if err := windows.CreateProcessAsUser(
-		primary,
-		appName,
-		cmdPtr,
-		nil,
-		nil,
-		false,
-		createUnicodeEnvironment|createNewConsole,
-		nil,
-		nil,
-		&si,
-		&pi,
-	); err != nil {
-		return 0, err
+	r1, _, e1 := procCreateProcessWithLogonW.Call(
+		uintptr(unsafe.Pointer(u)),
+		uintptr(unsafe.Pointer(d)),
+		uintptr(unsafe.Pointer(p)),
+		uintptr(logonWithProfile),
+		uintptr(unsafe.Pointer(appName)),
+		uintptr(unsafe.Pointer(cmdPtr)),
+		uintptr(createProcessFlags),
+		0,
+		0,
+		uintptr(unsafe.Pointer(&si)),
+		uintptr(unsafe.Pointer(&pi)),
+	)
+	if r1 == 0 {
+		if e1 != nil {
+			return 0, e1
+		}
+		return 0, syscall.EINVAL
 	}
 	_ = windows.CloseHandle(pi.Thread)
 	pid = pi.ProcessId

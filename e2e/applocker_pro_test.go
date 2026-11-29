@@ -50,9 +50,7 @@ func TestAppLockerPro_AlreadyRunningSurvivesDeny(t *testing.T) {
 	if !processAlive(t, pid) {
 		t.Fatal("already-running probe must still be alive after AppLocker deny (not a failure of the product — assert this)")
 	}
-	if _, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err == nil {
-		t.Fatal("new launch by target user must be blocked")
-	}
+	assertProUserDeniedByAppLocker(t, user, pass, probe)
 
 	// Event 8004 on Microsoft-Windows-AppLocker/EXE and DLL.
 	deadline := time.Now().Add(30 * time.Second)
@@ -101,15 +99,11 @@ func TestAppLockerPro_TeardownFlushRequired(t *testing.T) {
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
 	mock.waitApplied(t, 1, 180*time.Second)
-	if _, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err == nil {
-		t.Fatal("expected block before teardown")
-	}
+	assertProUserDeniedByAppLocker(t, user, pass, probe)
 
 	mock.SetDocument(2, e2eEmptyDoc())
 	mock.waitApplied(t, 2, 180*time.Second)
-	if _, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err != nil {
-		t.Fatalf("after agent teardown+flush, user must launch: %v", err)
-	}
+	assertProUserMustLaunch(t, user, pass, probe, "after agent teardown+flush")
 
 	// Control: re-apply deny, then Set-AppLockerPolicy NotConfigured WITHOUT
 	// gpupdate /force. AppIDSvc can keep cached effective rules — a teardown
@@ -130,14 +124,54 @@ Set-AppLockerPolicy -XmlPolicy $path
 Remove-Item $path -Force
 # Deliberately do NOT gpupdate /force here.
 `)
-	if _, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err == nil {
-		t.Fatal("control check: NotConfigured without flush must still block (proves flush is required)")
-	}
+	assertProUserDeniedByAppLocker(t, user, pass, probe)
 	mustPowershell(t, `gpupdate.exe /force | Out-Null`)
-	if _, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err != nil {
-		t.Fatalf("after explicit flush, user must launch: %v", err)
-	}
+	assertProUserMustLaunch(t, user, pass, probe, "after explicit flush")
 	clearAppLockerE2E(t)
+}
+
+// assertProUserDeniedByAppLocker requires CPWL create-fail with AppLocker /
+// group policy (1260). Any other err (1314, 0xC0000142, task registration) is
+// not a deny pass.
+func assertProUserDeniedByAppLocker(t *testing.T, user, pass, exe string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	var code int
+	var err error
+	for {
+		code, err = runAsUserCreateProcess(t, user, pass, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
+		if isAppLockerCreateDenied(err) {
+			t.Logf("probe CreateProcess blocked by AppLocker as required: %v", err)
+			return
+		}
+		if err == nil {
+			if time.Now().After(deadline) {
+				t.Fatalf("new launch by target user must be blocked by AppLocker/group policy (1260); got exit=0")
+			}
+			time.Sleep(250 * time.Millisecond)
+			continue
+		}
+		t.Fatalf("new launch by target user must be blocked by AppLocker/group policy (1260); got exit=%d err=%v", code, err)
+	}
+}
+
+// assertProUserMustLaunch requires process create AND exit 0. 0xC0000142 is a
+// helper failure (no window station), not a successful launch and not AppLocker.
+func assertProUserMustLaunch(t *testing.T, user, pass, exe, when string) {
+	t.Helper()
+	deadline := time.Now().Add(90 * time.Second)
+	var code int
+	var err error
+	for {
+		code, err = runAsUserCreateProcess(t, user, pass, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s, user must launch (create+exit=0): exit=%d err=%v", when, code, err)
+		}
+		time.Sleep(2 * time.Second)
+	}
 }
 
 func TestAppLockerPro_AdminSessionUnaffected(t *testing.T) {
