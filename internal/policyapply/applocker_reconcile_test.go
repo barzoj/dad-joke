@@ -52,8 +52,8 @@ func TestReconcile_AppLockerApplyAndNoOp(t *testing.T) {
 	if len(host.appLockerSets) != 1 {
 		t.Fatalf("Set-AppLockerPolicy calls=%d", len(host.appLockerSets))
 	}
-	if host.flushCount != 1 {
-		t.Fatalf("flush=%d want 1 after apply", host.flushCount)
+	if host.flushCount != 0 {
+		t.Fatalf("flush=%d want 0 on apply (flush only on teardown)", host.flushCount)
 	}
 	if !strings.Contains(host.appLockerSets[0], testDenyGUID) {
 		t.Fatal("deny missing from effective policy")
@@ -65,12 +65,11 @@ func TestReconcile_AppLockerApplyAndNoOp(t *testing.T) {
 
 	// Re-apply same version: no fetch, no AppLocker rewrite.
 	setsBefore := len(host.appLockerSets)
-	flushBefore := host.flushCount
 	l.desired.Store(1)
 	if err := l.reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if api.gets != 1 || len(host.appLockerSets) != setsBefore || host.flushCount != flushBefore {
+	if api.gets != 1 || len(host.appLockerSets) != setsBefore || host.flushCount != 0 {
 		t.Fatalf("no-op broken gets=%d sets=%d flush=%d", api.gets, len(host.appLockerSets), host.flushCount)
 	}
 }
@@ -97,9 +96,8 @@ func TestReconcile_AppLockerTeardownFlushes(t *testing.T) {
 	if l.Applied.Get() != 2 {
 		t.Fatalf("applied=%d", l.Applied.Get())
 	}
-	// Apply flushes once; teardown flushes again.
-	if host.flushCount < 2 {
-		t.Fatalf("flush=%d want >=2 (apply + teardown flush AppIDSvc cache)", host.flushCount)
+	if host.flushCount != 1 {
+		t.Fatalf("flush=%d want 1 (teardown must flush AppIDSvc cache)", host.flushCount)
 	}
 	last := host.appLockerSets[len(host.appLockerSets)-1]
 	if strings.Contains(last, testDenyGUID) {

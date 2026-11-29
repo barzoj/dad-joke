@@ -109,14 +109,14 @@ func (l *Loop) applyAppLockerExe(ctx context.Context, desired, previous ExePolic
 	if err := h.SetAppLockerPolicyXML(ctx, xmlDoc); err != nil {
 		return err
 	}
-	// Always flush after Set-AppLockerPolicy. Teardown without flush leaves
-	// AppIDSvc's cached deny in force (issue #62 / T-24); on some Server
-	// images a flush is also required before new denies become effective.
-	if err := h.FlushAppLockerCache(ctx); err != nil {
-		if EmptyExePolicy(desired) {
+	if EmptyExePolicy(desired) {
+		// Teardown must flush AppIDSvc effective cache; clearing local store alone
+		// leaves denies in force (issue #62 / T-24). Apply-time Set-AppLockerPolicy
+		// is enough for new denies (spike / Pro); gpupdate after Set can race the
+		// APPID driver load on Server images.
+		if err := h.FlushAppLockerCache(ctx); err != nil {
 			return fmt.Errorf("deny-flush: %w", err)
 		}
-		return fmt.Errorf("applocker flush: %w", err)
 	}
 	return nil
 }

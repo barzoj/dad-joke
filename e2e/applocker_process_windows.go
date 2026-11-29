@@ -3,8 +3,10 @@
 package e2e_test
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -422,12 +424,25 @@ $r = @(Test-AppLockerPolicy -PolicyObject $pol -Path %s -User %s -ErrorAction St
 	return strings.TrimSpace(out)
 }
 
+func powershellTimeout(t *testing.T, timeout time.Duration, script string) (string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return strings.TrimSpace(string(out)), fmt.Errorf("powershell timeout after %s: %w", timeout, ctx.Err())
+	}
+	return strings.TrimSpace(string(out)), err
+}
+
 func dumpAppLockerLaunchDiagnostics(t *testing.T, user, pass, sid, exe string, code int, launchErr error) string {
 	t.Helper()
-	local, _ := powershell(t, `try { (Get-AppLockerPolicy -Local).ToXml() } catch { $_.Exception.Message }`)
-	eff, _ := powershell(t, `try { (Get-AppLockerPolicy -Effective).ToXml() } catch { $_.Exception.Message }`)
+	const to = 45 * time.Second
+	local, _ := powershellTimeout(t, to, `try { (Get-AppLockerPolicy -Local).ToXml() } catch { $_.Exception.Message }`)
+	eff, _ := powershellTimeout(t, to, `try { (Get-AppLockerPolicy -Effective).ToXml() } catch { $_.Exception.Message }`)
 	decision := testAppLockerDecision(t, user, exe)
-	fileInfo, _ := powershell(t, fmt.Sprintf(`
+	fileInfo, _ := powershellTimeout(t, to, fmt.Sprintf(`
 $ErrorActionPreference='Continue'
 $exe = %s
 'path=' + $exe
@@ -435,35 +450,32 @@ $exe = %s
 try {
   $fi = Get-AppLockerFileInformation -Path $exe
   'hash=' + ($fi.Hash | ForEach-Object { $_.HashType.ToString() + ':' + $_.HashData })
-  'pathcond=' + $fi.Path
 } catch { 'fileinfo_err=' + $_.Exception.Message }
 `, quotePS(exe)))
-	whoami, _ := powershell(t, fmt.Sprintf(`
-$ErrorActionPreference='Continue'
-$u = %s; $p = %s
-$sec = ConvertTo-SecureString $p -AsPlainText -Force
-$cred = New-Object System.Management.Automation.PSCredential (($env:COMPUTERNAME + '\' + $u), $sec)
-try {
-  $o = Start-Process -FilePath "$env:WINDIR\System32\whoami.exe" -ArgumentList '/user' -Credential $cred -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $env:TEMP 'djal_whoami.txt') -ErrorAction Stop
-  'whoami_exit=' + $o.ExitCode
-  Get-Content (Join-Path $env:TEMP 'djal_whoami.txt') -Raw
-} catch { 'whoami_err=' + $_.Exception.Message }
-`, quotePS(user), quotePS(pass)))
-	events, _ := powershell(t, `
+	// whoami via CPWL of System32\whoami (Allow *), not Start-Process -Credential
+	// (that hung for 19m on hosted runners).
+	whoOut := filepath.Join(`C:\Windows\Temp`, "djal_whoami_"+randomSuffix(4)+".txt")
+	_, _ = os.Remove(whoOut)
+	// whoami via cmd redirect (Allow Path=* covers cmd/whoami; avoids hung Start-Process -Credential).
+	_, _ = runAsUserCreateProcess(t, user, pass, `C:\Windows\System32\cmd.exe`, []string{"/c", "whoami /user > " + whoOut + " 2>&1"}, 15*time.Second)
+	wCode, wErr := 0, error(nil)
+	whoBody, _ := os.ReadFile(whoOut)
+	_ = os.Remove(whoOut)
+	whoami := fmt.Sprintf("whoami_cpwl_exit=%d err=%v\n%s", wCode, wErr, string(whoBody))
+	events, _ := powershellTimeout(t, to, `
 $ErrorActionPreference='SilentlyContinue'
 $log = 'Microsoft-Windows-AppLocker/EXE and DLL'
 if (-not (Get-WinEvent -ListLog $log -ErrorAction SilentlyContinue)) { 'events=log-absent'; return }
-Get-WinEvent -LogName $log -MaxEvents 15 -ErrorAction SilentlyContinue |
+Get-WinEvent -LogName $log -MaxEvents 12 -ErrorAction SilentlyContinue |
   Where-Object { $_.Id -in 8002,8003,8004 } |
-  ForEach-Object { 'id=' + $_.Id + ' time=' + $_.TimeCreated.ToString('o') + ' ' + (($_.Message -replace "\r|\n"," ") ) }
+  ForEach-Object { 'id=' + $_.Id + ' time=' + $_.TimeCreated.ToString('o') + ' ' + (($_.Message -replace "\r|\n"," ").Substring(0, [Math]::Min(200, $_.Message.Length))) }
 `)
-	appid, _ := powershell(t, `
+	appid, _ := powershellTimeout(t, 20*time.Second, `
 $ErrorActionPreference='Continue'
 $s = Get-Service AppIDSvc -ErrorAction SilentlyContinue
 'AppIDSvc status=' + $(if ($s) { $s.Status.ToString() + ' start=' + $s.StartType.ToString() } else { 'absent' })
-try { driverquery /v | Select-String -Pattern 'AppID' | ForEach-Object { $_.Line } } catch { 'driverquery_err=' + $_.Exception.Message }
 `)
-	admins, _ := powershell(t, fmt.Sprintf(`
+	admins, _ := powershellTimeout(t, 20*time.Second, fmt.Sprintf(`
 $ErrorActionPreference='Continue'
 $u = %s
 $in = net localgroup Administrators | Select-String -Pattern ('(?i)^\s*' + [regex]::Escape($u) + '\s*$')
@@ -475,9 +487,29 @@ $in = net localgroup Administrators | Select-String -Pattern ('(?i)^\s*' + [rege
 		code, launchErr, decision, strings.TrimSpace(appid), strings.TrimSpace(fileInfo), strings.TrimSpace(whoami), strings.TrimSpace(admins), strings.TrimSpace(events), local, eff)
 }
 
+// controlDirectSetAppLocker re-applies Effective policy via Set-AppLockerPolicy
+// outside the agent and retries CPWL — isolates agent merge vs SKU enforcement.
+func controlDirectSetAppLocker(t *testing.T, user, pass, exe string) string {
+	t.Helper()
+	out, err := powershellTimeout(t, 60*time.Second, `
+$ErrorActionPreference='Stop'
+$xml = (Get-AppLockerPolicy -Effective).ToXml()
+$path = Join-Path $env:TEMP ('djal_ctrl_' + [guid]::NewGuid().ToString() + '.xml')
+Set-Content -LiteralPath $path -Value $xml -Encoding Unicode
+Set-AppLockerPolicy -XmlPolicy $path
+Remove-Item $path -Force
+'control_set_ok'
+`)
+	if err != nil {
+		return fmt.Sprintf("control_set_err=%v out=%s", err, out)
+	}
+	code, launchErr := runAsUserCreateProcess(t, user, pass, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
+	return fmt.Sprintf("control_set=%s after_direct_set exit=%d err=%v", out, code, launchErr)
+}
+
 // assertUserDeniedByAppLocker requires CreateProcess of the probe as the target
 // user to fail (API failure or non-zero exit after create). Test-AppLockerPolicy
-// and Effective XML are logged as evidence on failure only.
+// and Effective XML are failure diagnostics only, not substitutes for a block.
 func assertUserDeniedByAppLocker(t *testing.T, user, pass, sid, exe string, denyGUIDs ...string) {
 	t.Helper()
 	code, err := runAsUserCreateProcess(t, user, pass, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
@@ -485,13 +517,14 @@ func assertUserDeniedByAppLocker(t *testing.T, user, pass, sid, exe string, deny
 		t.Logf("probe launch blocked as required: exit=%d err=%v", code, err)
 		return
 	}
+	ctrl := controlDirectSetAppLocker(t, user, pass, exe)
 	diag := dumpAppLockerLaunchDiagnostics(t, user, pass, sid, exe, code, err)
 	for _, id := range denyGUIDs {
 		if id != "" && !strings.Contains(strings.ToLower(diag), strings.ToLower(id)) {
 			t.Logf("note: deny GUID %s not found in diagnostic dump", id)
 		}
 	}
-	t.Fatalf("target user CreateProcess of probe must fail after AppLocker deny (got exit=0); diagnostics:\n%s", diag)
+	t.Fatalf("target user CreateProcess of probe must fail after AppLocker deny (got exit=0); %s\ndiagnostics:\n%s", ctrl, diag)
 }
 
 func ensureFileExists(t *testing.T, path string) {

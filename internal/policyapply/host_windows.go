@@ -117,7 +117,7 @@ $p.ToXml()
 }
 
 func (osHost) SetAppLockerPolicyXML(ctx context.Context, xml string) error {
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	dir := os.TempDir()
 	f, err := os.CreateTemp(dir, "dadjoke-applocker-*.xml")
@@ -133,8 +133,9 @@ func (osHost) SetAppLockerPolicyXML(ctx context.Context, xml string) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	// Write Unicode (UTF-16 LE) for Set-AppLockerPolicy, apply, then bounce
-	// AppIDSvc so the APPID driver reloads the local store before new launches.
+	// UTF-16 LE (Unicode) matches how secpol/AppLocker MMC writes policy XML.
+	// Do not Restart-Service AppIDSvc here: bouncing the service can drop the
+	// in-memory APPID policy while Get-AppLockerPolicy still shows Local/Effective.
 	script := fmt.Sprintf(`
 $ErrorActionPreference='Stop'
 $utf8Path = %s
@@ -143,12 +144,6 @@ $raw = Get-Content -LiteralPath $utf8Path -Raw -Encoding UTF8
 Set-Content -LiteralPath $unicodePath -Value $raw -Encoding Unicode
 try {
   Set-AppLockerPolicy -XmlPolicy $unicodePath
-  $s = Get-Service -Name 'AppIDSvc' -ErrorAction Stop
-  if ($s.StartType -eq 'Disabled') { Set-Service -Name 'AppIDSvc' -StartupType Automatic }
-  Restart-Service -Name 'AppIDSvc' -Force -ErrorAction SilentlyContinue
-  Start-Service -Name 'AppIDSvc' -ErrorAction SilentlyContinue
-  $s = Get-Service -Name 'AppIDSvc'
-  if ($s.Status -ne 'Running') { throw "AppIDSvc status=$($s.Status) after Set-AppLockerPolicy" }
 } finally {
   Remove-Item -LiteralPath $unicodePath -Force -ErrorAction SilentlyContinue
 }
