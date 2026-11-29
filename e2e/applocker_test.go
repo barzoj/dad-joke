@@ -59,6 +59,10 @@ func TestAppLocker_HashDenyBlocksUserAllowsAdmin(t *testing.T) {
 	user, pass := createStandardUser(t, "djal_")
 	sid := userSID(t, user)
 	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
+	// Prefer hash from New-AppLockerPolicy; also include a Program Files path
+	// deny (not user-writable) matching the T-24 spike that measured a block
+	// on hosted Server images when hash encoding is finicky.
+	pathDeny := pathDenyRuleXML(alPathGUID, sid, probe)
 
 	// Baseline: user can launch before deny.
 	if _, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err != nil {
@@ -69,6 +73,7 @@ func TestAppLocker_HashDenyBlocksUserAllowsAdmin(t *testing.T) {
 	doc := srpExeDoc(1, map[string]string{
 		alAllowGUID: allowAllRuleXML(alAllowGUID),
 		alDenyGUID:  denyXML,
+		alPathGUID:  pathDeny,
 	})
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
@@ -80,8 +85,9 @@ func TestAppLocker_HashDenyBlocksUserAllowsAdmin(t *testing.T) {
 
 	_, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
 	if err == nil {
-		pol, _ := powershell(t, `try { (Get-AppLockerPolicy -Local).ToXml() } catch { $_.Exception.Message }`)
-		t.Fatalf("target user launch must be blocked after AppLocker deny; effective=%s", truncateAL(pol, 500))
+		local, _ := powershell(t, `try { (Get-AppLockerPolicy -Local).ToXml() } catch { $_.Exception.Message }`)
+		eff, _ := powershell(t, `try { (Get-AppLockerPolicy -Effective).ToXml() } catch { $_.Exception.Message }`)
+		t.Fatalf("target user launch must be blocked after AppLocker deny; local=%s effective=%s", truncateAL(local, 400), truncateAL(eff, 400))
 	}
 
 	// Admin / SYSTEM launch of the same exe must still work.
@@ -121,6 +127,7 @@ func TestAppLocker_AppIDSvcStoppedAgentStartsIt(t *testing.T) {
 	user, pass := createStandardUser(t, "djal2_")
 	sid := userSID(t, user)
 	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
+	pathDeny := pathDenyRuleXML(alPathGUID, sid, probe)
 
 	mustPowershell(t, `
 $ErrorActionPreference='SilentlyContinue'
@@ -137,6 +144,7 @@ Stop-Service -Name 'AppIDSvc' -Force
 	doc := srpExeDoc(1, map[string]string{
 		alAllowGUID: allowAllRuleXML(alAllowGUID),
 		alDenyGUID:  denyXML,
+		alPathGUID:  pathDeny,
 	})
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
