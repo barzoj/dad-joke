@@ -69,15 +69,57 @@ func TestMergeAppendsNewOwned(t *testing.T) {
 	}
 }
 
+func TestGPTVersionWordsMachineVsUser(t *testing.T) {
+	t.Parallel()
+	machine := BumpMachine(GPT{})
+	if machine.MachineVersion != 1 || machine.UserVersion != 0 {
+		t.Fatalf("machine words computer=%d user=%d", machine.MachineVersion, machine.UserVersion)
+	}
+	menc := EncodeGPT(machine)
+	if !bytes.Contains(menc, []byte("Version=1\r\n")) {
+		t.Fatalf("machine Version: %s", menc)
+	}
+	if !bytes.Contains(menc, []byte("gPCMachineExtensionNames=")) || bytes.Contains(menc, []byte("gPCUserExtensionNames=")) {
+		t.Fatalf("machine extensions: %s", menc)
+	}
+	if !bytes.Contains(menc, []byte(CSERegistry)) || !bytes.Contains(menc, []byte(ToolMachine)) {
+		t.Fatalf("machine CSE: %s", menc)
+	}
+
+	user := BumpUser(GPT{})
+	if user.UserVersion != 1 || user.MachineVersion != 0 {
+		t.Fatalf("user words computer=%d user=%d", user.MachineVersion, user.UserVersion)
+	}
+	uenc := EncodeGPT(user)
+	if !bytes.Contains(uenc, []byte("Version=65536\r\n")) {
+		t.Fatalf("per-user Version: %s", uenc)
+	}
+	if !bytes.Contains(uenc, []byte("gPCUserExtensionNames=")) || bytes.Contains(uenc, []byte("gPCMachineExtensionNames=")) {
+		t.Fatalf("user extensions: %s", uenc)
+	}
+	if !bytes.Contains(uenc, []byte(CSERegistry)) || !bytes.Contains(uenc, []byte(ToolUser)) {
+		t.Fatalf("user CSE: %s", uenc)
+	}
+
+	both := ParseGPT(EncodeGPT(GPT{MachineVersion: 9, UserVersion: 7}))
+	if both.MachineVersion != 9 || both.UserVersion != 7 {
+		t.Fatalf("round-trip computer=%d user=%d", both.MachineVersion, both.UserVersion)
+	}
+	split := ParseGPT([]byte("[General]\r\nVersion=65537\r\n"))
+	if split.UserVersion != 1 || split.MachineVersion != 1 {
+		t.Fatalf("65537 computer=%d user=%d", split.MachineVersion, split.UserVersion)
+	}
+}
+
 func TestGPTBumpPreservesForeignExtAndWraps(t *testing.T) {
 	t.Parallel()
 	raw := []byte("[General]\r\nVersion=1\r\ngPCMachineExtensionNames=[{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}]\r\n")
 	g := ParseGPT(raw)
-	if g.UserVersion != 1 || g.MachineVersion != 0 {
-		t.Fatalf("parsed words machine=%d user=%d", g.MachineVersion, g.UserVersion)
+	if g.MachineVersion != 1 || g.UserVersion != 0 {
+		t.Fatalf("parsed words computer=%d user=%d", g.MachineVersion, g.UserVersion)
 	}
 	g = BumpMachine(g)
-	if g.MachineVersion != 1 {
+	if g.MachineVersion != 2 {
 		t.Fatalf("machine version=%d", g.MachineVersion)
 	}
 	if !bytes.Contains([]byte(g.MachineExt), []byte("AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA")) {
@@ -91,14 +133,17 @@ func TestGPTBumpPreservesForeignExtAndWraps(t *testing.T) {
 	if g.MachineVersion != 1 {
 		t.Fatalf("wrap: %d", g.MachineVersion)
 	}
-
-	u := BumpUser(GPT{})
-	if u.UserVersion != 1 {
-		t.Fatalf("user version=%d", u.UserVersion)
+	wrapped := EncodeGPT(g)
+	if !bytes.Contains(wrapped, []byte("Version=1\r\n")) {
+		t.Fatalf("wrapped computer word: %s", wrapped)
 	}
-	enc := EncodeGPT(u)
-	if !bytes.Contains(enc, []byte(CSERegistry)) || !bytes.Contains(enc, []byte(ToolUser)) {
-		t.Fatalf("user gpt: %s", enc)
+
+	u := BumpUser(GPT{UserVersion: 0xffff})
+	if u.UserVersion != 1 || u.MachineVersion != 0 {
+		t.Fatalf("user wrap computer=%d user=%d", u.MachineVersion, u.UserVersion)
+	}
+	if !bytes.Contains(EncodeGPT(u), []byte("Version=65536\r\n")) {
+		t.Fatalf("wrapped user word: %s", EncodeGPT(u))
 	}
 }
 

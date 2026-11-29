@@ -368,9 +368,11 @@ Native policy spike (T-24): `go test -tags=spike ./e2e/policy-spike/...` on Wind
 
 Windows E2E (`go test -tags=e2e ./e2e/...`) runs Administrative Templates apply against a mock AgentAPI on GitHub-hosted `windows-latest`. Windows 11 Pro interactive cases (`TestPolicyApplyPro_*`) are in the same package and stay off unless `DAD_JOKE_E2E_WIN11_PRO=1` (they need a console session of the target standard user; hosted CI must not set this):
 
+`go test` runs with the `e2e` directory as its working directory, so `DAD_JOKE_BIN` must be an absolute path to `dad-joke.exe`.
+
 ```powershell
 $env:DAD_JOKE_E2E_WIN11_PRO='1'
-$env:DAD_JOKE_BIN='.\dad-joke.exe'
+$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
 go test -tags=e2e -timeout 30m ./e2e -run 'TestPolicyApplyPro_'
 ```
 

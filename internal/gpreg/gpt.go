@@ -57,8 +57,10 @@ func ParseGPT(raw []byte) GPT {
 		}
 		if m := reVersion.FindStringSubmatch(trim); m != nil && (!sawSection || inGeneral) {
 			v, _ := strconv.ParseUint(m[1], 10, 32)
-			g.MachineVersion = uint16((v >> 16) & 0xffff) // #nosec G115
-			g.UserVersion = uint16(v & 0xffff)            // #nosec G115
+			// MS-GPOL file-system version: upper 16 bits are the user
+			// configuration version; lower 16 bits are the computer version.
+			g.UserVersion = uint16((v >> 16) & 0xffff) // #nosec G115
+			g.MachineVersion = uint16(v & 0xffff)      // #nosec G115
 			continue
 		}
 		if m := reMachineExt.FindStringSubmatch(trim); m != nil && (!sawSection || inGeneral) {
@@ -78,8 +80,9 @@ func ParseGPT(raw []byte) GPT {
 }
 
 // EncodeGPT writes a GPT.INI body with CRLF line endings.
+// Version = (user version << 16) | computer version (MS-GPOL).
 func EncodeGPT(g GPT) []byte {
-	version := (uint32(g.MachineVersion) << 16) | uint32(g.UserVersion)
+	version := (uint32(g.UserVersion) << 16) | uint32(g.MachineVersion)
 	var b strings.Builder
 	b.WriteString("[General]\r\n")
 	fmt.Fprintf(&b, "Version=%d\r\n", version)
@@ -99,16 +102,20 @@ func EncodeGPT(g GPT) []byte {
 	return []byte(b.String())
 }
 
-// BumpMachine increments the machine version word and ensures the registry CSE
-// pair is listed. Existing extension entries are preserved.
+// BumpMachine increments the computer version (low 16 bits of Version) and
+// ensures the registry CSE pair is listed. Existing extension entries are
+// preserved. The first bump of an empty machine GPT.INI is Version=1.
 func BumpMachine(g GPT) GPT {
 	g.MachineVersion = nextWord(g.MachineVersion)
 	g.MachineExt = EnsureExtPair(g.MachineExt, CSERegistry, ToolMachine)
 	return g
 }
 
-// BumpUser increments the user version word and ensures the registry CSE pair
-// is listed. For per-user gpt.ini, MachineVersion is left at 0.
+// BumpUser increments the user version (high 16 bits of Version) and ensures
+// the registry CSE pair is listed. Existing extension entries are preserved.
+// The computer word is left unchanged. The first bump of an empty per-user
+// gpt.ini is Version=65536; a user word of 0 is what Windows treats as an
+// empty per-user Local GPO.
 func BumpUser(g GPT) GPT {
 	g.UserVersion = nextWord(g.UserVersion)
 	g.UserExt = EnsureExtPair(g.UserExt, CSERegistry, ToolUser)

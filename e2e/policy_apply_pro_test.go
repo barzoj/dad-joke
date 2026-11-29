@@ -11,10 +11,12 @@ import (
 )
 
 // win11ProInteractive is off by default so hosted CI neither skip-fails nor hangs.
-// Local Windows 11 Pro workstation (elevated), with a standard user at the console
-// for the logged-on cases:
+// Local Windows 11 Pro workstation (elevated). DAD_JOKE_BIN must be an absolute
+// path; go test's working directory is e2e, so a relative .\dad-joke.exe misses
+// the binary. A standard user must be at the console for the logged-on cases:
 //
 //	$env:DAD_JOKE_E2E_WIN11_PRO='1'
+//	$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
 //	go test -tags=e2e -timeout 30m ./e2e -run 'TestPolicyApplyPro_'
 func win11ProInteractive(t *testing.T) bool {
 	t.Helper()

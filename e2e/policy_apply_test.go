@@ -344,6 +344,9 @@ func TestPolicyApply_MachineMarkerAndForeignSurvive(t *testing.T) {
 	if !strings.Contains(strings.ToUpper(string(gpt)), "35378EAC-683F-11D2-A89A-00C04FBBCFA2") {
 		t.Fatalf("GPT.INI missing registry CSE: %s", gpt)
 	}
+	if gpreg.ParseGPT(gpt).MachineVersion == 0 {
+		t.Fatalf("machine GPT.INI computer version word is 0: %s", gpt)
+	}
 	assertStrictACL(t, policyStatePath)
 
 	mock.SetDocument(2, e2eEmptyDoc())
@@ -401,6 +404,10 @@ func TestPolicyApply_UserPolWhileHiveUnloaded(t *testing.T) {
 	raw, _ := os.ReadFile(ini)
 	if !strings.Contains(strings.ToUpper(string(raw)), "35378EAC-683F-11D2-A89A-00C04FBBCFA2") {
 		t.Fatalf("gpt.ini missing registry CSE: %s", raw)
+	}
+	parsed := gpreg.ParseGPT(raw)
+	if parsed.UserVersion == 0 {
+		t.Fatalf("per-user GPT.INI user version word is 0 (want Version>=65536): %s", raw)
 	}
 	ok, _ := regDWORD(t, `Registry::HKEY_USERS\`+sid+`\Software\Microsoft\Windows\CurrentVersion\Policies\System`, "DisableTaskMgr")
 	if ok {
