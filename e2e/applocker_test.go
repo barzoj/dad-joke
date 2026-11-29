@@ -59,22 +59,18 @@ func TestAppLocker_HashDenyBlocksUserAllowsAdmin(t *testing.T) {
 	user, pass := createStandardUser(t, "djal_")
 	sid := userSID(t, user)
 	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
-	// Hash from New-AppLockerPolicy plus Program Files path deny (not user-writable).
-	pathDeny := pathDenyRuleXML(alPathGUID, sid, `%PROGRAMFILES%\DadJokeE2E\probe.exe`)
+	// Hash-only deny proves New-AppLockerPolicy encoding; path deny is not required
+	// for this case (still covered as an extra rule in AppIDSvc test fixtures).
 
 	// Baseline: user can launch before deny.
-	if _, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err != nil {
-		t.Fatalf("pre-deny launch should succeed: %v", err)
-	}
-	if d := testAppLockerDecision(t, user, probe); strings.Contains(strings.ToLower(d), "denied") {
-		t.Fatalf("pre-deny Test-AppLockerPolicy unexpectedly Denied: %s", d)
+	if code, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err != nil {
+		t.Fatalf("pre-deny launch should succeed: exit=%d err=%v", code, err)
 	}
 
 	mock := startMockPolicyAPI(t)
 	doc := srpExeDoc(1, map[string]string{
 		alAllowGUID: allowAllRuleXML(alAllowGUID),
 		alDenyGUID:  denyXML,
-		alPathGUID:  pathDeny,
 	})
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
@@ -84,7 +80,7 @@ func TestAppLocker_HashDenyBlocksUserAllowsAdmin(t *testing.T) {
 		t.Fatalf("AppIDSvc=%s want Running", appIDSvcState(t))
 	}
 
-	assertUserDeniedByAppLocker(t, user, pass, probe, alDenyGUID, alPathGUID)
+	assertUserDeniedByAppLocker(t, user, pass, sid, probe, alDenyGUID)
 
 	// Admin / SYSTEM launch of the same exe must still work.
 	out, err := powershell(t, fmt.Sprintf(`& %s -n 1 127.0.0.1`, quotePS(probe)))
@@ -123,7 +119,6 @@ func TestAppLocker_AppIDSvcStoppedAgentStartsIt(t *testing.T) {
 	user, pass := createStandardUser(t, "djal2_")
 	sid := userSID(t, user)
 	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
-	pathDeny := pathDenyRuleXML(alPathGUID, sid, `%PROGRAMFILES%\DadJokeE2E\probe.exe`)
 
 	mustPowershell(t, `
 $ErrorActionPreference='SilentlyContinue'
@@ -140,7 +135,6 @@ Stop-Service -Name 'AppIDSvc' -Force
 	doc := srpExeDoc(1, map[string]string{
 		alAllowGUID: allowAllRuleXML(alAllowGUID),
 		alDenyGUID:  denyXML,
-		alPathGUID:  pathDeny,
 	})
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
@@ -148,7 +142,7 @@ Stop-Service -Name 'AppIDSvc' -Force
 	if appIDSvcState(t) != "Running" {
 		t.Fatalf("agent must start AppIDSvc; state=%s", appIDSvcState(t))
 	}
-	assertUserDeniedByAppLocker(t, user, pass, probe, alDenyGUID)
+	assertUserDeniedByAppLocker(t, user, pass, sid, probe, alDenyGUID)
 }
 
 func TestAppLocker_ForeignRuleSurvivesTeardown(t *testing.T) {

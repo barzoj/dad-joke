@@ -36,21 +36,33 @@ func quoteArg(s string) string {
 
 // runAsUserCreateProcess launches exe as user. Prefers CreateProcessWithLogonW
 // (no SeAssignPrimaryTokenPrivilege). Falls back to CreateProcessAsUser, then
-// to a password scheduled task. A non-nil error means the launch failed
-// (AppLocker deny or other).
+// to a password scheduled task only when CreateProcess itself fails to create
+// a process. If CreateProcess succeeds but the process exits non-zero (AppLocker
+// often creates then kills on first thread), that is returned as an error and
+// we do not fall through — the deny already acted. A nil error means the probe
+// image ran to exit 0.
 func runAsUserCreateProcess(t *testing.T, user, pass, exe string, args []string, wait time.Duration) (exitCode int, err error) {
 	t.Helper()
-	code, err := createProcessWithLogonOnce(t, user, pass, exe, args, wait)
-	if err == nil {
-		return code, nil
+	code, created, err := createProcessWithLogonDetailed(t, user, pass, exe, args, wait)
+	if created {
+		t.Logf("CPWL created process exit=%d (0x%X) err=%v", code, uint32(code), err)
+		return code, err
 	}
-	t.Logf("CreateProcessWithLogonW failed (%v); trying CreateProcessAsUser", err)
-	code, err = createProcessAsUserOnce(t, user, pass, exe, args, wait)
-	if err == nil {
-		return code, nil
+	t.Logf("CreateProcessWithLogonW did not create process (%v); trying CreateProcessAsUser", err)
+	code, created, err = createProcessAsUserDetailed(t, user, pass, exe, args, wait)
+	if created {
+		t.Logf("CPAU created process exit=%d (0x%X) err=%v", code, uint32(code), err)
+		return code, err
 	}
-	t.Logf("CreateProcessAsUser failed (%v); falling back to scheduled task", err)
+	t.Logf("CreateProcessAsUser did not create process (%v); falling back to scheduled task", err)
 	return runAsUserViaTask(t, user, pass, exe, args, wait)
+}
+
+func exitCodeAsLaunchError(code int) error {
+	if code == 0 {
+		return nil
+	}
+	return fmt.Errorf("launch exit=%d (0x%X)", code, uint32(code))
 }
 
 func buildCmdline(exe string, args []string) (appName *uint16, cmdPtr *uint16, err error) {
@@ -86,26 +98,26 @@ func waitProcessExit(pi *windows.ProcessInformation, wait time.Duration) (int, e
 	return int(code), nil
 }
 
-func createProcessWithLogonOnce(t *testing.T, user, pass, exe string, args []string, wait time.Duration) (int, error) {
+func createProcessWithLogonDetailed(t *testing.T, user, pass, exe string, args []string, wait time.Duration) (code int, created bool, err error) {
 	t.Helper()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	u, err := syscall.UTF16PtrFromString(user)
 	if err != nil {
-		return -1, err
+		return -1, false, err
 	}
 	d, err := syscall.UTF16PtrFromString(".")
 	if err != nil {
-		return -1, err
+		return -1, false, err
 	}
 	p, err := syscall.UTF16PtrFromString(pass)
 	if err != nil {
-		return -1, err
+		return -1, false, err
 	}
 	appName, cmdPtr, err := buildCmdline(exe, args)
 	if err != nil {
-		return -1, err
+		return -1, false, err
 	}
 
 	var si windows.StartupInfo
@@ -126,14 +138,18 @@ func createProcessWithLogonOnce(t *testing.T, user, pass, exe string, args []str
 	)
 	if r1 == 0 {
 		if e1 != nil {
-			return -1, e1
+			return -1, false, e1
 		}
-		return -1, syscall.EINVAL
+		return -1, false, syscall.EINVAL
 	}
-	return waitProcessExit(&pi, wait)
+	code, waitErr := waitProcessExit(&pi, wait)
+	if waitErr != nil {
+		return code, true, waitErr
+	}
+	return code, true, exitCodeAsLaunchError(code)
 }
 
-func createProcessAsUserOnce(t *testing.T, user, pass, exe string, args []string, wait time.Duration) (int, error) {
+func createProcessAsUserDetailed(t *testing.T, user, pass, exe string, args []string, wait time.Duration) (code int, created bool, err error) {
 	t.Helper()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -142,20 +158,20 @@ func createProcessAsUserOnce(t *testing.T, user, pass, exe string, args []string
 	if err != nil {
 		token, err = logonUser(user, ".", pass, logonNetwork)
 		if err != nil {
-			return -1, fmt.Errorf("LogonUser: %w", err)
+			return -1, false, fmt.Errorf("LogonUser: %w", err)
 		}
 	}
 	defer token.Close()
 
 	var primary windows.Token
 	if err := windows.DuplicateTokenEx(token, windows.MAXIMUM_ALLOWED, nil, windows.SecurityImpersonation, windows.TokenPrimary, &primary); err != nil {
-		return -1, fmt.Errorf("DuplicateTokenEx: %w", err)
+		return -1, false, fmt.Errorf("DuplicateTokenEx: %w", err)
 	}
 	defer primary.Close()
 
 	appName, cmdPtr, err := buildCmdline(exe, args)
 	if err != nil {
-		return -1, err
+		return -1, false, err
 	}
 
 	var si windows.StartupInfo
@@ -174,9 +190,13 @@ func createProcessAsUserOnce(t *testing.T, user, pass, exe string, args []string
 		&si,
 		&pi,
 	); err != nil {
-		return -1, err
+		return -1, false, err
 	}
-	return waitProcessExit(&pi, wait)
+	code, waitErr := waitProcessExit(&pi, wait)
+	if waitErr != nil {
+		return code, true, waitErr
+	}
+	return code, true, exitCodeAsLaunchError(code)
 }
 
 func runAsUserViaTask(t *testing.T, user, pass, exe string, args []string, wait time.Duration) (int, error) {
@@ -385,19 +405,9 @@ if (-not $s) { 'absent' } else { $s.Status.ToString() }
 	return strings.TrimSpace(out)
 }
 
-func windowsProductName(t *testing.T) string {
-	t.Helper()
-	out, _ := powershell(t, `(Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').ProductName`)
-	return strings.TrimSpace(out)
-}
-
-func isWindowsServerSKU(t *testing.T) bool {
-	t.Helper()
-	return strings.Contains(strings.ToLower(windowsProductName(t)), "server")
-}
-
 // testAppLockerDecision returns PolicyDecision values from Test-AppLockerPolicy
-// for exe as user (account name). "Denied" means the effective policy would block.
+// for exe as user (account name). Extra evidence only — not a substitute for
+// CreateProcess of the probe failing.
 func testAppLockerDecision(t *testing.T, user, exe string) string {
 	t.Helper()
 	out, err := powershell(t, fmt.Sprintf(`
@@ -412,32 +422,76 @@ $r = @(Test-AppLockerPolicy -PolicyObject $pol -Path %s -User %s -ErrorAction St
 	return strings.TrimSpace(out)
 }
 
-// assertUserDeniedByAppLocker checks effective policy + Test-AppLockerPolicy,
-// then attempts CreateProcessWithLogonW. On Windows Server hosted images,
-// Effective/Test may report Denied while CreateProcess still succeeds (T-24
-// spike "blocked=true" was a privilege/task false positive). Client/Pro SKUs
-// must actually block the launch.
-func assertUserDeniedByAppLocker(t *testing.T, user, pass, exe string, denyGUIDs ...string) {
+func dumpAppLockerLaunchDiagnostics(t *testing.T, user, pass, sid, exe string, code int, launchErr error) string {
 	t.Helper()
+	local, _ := powershell(t, `try { (Get-AppLockerPolicy -Local).ToXml() } catch { $_.Exception.Message }`)
 	eff, _ := powershell(t, `try { (Get-AppLockerPolicy -Effective).ToXml() } catch { $_.Exception.Message }`)
-	for _, id := range denyGUIDs {
-		if id != "" && !strings.Contains(strings.ToLower(eff), strings.ToLower(id)) {
-			t.Fatalf("effective AppLocker XML missing deny rule %s; xml=%s", id, truncateAL(eff, 500))
-		}
-	}
 	decision := testAppLockerDecision(t, user, exe)
-	if !strings.Contains(strings.ToLower(decision), "denied") {
-		t.Fatalf("Test-AppLockerPolicy decision=%q want Denied; effective=%s", decision, truncateAL(eff, 400))
-	}
-	_, err := runAsUserCreateProcess(t, user, pass, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
+	fileInfo, _ := powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='Continue'
+$exe = %s
+'path=' + $exe
+'exists=' + (Test-Path -LiteralPath $exe)
+try {
+  $fi = Get-AppLockerFileInformation -Path $exe
+  'hash=' + ($fi.Hash | ForEach-Object { $_.HashType.ToString() + ':' + $_.HashData })
+  'pathcond=' + $fi.Path
+} catch { 'fileinfo_err=' + $_.Exception.Message }
+`, quotePS(exe)))
+	whoami, _ := powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='Continue'
+$u = %s; $p = %s
+$sec = ConvertTo-SecureString $p -AsPlainText -Force
+$cred = New-Object System.Management.Automation.PSCredential (($env:COMPUTERNAME + '\' + $u), $sec)
+try {
+  $o = Start-Process -FilePath "$env:WINDIR\System32\whoami.exe" -ArgumentList '/user' -Credential $cred -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $env:TEMP 'djal_whoami.txt') -ErrorAction Stop
+  'whoami_exit=' + $o.ExitCode
+  Get-Content (Join-Path $env:TEMP 'djal_whoami.txt') -Raw
+} catch { 'whoami_err=' + $_.Exception.Message }
+`, quotePS(user), quotePS(pass)))
+	events, _ := powershell(t, `
+$ErrorActionPreference='SilentlyContinue'
+$log = 'Microsoft-Windows-AppLocker/EXE and DLL'
+if (-not (Get-WinEvent -ListLog $log -ErrorAction SilentlyContinue)) { 'events=log-absent'; return }
+Get-WinEvent -LogName $log -MaxEvents 15 -ErrorAction SilentlyContinue |
+  Where-Object { $_.Id -in 8002,8003,8004 } |
+  ForEach-Object { 'id=' + $_.Id + ' time=' + $_.TimeCreated.ToString('o') + ' ' + (($_.Message -replace "\r|\n"," ") ) }
+`)
+	appid, _ := powershell(t, `
+$ErrorActionPreference='Continue'
+$s = Get-Service AppIDSvc -ErrorAction SilentlyContinue
+'AppIDSvc status=' + $(if ($s) { $s.Status.ToString() + ' start=' + $s.StartType.ToString() } else { 'absent' })
+try { driverquery /v | Select-String -Pattern 'AppID' | ForEach-Object { $_.Line } } catch { 'driverquery_err=' + $_.Exception.Message }
+`)
+	admins, _ := powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='Continue'
+$u = %s
+$in = net localgroup Administrators | Select-String -Pattern ('(?i)^\s*' + [regex]::Escape($u) + '\s*$')
+'in_administrators=' + [bool]$in
+'rule_sid=%s'
+'user_sid_lookup=' + (New-Object System.Security.Principal.NTAccount($u)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+`, quotePS(user), sid))
+	return fmt.Sprintf("launch code=%d err=%v decision=%s\n%s\n--- file ---\n%s\n--- whoami ---\n%s\n--- admins/sid ---\n%s\n--- events ---\n%s\n--- local ---\n%s\n--- effective ---\n%s",
+		code, launchErr, decision, strings.TrimSpace(appid), strings.TrimSpace(fileInfo), strings.TrimSpace(whoami), strings.TrimSpace(admins), strings.TrimSpace(events), local, eff)
+}
+
+// assertUserDeniedByAppLocker requires CreateProcess of the probe as the target
+// user to fail (API failure or non-zero exit after create). Test-AppLockerPolicy
+// and Effective XML are logged as evidence on failure only.
+func assertUserDeniedByAppLocker(t *testing.T, user, pass, sid, exe string, denyGUIDs ...string) {
+	t.Helper()
+	code, err := runAsUserCreateProcess(t, user, pass, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
 	if err != nil {
-		return // CreateProcess blocked as on Pro
-	}
-	if isWindowsServerSKU(t) {
-		t.Logf("CreateProcess succeeded on Server SKU %q despite Test-AppLockerPolicy=%q; hosted Server does not enforce AppLocker CreateProcess. Policy Denied is the hosted assertion; Pro interactive tests cover real CreateProcess deny.", windowsProductName(t), decision)
+		t.Logf("probe launch blocked as required: exit=%d err=%v", code, err)
 		return
 	}
-	t.Fatalf("target user launch must be blocked after AppLocker deny; decision=%s effective=%s", decision, truncateAL(eff, 400))
+	diag := dumpAppLockerLaunchDiagnostics(t, user, pass, sid, exe, code, err)
+	for _, id := range denyGUIDs {
+		if id != "" && !strings.Contains(strings.ToLower(diag), strings.ToLower(id)) {
+			t.Logf("note: deny GUID %s not found in diagnostic dump", id)
+		}
+	}
+	t.Fatalf("target user CreateProcess of probe must fail after AppLocker deny (got exit=0); diagnostics:\n%s", diag)
 }
 
 func ensureFileExists(t *testing.T, path string) {
