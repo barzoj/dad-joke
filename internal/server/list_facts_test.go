@@ -28,14 +28,16 @@ func listFacts(t *testing.T, base, bearer, machineID string, q url.Values) (int,
 
 type factListResp struct {
 	Facts []struct {
-		TS     time.Time `json:"ts"`
-		Kind   string    `json:"kind"`
-		Plugin string    `json:"plugin"`
-		DurS   int32     `json:"dur_s"`
-		Exe    *string   `json:"exe"`
-		Pid    *int32    `json:"pid"`
-		Title  *string   `json:"title"`
-		Path   *string   `json:"path"`
+		TS      time.Time `json:"ts"`
+		Kind    string    `json:"kind"`
+		Plugin  string    `json:"plugin"`
+		DurS    int32     `json:"dur_s"`
+		Exe     *string   `json:"exe"`
+		Pid     *int32    `json:"pid"`
+		Title   *string   `json:"title"`
+		Path    *string   `json:"path"`
+		Version *int32    `json:"version"`
+		Ok      *bool     `json:"ok"`
 	} `json:"facts"`
 	NextCursor *string `json:"next_cursor"`
 }
@@ -364,7 +366,7 @@ func TestListFacts_EmptyAuthTenantRetention(t *testing.T) {
 		TenantID: tenantA, MachineID: machineID, StreamID: uuid.NewString(),
 		Seq: 99, Idx: 0, TS: oldTS, TSServer: oldTS,
 		Kind: "fg.sample", Plugin: "p", DurS: 1,
-		Data: json.RawMessage(`{"exe":"old.exe","pid":1,"title":"expired","idle_s":0}`),
+		Data:     json.RawMessage(`{"exe":"old.exe","pid":1,"title":"expired","idle_s":0}`),
 		TimeZone: "UTC", SentAt: oldTS,
 	}})
 	if err != nil {
@@ -380,5 +382,67 @@ func TestListFacts_EmptyAuthTenantRetention(t *testing.T) {
 	page = decodeFactList(t, raw)
 	if len(page.Facts) != 0 {
 		t.Fatalf("expired facts returned: %+v", page)
+	}
+}
+
+func TestListFacts_PolicyResultAndDrift(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	st := memory.New()
+	_, pat := seedTenantPAT(t, st, "lf-pol-"+uuid.NewString()[:8])
+	base := startTestServer(t, st, server.Config{Clock: fixedClock(now)})
+	agent := createAgentToken(t, base, pat)
+	machineID := uuid.NewString()
+	_ = enrollMachine(t, base, agent, machineID, "UTC", 0)
+
+	code, _, raw := postFactsMap(t, base, agent, map[string]any{
+		"machine_id": machineID, "stream_id": uuid.NewString(), "seq": 1,
+		"sent_at": now.Format(time.RFC3339), "time_zone": "UTC", "utc_offset_minutes": 0,
+		"facts": []any{
+			map[string]any{
+				"ts": now.Format(time.RFC3339), "kind": "policy.result", "plugin": "p", "dur_s": 0,
+				"data": map[string]any{"version": 3, "ok": true},
+			},
+			map[string]any{
+				"ts": now.Format(time.RFC3339), "kind": "policy.drift", "plugin": "p", "dur_s": 0,
+				"data": map[string]any{"version": 3},
+			},
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("ingest %d %s", code, raw)
+	}
+
+	from := now.Add(-time.Minute).Format(time.RFC3339)
+	to := now.Add(time.Minute).Format(time.RFC3339)
+	code, raw = listFacts(t, base, pat, machineID, url.Values{
+		"from": {from}, "to": {to}, "kind": {"policy.result"},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("list result %d %s", code, raw)
+	}
+	page := decodeFactList(t, raw)
+	if len(page.Facts) != 1 || page.Facts[0].Kind != "policy.result" {
+		t.Fatalf("result page=%+v", page)
+	}
+	if page.Facts[0].DurS != 0 || page.Facts[0].Version == nil || *page.Facts[0].Version != 3 {
+		t.Fatalf("result fields=%+v", page.Facts[0])
+	}
+	if page.Facts[0].Ok == nil || !*page.Facts[0].Ok {
+		t.Fatalf("ok=%v", page.Facts[0].Ok)
+	}
+
+	code, raw = listFacts(t, base, pat, machineID, url.Values{
+		"from": {from}, "to": {to}, "kind": {"policy.drift"},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("list drift %d %s", code, raw)
+	}
+	page = decodeFactList(t, raw)
+	if len(page.Facts) != 1 || page.Facts[0].Kind != "policy.drift" {
+		t.Fatalf("drift page=%+v", page)
+	}
+	if page.Facts[0].Version == nil || *page.Facts[0].Version != 3 {
+		t.Fatalf("drift version=%v", page.Facts[0].Version)
 	}
 }

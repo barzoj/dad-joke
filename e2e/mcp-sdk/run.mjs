@@ -176,7 +176,7 @@ async function main() {
     res = await callTool(client, "set_policy", {
       machine_id: machineID,
       expected_version: 0,
-      document: { block: ["game.exe"] },
+      document: { schema: 1, machine: [], users: {} },
     });
     payload = structuredPayload(res);
     if (payload.version !== 1) fail(`set_policy version: ${JSON.stringify(payload)}`);

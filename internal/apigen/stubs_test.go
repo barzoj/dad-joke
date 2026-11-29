@@ -83,7 +83,7 @@ func (s agentStub) GetPolicy(_ context.Context, _ agentapi.GetPolicyRequestObjec
 	}
 	return agentapi.GetPolicy200JSONResponse{
 		Version:   1,
-		Document:  map[string]any{"block": []any{"notepad.exe"}},
+		Document:  sampleAgentPolicyDocument(),
 		UpdatedAt: time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC),
 	}, nil
 }
@@ -299,7 +299,7 @@ func (s controlStub) GetMachinePolicy(_ context.Context, _ controlapi.GetMachine
 	}
 	return controlapi.GetMachinePolicy200JSONResponse{
 		Version:   2,
-		Document:  map[string]any{"firewall": true},
+		Document:  sampleControlPolicyDocument(),
 		UpdatedAt: time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC),
 	}, nil
 }
@@ -480,8 +480,8 @@ func (s controlStub) PutMachinePolicy(_ context.Context, req controlapi.PutMachi
 			RequestId: "req-policy-401",
 		}, nil
 	}
-	doc := map[string]any{}
-	if req.Body != nil && req.Body.Document != nil {
+	doc := sampleControlPolicyDocument()
+	if req.Body != nil {
 		doc = req.Body.Document
 	}
 	ver := int32(1)
@@ -555,6 +555,22 @@ func (s controlStub) GetMe(context.Context, controlapi.GetMeRequestObject) (cont
 		Email:    "parent@example.com",
 		TenantId: mustUUID("55555555-5555-4555-8555-555555555555"),
 	}, nil
+}
+
+func sampleControlPolicyDocument() controlapi.PolicyDocument {
+	return controlapi.PolicyDocument{
+		Schema:  controlapi.N1,
+		Machine: []controlapi.PolicyRegistryEntry{},
+		Users:   map[string][]controlapi.PolicyRegistryEntry{},
+	}
+}
+
+func sampleAgentPolicyDocument() agentapi.PolicyDocument {
+	return agentapi.PolicyDocument{
+		Schema:  agentapi.N1,
+		Machine: []agentapi.PolicyRegistryEntry{},
+		Users:   map[string][]agentapi.PolicyRegistryEntry{},
+	}
 }
 
 func sampleMachine() controlapi.Machine {

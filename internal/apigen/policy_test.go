@@ -45,7 +45,7 @@ func TestControlAPI_PutMachinePolicy_RoundTrip(t *testing.T) {
 	machineID := mustUUID("33333333-3333-4333-8333-333333333333")
 	resp, err := client.PutMachinePolicyWithResponse(context.Background(), machineID, controlapi.PutMachinePolicyJSONRequestBody{
 		ExpectedVersion: 0,
-		Document:        map[string]any{"firewall": true},
+		Document:        sampleControlPolicyDocument(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +53,7 @@ func TestControlAPI_PutMachinePolicy_RoundTrip(t *testing.T) {
 	if resp.StatusCode() != http.StatusOK || resp.JSON200 == nil {
 		t.Fatalf("status=%d body=%s", resp.StatusCode(), resp.Body)
 	}
-	if resp.JSON200.Version != 1 || resp.JSON200.Document["firewall"] != true {
+	if resp.JSON200.Version != 1 || resp.JSON200.Document.Schema != controlapi.N1 {
 		t.Fatalf("unexpected: %+v", resp.JSON200)
 	}
 

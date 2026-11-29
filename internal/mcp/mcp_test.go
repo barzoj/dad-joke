@@ -185,6 +185,38 @@ func assertNoSecret(t *testing.T, haystack string, secrets ...string) {
 	}
 }
 
+func doJSON(t *testing.T, method, url, bearer string, body any) (int, http.Header, []byte) {
+	t.Helper()
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, url, rdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.StatusCode, res.Header, raw
+}
+
 func heartbeat(t *testing.T, base, agentTok, machineID string) int {
 	t.Helper()
 	body, _ := json.Marshal(map[string]any{
@@ -538,7 +570,7 @@ func TestMCP_SetPolicyRunScriptGetJobListEvents(t *testing.T) {
 	_ = decodeToolJSON(t, callTool(t, session, "set_policy", map[string]any{
 		"machine_id":       machineID,
 		"expected_version": 0,
-		"document":         map[string]any{"block": []string{"game.exe"}},
+		"document":         map[string]any{"schema": 1, "machine": []any{}, "users": map[string]any{}},
 	}))
 
 	job := decodeToolJSON(t, callTool(t, session, "run_script", map[string]any{
@@ -570,4 +602,70 @@ func TestMCP_SetPolicyRunScriptGetJobListEvents(t *testing.T) {
 	}))
 	rawListed, _ := json.Marshal(listed)
 	assertNoSecret(t, string(rawListed), agentTok, pat)
+}
+
+func TestMCP_SetPolicyInvalidAndPolicyFacts(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	_, pat := seedPAT(t, st, "mcp-pol-"+uuid.NewString()[:8])
+	base := startFullServer(t, st, server.Config{})
+	session := mcpConnect(t, base, pat, "")
+
+	created := decodeToolJSON(t, callTool(t, session, "manage_agent_tokens", map[string]any{
+		"action": "create", "name": "pol",
+	})).(map[string]any)
+	agentTok, _ := created["token"].(string)
+	machineID := uuid.NewString()
+	if heartbeat(t, base, agentTok, machineID) != http.StatusOK {
+		t.Fatal("heartbeat failed")
+	}
+
+	ok := decodeToolJSON(t, callTool(t, session, "set_policy", map[string]any{
+		"machine_id":       machineID,
+		"expected_version": 0,
+		"document":         map[string]any{"schema": 1, "machine": []any{}, "users": map[string]any{}},
+	})).(map[string]any)
+	if int(ok["version"].(float64)) != 1 {
+		t.Fatalf("version=%v", ok["version"])
+	}
+
+	bad := callTool(t, session, "set_policy", map[string]any{
+		"machine_id":       machineID,
+		"expected_version": 1,
+		"document":         map[string]any{"schema": 1, "machine": []any{}, "users": map[string]any{}, "block": []any{"x"}},
+	})
+	if !bad.IsError {
+		t.Fatal("unknown field should be a tool error")
+	}
+	gotMachine := decodeToolJSON(t, callTool(t, session, "get_machine", map[string]any{
+		"machine_id": machineID,
+	})).(map[string]any)
+	if int(gotMachine["desired_policy_version"].(float64)) != 1 {
+		t.Fatalf("invalid set_policy changed version: %v", gotMachine)
+	}
+
+	ts := time.Now().UTC().Truncate(time.Second)
+	body := map[string]any{
+		"machine_id": machineID, "stream_id": uuid.NewString(), "seq": 1,
+		"sent_at": ts.Format(time.RFC3339), "time_zone": "UTC", "utc_offset_minutes": 0,
+		"facts": []any{
+			map[string]any{"ts": ts.Format(time.RFC3339), "kind": "policy.result", "plugin": "p", "dur_s": 0, "data": map[string]any{}},
+			map[string]any{"ts": ts.Format(time.RFC3339), "kind": "policy.drift", "plugin": "p", "dur_s": 0, "data": map[string]any{}},
+		},
+	}
+	code, _, raw := doJSON(t, http.MethodPost, base+"/v1/facts", agentTok, body)
+	if code != http.StatusOK {
+		t.Fatalf("facts: %d %s", code, raw)
+	}
+	from := ts.Add(-time.Minute).Format(time.RFC3339)
+	to := ts.Add(time.Minute).Format(time.RFC3339)
+	for _, kind := range []string{"policy.result", "policy.drift"} {
+		page := decodeToolJSON(t, callTool(t, session, "list_facts", map[string]any{
+			"machine_id": machineID, "from": from, "to": to, "kind": kind,
+		})).(map[string]any)
+		facts, _ := page["facts"].([]any)
+		if len(facts) != 1 {
+			t.Fatalf("kind %s: %v", kind, page)
+		}
+	}
 }

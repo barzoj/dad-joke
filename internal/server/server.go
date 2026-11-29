@@ -186,7 +186,7 @@ func New(cfg Config) (*Server, error) {
 	// method+path patterns keep agent auth on these mutating agent endpoints.
 	root.Handle("POST /v1/jobs/{id}/claim", agentHandler)
 	root.Handle("POST /v1/jobs/{id}/result", agentHandler)
-	root.Handle("/v1/", controlHandler)
+	root.Handle("/v1/", capturePolicyPUTBody(controlHandler))
 
 	// MCP Streamable HTTP talks only through the generated ControlAPI client
 	// via an in-process RoundTripper (no DAL/DB imports in internal/mcp).

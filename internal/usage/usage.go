@@ -146,7 +146,8 @@ func BuildDeltas(samples []SampleInput) ([]Delta, error) {
 			}
 			addDelta(sum, date, s.TimeZone, FgBucketPrefix+s.Exe, int64(s.DurS))
 		default:
-			// session.state, queue.dropped, session.restarted: no usage.
+			// session.state, queue.dropped, session.restarted,
+			// policy.result, policy.drift: no usage.
 		}
 	}
 	out := make([]Delta, 0, len(sum))

@@ -34,14 +34,19 @@ func sampleFactItem(kind agentapi.DadJokeCommonFactKind, title string) agentapi.
 		batches, dropped := int32(1), int64(128)
 		data.DroppedBatches = &batches
 		data.DroppedBytes = &dropped
-	case agentapi.SessionRestarted:
-		// no required data members
+	case agentapi.SessionRestarted, agentapi.PolicyResult, agentapi.PolicyDrift:
+		// optional markers only
+	}
+	dur := int32(1)
+	switch kind {
+	case agentapi.QueueDropped, agentapi.SessionRestarted, agentapi.PolicyResult, agentapi.PolicyDrift:
+		dur = 0
 	}
 	return agentapi.FactItem{
 		Ts:     now,
 		Kind:   kind,
 		Plugin: "sensor",
-		DurS:   1,
+		DurS:   dur,
 		Data:   data,
 	}
 }
@@ -60,6 +65,8 @@ func validPostFactsBody() agentapi.PostFactsRequest {
 			sampleFactItem(agentapi.FgSample, "экран 🎮"),
 			sampleFactItem(agentapi.QueueDropped, ""),
 			sampleFactItem(agentapi.SessionRestarted, ""),
+			sampleFactItem(agentapi.PolicyResult, ""),
+			sampleFactItem(agentapi.PolicyDrift, ""),
 		},
 	}
 }

@@ -204,7 +204,7 @@ func validateFactKindSemantics(prefix string, item agentapi.FactItem) error {
 		if item.DurS < 1 || item.DurS > int32(store.FactDurMaxSeconds) {
 			return fmt.Errorf("%s: dur_s must be 1..%d for kind %s", prefix, store.FactDurMaxSeconds, item.Kind)
 		}
-	case agentapi.QueueDropped, agentapi.SessionRestarted:
+	case agentapi.QueueDropped, agentapi.SessionRestarted, agentapi.PolicyResult, agentapi.PolicyDrift:
 		if item.DurS != 0 {
 			return fmt.Errorf("%s: dur_s must be 0 for kind %s", prefix, item.Kind)
 		}
@@ -245,8 +245,8 @@ func validateFactKindSemantics(prefix string, item agentapi.FactItem) error {
 		if data.DroppedBytes == nil {
 			return fmt.Errorf("%s: dropped_bytes is required", prefix)
 		}
-	case agentapi.SessionRestarted:
-		// no required data members
+	case agentapi.SessionRestarted, agentapi.PolicyResult, agentapi.PolicyDrift:
+		// optional markers only (no required data members)
 	}
 	return nil
 }

@@ -30,6 +30,8 @@ using TypeSpec.Http;
  * - `queue.dropped`: `dropped_batches`, `dropped_bytes`
  * - `session.restarted`: optional markers only (no required data members);
  *   supervisors typically include `session_id` when known
+ * - `policy.result`: optional markers (`version`, `ok`); `dur_s` must be 0
+ * - `policy.drift`: optional markers (`version`); `dur_s` must be 0
  *
  * ControlAPI usage (`GET /v1/machines/{machine_id}/usage?date=`):
  * - `date` is a required calendar day (`YYYY-MM-DD`); there is no `tz`
@@ -70,6 +72,8 @@ enum FactKind {
   FgSample: "fg.sample",
   QueueDropped: "queue.dropped",
   SessionRestarted: "session.restarted",
+  PolicyResult: "policy.result",
+  PolicyDrift: "policy.drift",
 }
 
 /** Interactive session state reported by `session.state` facts. */
@@ -137,6 +141,16 @@ model FactData {
   /** Bytes dropped from the local fact queue (`queue.dropped`). */
   @minValue(0)
   dropped_bytes?: int64;
+
+  /**
+   * Applied / compared policy version (`policy.result`, `policy.drift`).
+   * Optional until the agent emits these kinds.
+   */
+  @minValue(0)
+  version?: int32;
+
+  /** Whether policy apply succeeded (`policy.result`). */
+  ok?: boolean;
 }
 
 /** One fact in an AgentAPI ingest batch. */
@@ -328,6 +342,13 @@ model MachineFact {
   /** Bytes dropped from the local fact queue (`queue.dropped`). */
   @minValue(0)
   dropped_bytes?: int64;
+
+  /** Applied / compared policy version (`policy.result`, `policy.drift`). */
+  @minValue(0)
+  version?: int32;
+
+  /** Whether policy apply succeeded (`policy.result`). */
+  ok?: boolean;
 }
 
 /**
