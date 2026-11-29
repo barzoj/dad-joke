@@ -455,7 +455,7 @@ try {
 	// whoami via CPWL of System32\whoami (Allow *), not Start-Process -Credential
 	// (that hung for 19m on hosted runners).
 	whoOut := filepath.Join(`C:\Windows\Temp`, "djal_whoami_"+randomSuffix(4)+".txt")
-	_, _ = os.Remove(whoOut)
+	_ = os.Remove(whoOut)
 	// whoami via cmd redirect (Allow Path=* covers cmd/whoami; avoids hung Start-Process -Credential).
 	wCode, wErr := runAsUserCreateProcess(t, user, pass, `C:\Windows\System32\cmd.exe`, []string{"/c", "whoami /user > " + whoOut + " 2>&1"}, 15*time.Second)
 	whoBody, _ := os.ReadFile(whoOut)
