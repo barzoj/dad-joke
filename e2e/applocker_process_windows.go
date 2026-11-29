@@ -481,6 +481,24 @@ if (-not $s) { 'absent' } else { $s.Status.ToString() }
 	return strings.TrimSpace(out)
 }
 
+func appIDSvcPID(t *testing.T) int {
+	t.Helper()
+	out, err := powershell(t, `
+$ErrorActionPreference='Stop'
+$s = Get-CimInstance Win32_Service -Filter "Name='AppIDSvc'"
+if (-not $s) { '0'; return }
+[string]$s.ProcessId
+`)
+	if err != nil {
+		t.Fatalf("AppIDSvc PID: %v\n%s", err, out)
+	}
+	var pid int
+	if _, err := fmt.Sscanf(strings.TrimSpace(out), "%d", &pid); err != nil {
+		t.Fatalf("AppIDSvc PID parse %q: %v", out, err)
+	}
+	return pid
+}
+
 // testAppLockerDecision returns PolicyDecision values from Test-AppLockerPolicy
 // for exe as user (account name). Extra evidence only — not a substitute for
 // CreateProcess of the probe failing.

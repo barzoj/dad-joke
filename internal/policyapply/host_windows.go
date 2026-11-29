@@ -142,7 +142,11 @@ func (osHost) SetAppLockerPolicyXML(ctx context.Context, xml string) error {
 	// Set-AppLockerPolicy updates the user-mode store (Get/Test-AppLockerPolicy).
 	// Kernel enforcement needs AppIdPolicyConverter to push binary policy into
 	// appid.sys (event 8001). The \Microsoft\Windows\AppID\PolicyConverter task
-	// is Disabled by default on Server images — enable + run the converter exe.
+	// is Disabled by default on Server images — enable + run the converter.
+	// Do not Restart-Service AppIDSvc: restart is not an apply mechanism and can
+	// leave the kernel enforcing a prior binary policy while Local/Effective
+	// already show the new rules (issue #62). EnsureAppIDRunning starts a
+	// stopped service before this path; a Running service stays Running.
 	script := fmt.Sprintf(`
 $ErrorActionPreference='Stop'
 $utf8Path = %s
@@ -150,26 +154,17 @@ $unicodePath = Join-Path $env:TEMP ('dadjoke-applocker-u-' + [guid]::NewGuid().T
 $raw = Get-Content -LiteralPath $utf8Path -Raw -Encoding UTF8
 Set-Content -LiteralPath $unicodePath -Value $raw -Encoding Unicode
 try {
-  & sc.exe config AppIDSvc start= auto | Out-Null
   & wevtutil.exe sl 'Microsoft-Windows-AppLocker/EXE and DLL' /e:true 2>&1 | Out-Null
   Set-AppLockerPolicy -XmlPolicy $unicodePath
   $pol = Get-AppLockerPolicy -Local
   Set-AppLockerPolicy -PolicyObject $pol
   Invoke-DadJokeAppIDPolicyConvert
-  Restart-Service -Name 'AppIDSvc' -Force
-  $deadline = (Get-Date).AddSeconds(30)
-  do {
-    Start-Sleep -Milliseconds 400
-    $s = Get-Service -Name 'AppIDSvc'
-  } while ($s.Status -ne 'Running' -and (Get-Date) -lt $deadline)
-  if ($s.Status -ne 'Running') { throw "AppIDSvc status=$($s.Status) after Set-AppLockerPolicy restart" }
   $evDeadline = (Get-Date).AddSeconds(10)
   do {
     $ev = Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-AppLocker/EXE and DLL'; Id=8001; StartTime=(Get-Date).AddMinutes(-2)} -MaxEvents 1 -ErrorAction SilentlyContinue
     if ($ev) { break }
     Start-Sleep -Milliseconds 500
   } while ((Get-Date) -lt $evDeadline)
-  Start-Sleep -Seconds 1
 } finally {
   Remove-Item -LiteralPath $unicodePath -Force -ErrorAction SilentlyContinue
 }
@@ -217,6 +212,7 @@ func (osHost) FlushAppLockerCache(ctx context.Context) error {
 	// Clearing local policy alone leaves AppIDSvc's effective cache; gpupdate
 	// /force was measured to actually clear enforcement (T-24 / issue #62).
 	// Also re-run policy conversion so appid.sys drops the prior binary deny.
+	// Do not Restart-Service AppIDSvc on flush (issue #62): restart is forbidden.
 	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	if err := runGPUpdate(ctx, []string{"/force"}); err != nil {
@@ -225,8 +221,6 @@ func (osHost) FlushAppLockerCache(ctx context.Context) error {
 	script := appIDPolicyConvertFn + `
 $ErrorActionPreference='Stop'
 Invoke-DadJokeAppIDPolicyConvert
-Restart-Service -Name 'AppIDSvc' -Force -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 1
 `
 	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script) // #nosec G204
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}

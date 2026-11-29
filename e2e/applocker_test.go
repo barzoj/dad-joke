@@ -150,6 +150,69 @@ Stop-Service -Name 'AppIDSvc' -Force
 	assertUserDeniedByAppLocker(t, user, pass, sid, probe, alDenyGUID)
 }
 
+func TestAppLocker_RunningAppIDSvcNotRestartedOnApplyOrFlush(t *testing.T) {
+	backupLocalGPO(t)
+	backupAppLocker(t)
+	user, pass := createStandardUser(t, "djal5_")
+	sid := userSID(t, user)
+	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
+
+	mustPowershell(t, `
+$ErrorActionPreference='Stop'
+& sc.exe config AppIDSvc start= auto | Out-Null
+$s = Get-Service -Name 'AppIDSvc'
+if ($s.Status -ne 'Running') { Start-Service -Name 'AppIDSvc' }
+$deadline = (Get-Date).AddSeconds(30)
+do {
+  Start-Sleep -Milliseconds 200
+  $s = Get-Service -Name 'AppIDSvc'
+} while ($s.Status -ne 'Running' -and (Get-Date) -lt $deadline)
+if ($s.Status -ne 'Running') { throw "AppIDSvc not Running before apply" }
+`)
+	beforePID := appIDSvcPID(t)
+	if beforePID == 0 {
+		t.Fatal("AppIDSvc PID=0 before apply")
+	}
+
+	if code, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err != nil {
+		t.Fatalf("pre-deny launch should succeed: exit=%d err=%v", code, err)
+	}
+
+	mock := startMockPolicyAPI(t)
+	doc := srpExeDoc(1, map[string]string{
+		alAllowGUID: allowAllRuleXML(alAllowGUID),
+		alDenyGUID:  denyXML,
+	})
+	mock.SetDocument(1, doc)
+	installPolicyAgent(t, mock)
+	mock.waitApplied(t, 1, 180*time.Second)
+
+	afterApplyPID := appIDSvcPID(t)
+	if afterApplyPID != beforePID {
+		t.Fatalf("AppIDSvc restarted on apply: pid before=%d after=%d", beforePID, afterApplyPID)
+	}
+	assertUserDeniedByAppLocker(t, user, pass, sid, probe, alDenyGUID)
+
+	mock.SetDocument(2, e2eEmptyDoc())
+	mock.waitApplied(t, 2, 180*time.Second)
+	afterFlushPID := appIDSvcPID(t)
+	if afterFlushPID != beforePID {
+		t.Fatalf("AppIDSvc restarted on teardown/flush: pid before=%d after=%d", beforePID, afterFlushPID)
+	}
+	deadline := time.Now().Add(90 * time.Second)
+	var lastErr error
+	for {
+		_, lastErr = runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
+		if lastErr == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after teardown+flush user still blocked: %v", lastErr)
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
 func TestAppLocker_ForeignRuleSurvivesTeardown(t *testing.T) {
 	backupLocalGPO(t)
 	backupAppLocker(t)

@@ -46,8 +46,8 @@ func TestReconcile_AppLockerApplyAndNoOp(t *testing.T) {
 	if l.Applied.Get() != 1 {
 		t.Fatalf("applied=%d", l.Applied.Get())
 	}
-	if host.appIDStarts != 1 {
-		t.Fatalf("AppID starts=%d", host.appIDStarts)
+	if host.appIDEnsures != 1 || host.appIDStarts != 1 {
+		t.Fatalf("AppID ensures=%d starts=%d want 1/1 (stopped→start)", host.appIDEnsures, host.appIDStarts)
 	}
 	if len(host.appLockerSets) != 1 {
 		t.Fatalf("Set-AppLockerPolicy calls=%d", len(host.appLockerSets))
@@ -65,12 +65,82 @@ func TestReconcile_AppLockerApplyAndNoOp(t *testing.T) {
 
 	// Re-apply same version: no fetch, no AppLocker rewrite.
 	setsBefore := len(host.appLockerSets)
+	ensuresBefore := host.appIDEnsures
 	l.desired.Store(1)
 	if err := l.reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if api.gets != 1 || len(host.appLockerSets) != setsBefore || host.flushCount != 0 {
-		t.Fatalf("no-op broken gets=%d sets=%d flush=%d", api.gets, len(host.appLockerSets), host.flushCount)
+	if api.gets != 1 || len(host.appLockerSets) != setsBefore || host.flushCount != 0 || host.appIDEnsures != ensuresBefore {
+		t.Fatalf("no-op broken gets=%d sets=%d flush=%d ensures=%d", api.gets, len(host.appLockerSets), host.flushCount, host.appIDEnsures)
+	}
+}
+
+func TestReconcile_AppLockerRunningAppIDNotRestartedOnApplyOrFlush(t *testing.T) {
+	t.Parallel()
+	host := newFakeHost()
+	host.appIDAlreadyRunning = true
+	doc := srpMachineDoc(1,
+		policyRule{testAllowGUID, allowAllXML(testAllowGUID)},
+		policyRule{testDenyGUID, hashDenyXML(testDenyGUID, testUserSID, "0xAA")},
+	)
+	l, _ := testLoop(t, host, &fakeAPI{body: policyBody(1, doc)})
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if host.appIDEnsures != 1 {
+		t.Fatalf("ensures=%d want 1", host.appIDEnsures)
+	}
+	if host.appIDStarts != 0 {
+		t.Fatalf("starts=%d want 0 (already Running → no start/restart on apply)", host.appIDStarts)
+	}
+	if len(host.appLockerSets) != 1 {
+		t.Fatalf("sets=%d", len(host.appLockerSets))
+	}
+
+	l.NewClient = func(string) (API, error) {
+		return &fakeAPI{body: policyBody(2, emptyPolicyDoc())}, nil
+	}
+	l.desired.Store(2)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if host.flushCount != 1 {
+		t.Fatalf("flush=%d want 1", host.flushCount)
+	}
+	if host.appIDStarts != 0 {
+		t.Fatalf("starts=%d want 0 after teardown+flush (no restart)", host.appIDStarts)
+	}
+	// Ensure runs once more before teardown Set; still no Start (already Running).
+	if host.appIDEnsures != 2 {
+		t.Fatalf("ensures=%d want 2 (apply + teardown)", host.appIDEnsures)
+	}
+}
+
+func TestReconcile_AppLockerStoppedAppIDStartedThenApply(t *testing.T) {
+	t.Parallel()
+	host := newFakeHost()
+	host.appIDAlreadyRunning = false
+	doc := srpMachineDoc(1,
+		policyRule{testAllowGUID, allowAllXML(testAllowGUID)},
+		policyRule{testDenyGUID, hashDenyXML(testDenyGUID, testUserSID, "0xAA")},
+	)
+	l, _ := testLoop(t, host, &fakeAPI{body: policyBody(1, doc)})
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if host.appIDStarts != 1 {
+		t.Fatalf("starts=%d want 1 (Stopped → start once)", host.appIDStarts)
+	}
+	if host.appIDEnsures != 1 {
+		t.Fatalf("ensures=%d want 1", host.appIDEnsures)
+	}
+	if len(host.appLockerSets) != 1 || !strings.Contains(host.appLockerSets[0], testDenyGUID) {
+		t.Fatal("apply must Set-AppLockerPolicy after start")
+	}
+	if !host.appIDAlreadyRunning {
+		t.Fatal("Ensure must leave AppIDSvc Running")
 	}
 }
 
