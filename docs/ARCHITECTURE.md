@@ -208,7 +208,7 @@ SCM session/power notifications are accepted (`AcceptSessionChange` / `AcceptPow
 | **Foreground handler** | `internal/sensor/fg` (+ session-agent `internal/sessionagent/fg`) | Session agent samples `GetForegroundWindow` → image path / basename / pid / title (≤**256 runes**, never mid-code-point) / raw `idle_s` and sends `fg.sample` over IPC. Secure desktop / no window → empty sample (`exe=""`, `pid=0`; `idle_s` still reported when readable). Service validates every field as untrusted (UTF-8, length caps, `exe` has no path separators, `pid`/`idle_s` ≥ 0), rate-limits to one sample per interval per session, stamps `ts` / `session_id` / `user_sid` from the **verified connection** (never the payload), computes `dur_s` like the WTS sampler, and enqueues into the shared facts queue. No connected agent → no fabricated `fg.sample`. `idle_s` is stored only — never interpreted for usage (`fg_seconds` grows by `dur_s` whenever `exe` is non-empty). |
 | **Facts uploader** | `internal/factsup` (+ `internal/factsq`) | FIFO upload of immutable batch files from `C:\ProgramData\DadJoke\facts\` to `POST /v1/facts` (one batch in flight). `200` (incl. `duplicate:true`) deletes the batch; `400`/`413` move it to `rejected\`; `401`/`403` retain and back off (token redacted in logs); `5xx`/network retry the same bytes. Exponential backoff with jitter (cap 5 min); honours `Retry-After` on `429`. Empty `backend_url` → idle with no error noise. Honours context cancel so SCM stop stays within budget. |
 | **Session supervisor** | `internal/sessionagent` (+ `internal/winsess` launch, `internal/ipc`) | Ensures exactly one `dad-joke.exe session` per interactive user session; hosts the per-session IPC server (see [Session IPC](#session-ipc-internalipc-protocolversion--1)); routes `fg.sample` to the foreground handler; enqueues `session.restarted` markers into the shared facts queue on unexpected child exit + relaunch. The session agent **does not** apply policy. |
-| **Policy apply** | `internal/policyapply` (+ `internal/gpreg`) | Dumb idempotent reconciler of a `PolicyDocument` for Administrative Templates. See [Administrative Templates apply](#administrative-templates-apply). |
+| **Policy apply** | `internal/policyapply` (+ `internal/gpreg`) | Dumb idempotent reconciler of a `PolicyDocument` for Administrative Templates and Pro/Server AppLocker Exe (`SrpV2`). See [Administrative Templates apply](#administrative-templates-apply) and [AppLocker Exe apply](#applocker-exe-apply). |
 
 ### Facts queue (`C:\ProgramData\DadJoke\facts\`)
 
@@ -221,9 +221,9 @@ Independence: backend DNS/5xx/401/outage is logged (with the raw `token` redacte
 
 ### Administrative Templates apply
 
-The LocalSystem service is a **stateless desired-state reconciler** of the stored `PolicyDocument` (registry entries only). It does not invent keys, schedules, or a second policy engine. `extras.logon_hours` is ignored. AppLocker, firewall, drift, and a Home-edition apply path are out of scope.
+The LocalSystem service is a **stateless desired-state reconciler** of the stored `PolicyDocument` (registry entries only). It does not invent keys, schedules, or a second policy engine. `extras.logon_hours` is ignored. Firewall, drift, Home-edition AppLocker emulation, and non-Exe AppLocker collections (beyond what Exe enforce needs) are out of scope.
 
-When heartbeat `desired_policy_version` is greater than the last cleanly applied version, the loop `GET`s `/v1/policy`, validates the document, and applies it. Malformed JSON, schema mismatch, a key outside the T-25 allowlist, or a privileged SID → write nothing, emit `policy.result` with `ok=false` (error text in `data.title`, truncated to 256 runes), leave `applied_policy_version` unchanged. Partial element failure tries every hive, does not advance the applied version, and lists per-element errors in that fact.
+When heartbeat `desired_policy_version` is greater than the last cleanly applied version, the loop `GET`s `/v1/policy`, validates the document, and applies it. Malformed JSON, schema mismatch, a key outside the T-25 allowlist, a privileged SID, or unsafe AppLocker Exe content → write nothing, emit `policy.result` with `ok=false` (error text in `data.title`, truncated to 256 runes), leave `applied_policy_version` unchanged. Partial element failure tries every hive, does not advance the applied version, and lists per-element errors in that fact.
 
 Apply (serialized on one mutex):
 
@@ -233,6 +233,19 @@ Apply (serialized on one mutex):
 - **Version:** `applied_policy_version` advances only after the whole document applied and the manifest was saved. Re-apply of an already-correct version is a no-op: no `GET /v1/policy`, no `.pol` rewrite, no extra `policy.result` success fact. Success facts are emitted only when the applied version advances.
 
 OS calls stay behind a `Host` interface (`_windows.go` / `_other.go`) so unit tests run on Linux.
+
+### AppLocker Exe apply
+
+AppLocker is **not** a separate document section. It is ordinary `machine[]` SrpV2 registry entries under `Software\Policies\Microsoft\Windows\SrpV2\Exe` (`EnforcementMode` DWORD; per-rule `\<GUID>\Value` REG_SZ XML). The agent consumes whatever valid Exe entries the document contains and that we own (T-26 manifest). DLL/Script/MSI/Appx collections in the document are ignored for effective AppLocker in this path.
+
+On Pro/Server (SKUs where `AppIDSvc` enforces):
+
+1. Validate before write: refuse Exe path-only rules under user-writable roots (`%LOCALAPPDATA%`, `%USERPROFILE%`, `%TEMP%`, …) unless the rule also has a hash or publisher condition; refuse Deny targeting Administrators/SYSTEM/RID-500; refuse `EnforcementMode=Enabled`/`AuditOnly` with zero rules or with Deny and no allow baseline (Everyone `Path=*` / `%WINDIR%\*` / `%PROGRAMFILES%\*`, or Administrators `*`) — AppLocker’s “one rule implies the rest is denied” trap must not lock the machine.
+2. After Registry.pol / live HKLM merge for those entries: ensure `AppIDSvc` is Running; `Get-AppLockerPolicy -Local`; merge our Exe rules into the effective XML while preserving foreign Exe rules and other collections; `Set-AppLockerPolicy` so **new** process creation is enforced. Audit vs Enforce follows the document (`EnforcementMode` 0 = `AuditOnly`, 1 = `Enabled`). Already-running matching processes are left running (no process killer; no `WTSLogoffSession` on deny).
+3. Teardown (our SrpV2 Exe rules removed from the document): remove **only our** Exe rule IDs from the effective policy, leave foreign rules, and **flush** the AppIDSvc effective cache with `gpupdate /force` (clearing the local store alone is not enough). Empty ours must not leave an Enabled empty collection.
+4. `policy.result` records apply / deny-flush success or error. Emitting 8004/8002 as facts is out of scope.
+
+The session agent never applies AppLocker. Home-edition emulation of AppLocker is out of scope.
 
 Transport for `backend_url`: empty allowed; non-empty requires `https://` except loopback `http://` (`127.0.0.1` / `::1` / `localhost`); no URL userinfo; system CA verification; TLS `MinVersion` 1.2; redirects re-validated and strip `Authorization` on cross-host hops.
 
@@ -252,7 +265,7 @@ Job contract fields used by the agent (from `api/common/jobs.tsp`): `type` (`pow
 Every change requires an independent review that verifies alignment with these invariants—layer boundaries, KISS/SOLID/statelessness, Windows security/ACL correctness, edge cases, and test coverage—plus green CI:
 
 - API generate + race test/vet (live MongoDB DAL)
-- Windows test/build + native `windows-latest` E2E (`-tags=e2e`: install/ACL, update, heartbeat, jobs Job Object timeout/truncation, **Restart-Service** config+token persistence, session-agent launch/kill/restart/stop + IPC handshake/ACL/spoof/reconnect when an interactive session is available, Administrative Templates machine/user `.pol` apply against a mock AgentAPI). Windows 11 Pro interactive cases live in the same package and run only when `DAD_JOKE_E2E_WIN11_PRO=1`.
+- Windows test/build + native `windows-latest` E2E (`-tags=e2e`: install/ACL, update, heartbeat, jobs Job Object timeout/truncation, **Restart-Service** config+token persistence, session-agent launch/kill/restart/stop + IPC handshake/ACL/spoof/reconnect when an interactive session is available, Administrative Templates machine/user `.pol` apply and AppLocker Exe hash-deny / AppIDSvc / teardown against a mock AgentAPI). Windows 11 Pro interactive cases (including AppLocker already-running / flush control) live in the same package and run only when `DAD_JOKE_E2E_WIN11_PRO=1`.
 - Linux full-stack E2E (`e2e/linux`, `-tags=e2e`: register → PAT/`dj_agt_` → heartbeat → MCP `list_machines`/`set_policy`/`run_script`/`get_job`/`list_events`/`list_facts` → cross-tenant isolation → revocation `401` → fail-closed MongoDB)
 - Compose image smoke (non-root, read-only rootfs, `/healthz`) + `scripts/smoke-e2e.sh`
 - No-leak gate over public deploy/scripts/docs/workflows

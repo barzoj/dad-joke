@@ -1,0 +1,167 @@
+//go:build e2e && windows
+
+package e2e_test
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Windows 11 Pro interactive AppLocker cases. Off by default so hosted CI
+// neither skip-fails nor hangs. Reuses DAD_JOKE_E2E_WIN11_PRO=1 (T-26 gate).
+//
+//	$env:DAD_JOKE_E2E_WIN11_PRO='1'
+//	$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
+//	go test -tags=e2e -timeout 30m ./e2e -run 'TestAppLockerPro_'
+//
+// These tests were NOT executed in this cloud agent environment (no local
+// Windows 11 Pro workstation). Run them on Pro after CI is green and record
+// the result in the PR.
+func TestAppLockerPro_AlreadyRunningSurvivesDeny(t *testing.T) {
+	if !win11ProInteractive(t) {
+		return
+	}
+	backupLocalGPO(t)
+	backupAppLocker(t)
+	user, pass := createStandardUser(t, "djalp_")
+	sid := userSID(t, user)
+	probe, hash, length := prepareProbeExe(t)
+
+	pid, err := startAsUserAsync(t, user, pass, probe, []string{"-n", "120", "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("pre-start probe: %v", err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if !processAlive(t, pid) {
+		t.Fatal("probe exited before deny apply")
+	}
+
+	mock := startMockPolicyAPI(t)
+	doc := srpExeDoc(1, map[string]string{
+		alAllowGUID: allowAllRuleXML(alAllowGUID),
+		alDenyGUID:  hashDenyRuleXML(alDenyGUID, sid, hash, length),
+	})
+	mock.SetDocument(1, doc)
+	installPolicyAgent(t, mock)
+	mock.waitApplied(t, 1, 180*time.Second)
+
+	if !processAlive(t, pid) {
+		t.Fatal("already-running probe must still be alive after AppLocker deny (not a failure of the product — assert this)")
+	}
+	if _, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err == nil {
+		t.Fatal("new launch by target user must be blocked")
+	}
+
+	// Event 8004 on Microsoft-Windows-AppLocker/EXE and DLL.
+	deadline := time.Now().Add(30 * time.Second)
+	found := false
+	for {
+		out, _ := powershell(t, `
+$ErrorActionPreference='SilentlyContinue'
+$e = Get-WinEvent -LogName 'Microsoft-Windows-AppLocker/EXE and DLL' -MaxEvents 20 -ErrorAction SilentlyContinue |
+  Where-Object { $_.Id -eq 8004 } | Select-Object -First 1
+if ($e) { 'found' } else { 'missing' }
+`)
+		if strings.TrimSpace(out) == "found" {
+			found = true
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	if !found {
+		t.Fatal("expected AppLocker event 8004 after blocked launch")
+	}
+
+	out, err := powershell(t, fmt.Sprintf(`& %s -n 1 127.0.0.1`, quotePS(probe)))
+	if err != nil {
+		t.Fatalf("admin launch must be allowed: %v\n%s", err, out)
+	}
+}
+
+func TestAppLockerPro_TeardownFlushRequired(t *testing.T) {
+	if !win11ProInteractive(t) {
+		return
+	}
+	backupLocalGPO(t)
+	backupAppLocker(t)
+	user, pass := createStandardUser(t, "djalp2_")
+	sid := userSID(t, user)
+	probe, hash, length := prepareProbeExe(t)
+
+	mock := startMockPolicyAPI(t)
+	doc := srpExeDoc(1, map[string]string{
+		alAllowGUID: allowAllRuleXML(alAllowGUID),
+		alDenyGUID:  hashDenyRuleXML(alDenyGUID, sid, hash, length),
+	})
+	mock.SetDocument(1, doc)
+	installPolicyAgent(t, mock)
+	mock.waitApplied(t, 1, 180*time.Second)
+	if _, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err == nil {
+		t.Fatal("expected block before teardown")
+	}
+
+	mock.SetDocument(2, e2eEmptyDoc())
+	mock.waitApplied(t, 2, 180*time.Second)
+	if _, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err != nil {
+		t.Fatalf("after agent teardown+flush, user must launch: %v", err)
+	}
+
+	// Control: re-apply deny, then Set-AppLockerPolicy NotConfigured WITHOUT
+	// gpupdate /force. AppIDSvc can keep cached effective rules — a teardown
+	// that only clears local policy is not success (issue #62 / T-24).
+	mock.SetDocument(3, doc)
+	mock.waitApplied(t, 3, 180*time.Second)
+	mustPowershell(t, `
+$ErrorActionPreference='Stop'
+$xml = @'
+<AppLockerPolicy Version="1">
+  <RuleCollection Type="Exe" EnforcementMode="NotConfigured">
+  </RuleCollection>
+</AppLockerPolicy>
+'@
+$path = Join-Path $env:TEMP ('dadjoke_al_nofush_' + [guid]::NewGuid().ToString() + '.xml')
+Set-Content -Path $path -Value $xml -Encoding UTF8
+Set-AppLockerPolicy -XmlPolicy $path
+Remove-Item $path -Force
+# Deliberately do NOT gpupdate /force here.
+`)
+	if _, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err == nil {
+		t.Fatal("control check: NotConfigured without flush must still block (proves flush is required)")
+	}
+	mustPowershell(t, `gpupdate.exe /force | Out-Null`)
+	if _, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err != nil {
+		t.Fatalf("after explicit flush, user must launch: %v", err)
+	}
+	clearAppLockerE2E(t)
+}
+
+func TestAppLockerPro_AdminSessionUnaffected(t *testing.T) {
+	if !win11ProInteractive(t) {
+		return
+	}
+	backupLocalGPO(t)
+	backupAppLocker(t)
+	user, _ := createStandardUser(t, "djalp3_")
+	sid := userSID(t, user)
+	_, hash, length := prepareProbeExe(t)
+	mock := startMockPolicyAPI(t)
+	doc := srpExeDoc(1, map[string]string{
+		alAllowGUID: allowAllRuleXML(alAllowGUID),
+		alDenyGUID:  hashDenyRuleXML(alDenyGUID, sid, hash, length),
+	})
+	mock.SetDocument(1, doc)
+	installPolicyAgent(t, mock)
+	mock.waitApplied(t, 1, 180*time.Second)
+	if _, err := powershell(t, "hostname"); err != nil {
+		t.Fatalf("admin/sshd session unusable: %v", err)
+	}
+	st, err := powershell(t, fmt.Sprintf(`(Get-Service -Name '%s').Status`, serviceName))
+	if err != nil || !strings.EqualFold(strings.TrimSpace(st), "Running") {
+		t.Fatalf("service status=%q err=%v", st, err)
+	}
+}

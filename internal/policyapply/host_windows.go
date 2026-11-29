@@ -75,6 +75,87 @@ func (osHost) RefreshMachine(ctx context.Context) error {
 	return runGPUpdate(ctx, []string{"/target:computer", "/force"})
 }
 
+func (osHost) EnsureAppIDRunning(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	script := `
+$ErrorActionPreference='Stop'
+$s = Get-Service -Name 'AppIDSvc' -ErrorAction Stop
+if ($s.StartType -eq 'Disabled') {
+  Set-Service -Name 'AppIDSvc' -StartupType Automatic
+}
+if ($s.Status -ne 'Running') {
+  Start-Service -Name 'AppIDSvc'
+}
+$s = Get-Service -Name 'AppIDSvc'
+if ($s.Status -ne 'Running') { throw "AppIDSvc status=$($s.Status)" }
+`
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script) // #nosec G204
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("AppIDSvc: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (osHost) GetAppLockerPolicyXML(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	script := `
+$ErrorActionPreference='Stop'
+$p = Get-AppLockerPolicy -Local -ErrorAction Stop
+$p.ToXml()
+`
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script) // #nosec G204
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("Get-AppLockerPolicy: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func (osHost) SetAppLockerPolicyXML(ctx context.Context, xml string) error {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	dir := os.TempDir()
+	f, err := os.CreateTemp(dir, "dadjoke-applocker-*.xml")
+	if err != nil {
+		return err
+	}
+	path := f.Name()
+	defer func() { _ = os.Remove(path) }()
+	if _, err := f.WriteString(xml); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	script := fmt.Sprintf(`
+$ErrorActionPreference='Stop'
+Set-AppLockerPolicy -XmlPolicy %s
+`, powershellQuote(path))
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script) // #nosec G204
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("Set-AppLockerPolicy: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (osHost) FlushAppLockerCache(ctx context.Context) error {
+	// Clearing local policy alone leaves AppIDSvc's effective cache; gpupdate
+	// /force was measured to actually clear enforcement (T-24 / issue #62).
+	return runGPUpdate(ctx, []string{"/force"})
+}
+
+func powershellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
 func (h osHost) RefreshUser(ctx context.Context, sid string) error {
 	if sid == "" {
 		return nil
