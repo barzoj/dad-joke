@@ -58,7 +58,7 @@ func TestAppLocker_HashDenyBlocksUserAllowsAdmin(t *testing.T) {
 	backupAppLocker(t)
 	user, pass := createStandardUser(t, "djal_")
 	sid := userSID(t, user)
-	probe, hash, length := prepareProbeExe(t)
+	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
 
 	// Baseline: user can launch before deny.
 	if _, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err != nil {
@@ -68,7 +68,7 @@ func TestAppLocker_HashDenyBlocksUserAllowsAdmin(t *testing.T) {
 	mock := startMockPolicyAPI(t)
 	doc := srpExeDoc(1, map[string]string{
 		alAllowGUID: allowAllRuleXML(alAllowGUID),
-		alDenyGUID:  hashDenyRuleXML(alDenyGUID, sid, hash, length),
+		alDenyGUID:  denyXML,
 	})
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
@@ -80,7 +80,8 @@ func TestAppLocker_HashDenyBlocksUserAllowsAdmin(t *testing.T) {
 
 	_, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
 	if err == nil {
-		t.Fatal("target user launch must be blocked after AppLocker deny")
+		pol, _ := powershell(t, `try { (Get-AppLockerPolicy -Local).ToXml() } catch { $_.Exception.Message }`)
+		t.Fatalf("target user launch must be blocked after AppLocker deny; effective=%s", truncateAL(pol, 500))
 	}
 
 	// Admin / SYSTEM launch of the same exe must still work.
@@ -119,7 +120,7 @@ func TestAppLocker_AppIDSvcStoppedAgentStartsIt(t *testing.T) {
 	backupAppLocker(t)
 	user, pass := createStandardUser(t, "djal2_")
 	sid := userSID(t, user)
-	probe, hash, length := prepareProbeExe(t)
+	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
 
 	mustPowershell(t, `
 $ErrorActionPreference='SilentlyContinue'
@@ -135,7 +136,7 @@ Stop-Service -Name 'AppIDSvc' -Force
 	mock := startMockPolicyAPI(t)
 	doc := srpExeDoc(1, map[string]string{
 		alAllowGUID: allowAllRuleXML(alAllowGUID),
-		alDenyGUID:  hashDenyRuleXML(alDenyGUID, sid, hash, length),
+		alDenyGUID:  denyXML,
 	})
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
@@ -153,7 +154,7 @@ func TestAppLocker_ForeignRuleSurvivesTeardown(t *testing.T) {
 	backupAppLocker(t)
 	user, _ := createStandardUser(t, "djal3_")
 	sid := userSID(t, user)
-	_, hash, length := prepareProbeExe(t)
+	_, denyXML := prepareProbeExe(t, alDenyGUID, sid)
 
 	// Seed a foreign Exe allow that is not ours.
 	mustPowershell(t, fmt.Sprintf(`
@@ -176,7 +177,7 @@ Remove-Item $path -Force
 	mock := startMockPolicyAPI(t)
 	doc := srpExeDoc(1, map[string]string{
 		alAllowGUID: allowAllRuleXML(alAllowGUID),
-		alDenyGUID:  hashDenyRuleXML(alDenyGUID, sid, hash, length),
+		alDenyGUID:  denyXML,
 	})
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)

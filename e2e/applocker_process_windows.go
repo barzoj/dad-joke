@@ -316,7 +316,10 @@ func probeExeDir() string {
 	return `C:\Program Files\DadJokeE2E`
 }
 
-func prepareProbeExe(t *testing.T) (exePath, hashHex string, sourceLen int) {
+// prepareProbeExe copies ping.exe under Program Files (not user-writable) and
+// returns a FileHashRule Deny XML built by New-AppLockerPolicy so the hash
+// encoding matches what AppIDSvc expects.
+func prepareProbeExe(t *testing.T, denyGUID, userSID string) (exePath, denyHashRuleXML string) {
 	t.Helper()
 	dir := probeExeDir()
 	exePath = filepath.Join(dir, "probe.exe")
@@ -334,28 +337,24 @@ Remove-Item -LiteralPath %s -Recurse -Force
 	})
 	out := mustPowershell(t, fmt.Sprintf(`
 $ErrorActionPreference='Stop'
-$i = Get-AppLockerFileInformation -Path %s
-$h = $i.Hash
-if ($null -eq $h) { throw 'no hash' }
-$data = $null
-if ($h.PSObject.Properties.Name -contains 'HashData') {
-  $bytes = $h.HashData
-  $data = '0x' + (($bytes | ForEach-Object { $_.ToString('X2') }) -join '')
-} elseif ($h.ToString() -match '0x[0-9A-Fa-f]+') {
-  $data = $Matches[0]
-} else {
-  $data = $h.ToString()
-}
-$len = (Get-Item -LiteralPath %s).Length
-Write-Output ($data + '|' + $len)
-`, quotePS(exePath), quotePS(exePath)))
-	parts := strings.SplitN(strings.TrimSpace(out), "|", 2)
-	if len(parts) != 2 || !strings.HasPrefix(strings.ToUpper(parts[0]), "0X") {
-		t.Fatalf("unexpected hash output: %q", out)
+$exe = %s
+$sid = %s
+$guid = %s
+$fi = Get-AppLockerFileInformation -Path $exe
+$pol = New-AppLockerPolicy -FileInformation $fi -RuleType Hash -User $sid -RuleNamePrefix 'DadJokeE2E'
+$x = [xml]$pol.ToXml()
+$rule = $x.AppLockerPolicy.RuleCollection.FileHashRule
+if (-not $rule) { throw 'New-AppLockerPolicy produced no FileHashRule' }
+$rule.SetAttribute('Id', $guid)
+$rule.SetAttribute('Action', 'Deny')
+$rule.SetAttribute('UserOrGroupSid', $sid)
+Write-Output $rule.OuterXml
+`, quotePS(exePath), quotePS(userSID), quotePS(denyGUID)))
+	xml := strings.TrimSpace(out)
+	if !strings.Contains(xml, "FileHashRule") || !strings.Contains(xml, "Deny") {
+		t.Fatalf("unexpected hash rule XML: %q", truncateAL(xml, 300))
 	}
-	var n int
-	_, _ = fmt.Sscanf(parts[1], "%d", &n)
-	return exePath, parts[0], n
+	return exePath, xml
 }
 
 func clearAppLockerE2E(t *testing.T) {

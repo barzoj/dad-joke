@@ -27,7 +27,7 @@ func TestAppLockerPro_AlreadyRunningSurvivesDeny(t *testing.T) {
 	backupAppLocker(t)
 	user, pass := createStandardUser(t, "djalp_")
 	sid := userSID(t, user)
-	probe, hash, length := prepareProbeExe(t)
+	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
 
 	pid, err := startAsUserAsync(t, user, pass, probe, []string{"-n", "120", "127.0.0.1"})
 	if err != nil {
@@ -41,7 +41,7 @@ func TestAppLockerPro_AlreadyRunningSurvivesDeny(t *testing.T) {
 	mock := startMockPolicyAPI(t)
 	doc := srpExeDoc(1, map[string]string{
 		alAllowGUID: allowAllRuleXML(alAllowGUID),
-		alDenyGUID:  hashDenyRuleXML(alDenyGUID, sid, hash, length),
+		alDenyGUID:  denyXML,
 	})
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
@@ -91,12 +91,12 @@ func TestAppLockerPro_TeardownFlushRequired(t *testing.T) {
 	backupAppLocker(t)
 	user, pass := createStandardUser(t, "djalp2_")
 	sid := userSID(t, user)
-	probe, hash, length := prepareProbeExe(t)
+	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
 
 	mock := startMockPolicyAPI(t)
 	doc := srpExeDoc(1, map[string]string{
 		alAllowGUID: allowAllRuleXML(alAllowGUID),
-		alDenyGUID:  hashDenyRuleXML(alDenyGUID, sid, hash, length),
+		alDenyGUID:  denyXML,
 	})
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
@@ -148,11 +148,11 @@ func TestAppLockerPro_AdminSessionUnaffected(t *testing.T) {
 	backupAppLocker(t)
 	user, _ := createStandardUser(t, "djalp3_")
 	sid := userSID(t, user)
-	_, hash, length := prepareProbeExe(t)
+	_, denyXML := prepareProbeExe(t, alDenyGUID, sid)
 	mock := startMockPolicyAPI(t)
 	doc := srpExeDoc(1, map[string]string{
 		alAllowGUID: allowAllRuleXML(alAllowGUID),
-		alDenyGUID:  hashDenyRuleXML(alDenyGUID, sid, hash, length),
+		alDenyGUID:  denyXML,
 	})
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
