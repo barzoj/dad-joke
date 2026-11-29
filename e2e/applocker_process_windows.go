@@ -19,7 +19,10 @@ import (
 const (
 	createUnicodeEnvironment = 0x00000400
 	createNewConsole         = 0x00000010
+	logonWithProfile         = 0x00000001
 )
+
+var procCreateProcessWithLogonW = modAdvapi32.NewProc("CreateProcessWithLogonW")
 
 func quoteArg(s string) string {
 	if s == "" {
@@ -31,18 +34,103 @@ func quoteArg(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
 }
 
-// runAsUserCreateProcess launches exe as user. Prefers CreateProcessAsUser;
-// hosted runners often lack SeAssignPrimaryTokenPrivilege, so we fall back to
-// a password LogonType scheduled task (same model as the T-24 spike).
-// A non-nil error means the launch failed (AppLocker deny or other).
+// runAsUserCreateProcess launches exe as user. Prefers CreateProcessWithLogonW
+// (no SeAssignPrimaryTokenPrivilege). Falls back to CreateProcessAsUser, then
+// to a password scheduled task. A non-nil error means the launch failed
+// (AppLocker deny or other).
 func runAsUserCreateProcess(t *testing.T, user, pass, exe string, args []string, wait time.Duration) (exitCode int, err error) {
 	t.Helper()
-	code, err := createProcessAsUserOnce(t, user, pass, exe, args, wait)
+	code, err := createProcessWithLogonOnce(t, user, pass, exe, args, wait)
+	if err == nil {
+		return code, nil
+	}
+	t.Logf("CreateProcessWithLogonW failed (%v); trying CreateProcessAsUser", err)
+	code, err = createProcessAsUserOnce(t, user, pass, exe, args, wait)
 	if err == nil {
 		return code, nil
 	}
 	t.Logf("CreateProcessAsUser failed (%v); falling back to scheduled task", err)
 	return runAsUserViaTask(t, user, pass, exe, args, wait)
+}
+
+func buildCmdline(exe string, args []string) (appName *uint16, cmdPtr *uint16, err error) {
+	parts := []string{quoteArg(exe)}
+	for _, a := range args {
+		parts = append(parts, quoteArg(a))
+	}
+	cmdline := strings.Join(parts, " ")
+	cmdPtr, err = syscall.UTF16PtrFromString(cmdline)
+	if err != nil {
+		return nil, nil, err
+	}
+	appName, err = syscall.UTF16PtrFromString(exe)
+	return appName, cmdPtr, err
+}
+
+func waitProcessExit(pi *windows.ProcessInformation, wait time.Duration) (int, error) {
+	defer windows.CloseHandle(pi.Thread)
+	defer windows.CloseHandle(pi.Process)
+	ev, err := windows.WaitForSingleObject(pi.Process, uint32(wait.Milliseconds()))
+	if err != nil {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		return -1, err
+	}
+	if ev == uint32(windows.WAIT_TIMEOUT) {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		return -1, fmt.Errorf("timeout waiting for process")
+	}
+	var code uint32
+	if err := windows.GetExitCodeProcess(pi.Process, &code); err != nil {
+		return -1, err
+	}
+	return int(code), nil
+}
+
+func createProcessWithLogonOnce(t *testing.T, user, pass, exe string, args []string, wait time.Duration) (int, error) {
+	t.Helper()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	u, err := syscall.UTF16PtrFromString(user)
+	if err != nil {
+		return -1, err
+	}
+	d, err := syscall.UTF16PtrFromString(".")
+	if err != nil {
+		return -1, err
+	}
+	p, err := syscall.UTF16PtrFromString(pass)
+	if err != nil {
+		return -1, err
+	}
+	appName, cmdPtr, err := buildCmdline(exe, args)
+	if err != nil {
+		return -1, err
+	}
+
+	var si windows.StartupInfo
+	si.Cb = uint32(unsafe.Sizeof(si))
+	var pi windows.ProcessInformation
+	r1, _, e1 := procCreateProcessWithLogonW.Call(
+		uintptr(unsafe.Pointer(u)),
+		uintptr(unsafe.Pointer(d)),
+		uintptr(unsafe.Pointer(p)),
+		uintptr(logonWithProfile),
+		uintptr(unsafe.Pointer(appName)),
+		uintptr(unsafe.Pointer(cmdPtr)),
+		uintptr(createUnicodeEnvironment|createNewConsole),
+		0,
+		0,
+		uintptr(unsafe.Pointer(&si)),
+		uintptr(unsafe.Pointer(&pi)),
+	)
+	if r1 == 0 {
+		if e1 != 0 {
+			return -1, error(e1)
+		}
+		return -1, syscall.EINVAL
+	}
+	return waitProcessExit(&pi, wait)
 }
 
 func createProcessAsUserOnce(t *testing.T, user, pass, exe string, args []string, wait time.Duration) (int, error) {
@@ -65,16 +153,10 @@ func createProcessAsUserOnce(t *testing.T, user, pass, exe string, args []string
 	}
 	defer primary.Close()
 
-	parts := []string{quoteArg(exe)}
-	for _, a := range args {
-		parts = append(parts, quoteArg(a))
-	}
-	cmdline := strings.Join(parts, " ")
-	cmdPtr, err := syscall.UTF16PtrFromString(cmdline)
+	appName, cmdPtr, err := buildCmdline(exe, args)
 	if err != nil {
 		return -1, err
 	}
-	appName, _ := syscall.UTF16PtrFromString(exe)
 
 	var si windows.StartupInfo
 	si.Cb = uint32(unsafe.Sizeof(si))
@@ -94,23 +176,7 @@ func createProcessAsUserOnce(t *testing.T, user, pass, exe string, args []string
 	); err != nil {
 		return -1, err
 	}
-	defer windows.CloseHandle(pi.Thread)
-	defer windows.CloseHandle(pi.Process)
-
-	ev, err := windows.WaitForSingleObject(pi.Process, uint32(wait.Milliseconds()))
-	if err != nil {
-		_ = windows.TerminateProcess(pi.Process, 1)
-		return -1, err
-	}
-	if ev == uint32(windows.WAIT_TIMEOUT) {
-		_ = windows.TerminateProcess(pi.Process, 1)
-		return -1, fmt.Errorf("timeout waiting for process")
-	}
-	var code uint32
-	if err := windows.GetExitCodeProcess(pi.Process, &code); err != nil {
-		return -1, err
-	}
-	return int(code), nil
+	return waitProcessExit(&pi, wait)
 }
 
 func runAsUserViaTask(t *testing.T, user, pass, exe string, args []string, wait time.Duration) (int, error) {
@@ -126,6 +192,7 @@ func runAsUserViaTask(t *testing.T, user, pass, exe string, args []string, wait 
 		argLine += " " + quoteArg(a)
 	}
 	task := "djal_run_" + randomSuffix(6)
+	// Use COMPUTERNAME\user — bare names often fail Register-ScheduledTask auth on hosted images.
 	script := fmt.Sprintf(`
 $ErrorActionPreference='Stop'
 $task = %s
@@ -133,13 +200,12 @@ $u = %s; $p = %s
 $exe = %s
 $arg = %s
 $out = %s
-$principal = New-ScheduledTaskPrincipal -UserId $u -LogonType Password -RunLevel Limited
-# cmd.exe is under %%WINDIR%% (allowed); AppLocker deny of $exe shows up as non-zero EXITCODE.
+$acct = "$env:COMPUTERNAME\$u"
 $wrap = '/C "' + $exe + ' ' + $arg + ' > "' + $out + '" 2>&1 & echo EXITCODE=%%ERRORLEVEL%%>> "' + $out + '"'
 $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument $wrap
-Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Force | Out-Null
+$principal = New-ScheduledTaskPrincipal -UserId $acct -LogonType Password -RunLevel Limited
+Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -User $acct -Password $p -Force | Out-Null
 try {
-  Set-ScheduledTask -TaskName $task -User $u -Password $p | Out-Null
   Start-ScheduledTask -TaskName $task
   $deadline = (Get-Date).AddSeconds(%d)
   do {
@@ -165,8 +231,6 @@ try {
 	} else {
 		return -1, fmt.Errorf("scheduled task: missing EXITCODE in %q", truncateAL(out, 200))
 	}
-	// AppLocker deny of the probe typically yields a large unsigned NTSTATUS-style
-	// ERRORLEVEL (e.g. 3221225781) or a small non-zero code — never a clean 0.
 	if code != 0 {
 		return code, fmt.Errorf("launch exit=%d (blocked or failed)", code)
 	}
