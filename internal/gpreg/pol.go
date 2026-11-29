@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"unicode/utf16"
 )
 
@@ -44,7 +45,7 @@ func Encode(entries []Entry) []byte {
 		writeUTF16Char(&b, ';')
 		_ = binary.Write(&b, binary.LittleEndian, e.Type)
 		writeUTF16Char(&b, ';')
-		_ = binary.Write(&b, binary.LittleEndian, uint32(len(e.Data)))
+		_ = binary.Write(&b, binary.LittleEndian, u32len(len(e.Data)))
 		writeUTF16Char(&b, ';')
 		b.Write(e.Data)
 		writeUTF16Char(&b, ']')
@@ -110,11 +111,13 @@ func Decode(data []byte) ([]Entry, error) {
 			return nil, fmt.Errorf("gpreg: expected ';' after size")
 		}
 		i += 2
-		if sz > uint32(len(data)-i) {
+		remain := len(data) - i
+		if remain < 0 || uint64(sz) > uint64(remain) { // #nosec G115 -- remain checked non-negative
 			return nil, fmt.Errorf("gpreg: truncated data")
 		}
-		d := append([]byte(nil), data[i:i+int(sz)]...)
-		i += int(sz)
+		nbytes := int(sz) // #nosec G115 -- sz bounded by remain
+		d := append([]byte(nil), data[i:i+nbytes]...)
+		i += nbytes
 		if i+2 > len(data) || binary.LittleEndian.Uint16(data[i:]) != ']' {
 			return nil, fmt.Errorf("gpreg: expected ']'")
 		}
@@ -124,10 +127,17 @@ func Decode(data []byte) ([]Entry, error) {
 	return out, nil
 }
 
-func writeUTF16Char(b *bytes.Buffer, r rune) {
+func writeUTF16Char(b *bytes.Buffer, c byte) {
 	var enc [2]byte
-	binary.LittleEndian.PutUint16(enc[:], uint16(r))
+	binary.LittleEndian.PutUint16(enc[:], uint16(c))
 	b.Write(enc[:])
+}
+
+func u32len(n int) uint32 {
+	if n < 0 || n > math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return uint32(n) // #nosec G115 -- bounded above
 }
 
 func writeUTF16Z(b *bytes.Buffer, s string) {

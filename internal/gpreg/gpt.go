@@ -82,7 +82,7 @@ func EncodeGPT(g GPT) []byte {
 	version := (uint32(g.MachineVersion) << 16) | uint32(g.UserVersion)
 	var b strings.Builder
 	b.WriteString("[General]\r\n")
-	b.WriteString(fmt.Sprintf("Version=%d\r\n", version))
+	fmt.Fprintf(&b, "Version=%d\r\n", version)
 	if g.MachineExt != "" {
 		b.WriteString("gPCMachineExtensionNames=" + g.MachineExt + "\r\n")
 	}
