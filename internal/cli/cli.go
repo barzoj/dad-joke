@@ -36,6 +36,7 @@ import (
 	"github.com/barzoj/dad-joke/internal/heartbeat"
 	"github.com/barzoj/dad-joke/internal/installer"
 	"github.com/barzoj/dad-joke/internal/jobs"
+	"github.com/barzoj/dad-joke/internal/policyapply"
 	"github.com/barzoj/dad-joke/internal/sampler"
 	sensorfg "github.com/barzoj/dad-joke/internal/sensor/fg"
 	"github.com/barzoj/dad-joke/internal/service"
@@ -68,9 +69,9 @@ type UpdateApplier interface {
 }
 
 // DefaultServiceOptions wires the production Windows Service: SCM event
-// channel, updater, heartbeat, jobs, sampler, facts uploader, and session-agent
-// supervisor. Sampler and uploader share one durable factsq under
-// ProgramData\DadJoke\facts.
+// channel, updater, heartbeat, jobs, sampler, facts uploader, session-agent
+// supervisor, and Administrative Templates policy apply. Sampler, uploader,
+// and policy apply share one durable factsq under ProgramData\DadJoke\facts.
 func DefaultServiceOptions() service.Options {
 	events := make(chan service.Event, 64)
 	handoff := jobs.NewHandoff()
@@ -86,14 +87,20 @@ func DefaultServiceOptions() service.Options {
 		samp.Reset()
 		fgHandler.Reset()
 	}
+	applied := &policyapply.Applied{}
+	pol := policyapply.New(factsQ, applied)
+	hb := heartbeat.New(handoff)
+	hb.AppliedVersion = applied.Get
+	hb.Policy = pol
 	return service.Options{
 		Agent: service.Group{
 			updater.NewPoller(),
-			heartbeat.New(handoff),
+			hb,
 			jobs.New(handoff),
 			samp,
 			factsup.New(factsQ),
 			sup,
+			pol,
 		},
 		Events: events,
 	}

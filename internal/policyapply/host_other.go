@@ -1,0 +1,36 @@
+//go:build !windows
+
+package policyapply
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"github.com/barzoj/dad-joke/internal/acl"
+	"github.com/barzoj/dad-joke/internal/gpreg"
+)
+
+func platformHost() Host { return osHost{} }
+
+func (osHost) ReadFile(path string) ([]byte, error) { return os.ReadFile(path) } // #nosec G304
+
+func (osHost) WriteFile(path string, data []byte) error { return writeFileAtomic(path, data) }
+
+func (osHost) MkdirAll(path string) error { return os.MkdirAll(path, 0o700) }
+
+func (osHost) ApplyACL(path string) error { return acl.Apply(path) }
+
+func (osHost) HiveLoaded(string) bool { return false }
+
+func (osHost) ApplyLive(LiveScope, string, []gpreg.Entry, []gpreg.Owned) error {
+	return fmt.Errorf("policyapply: live registry is not available on this OS")
+}
+
+func (osHost) RefreshMachine(context.Context) error {
+	return fmt.Errorf("policyapply: machine policy refresh is not available on this OS")
+}
+
+func (osHost) RefreshUser(context.Context, string) error {
+	return fmt.Errorf("policyapply: user policy refresh is not available on this OS")
+}

@@ -47,6 +47,7 @@ type fakeClient struct {
 	lastBody *agentapi.PostHeartbeatJSONRequestBody
 	editors  []agentapi.RequestEditorFn
 	pending  []string
+	desired  int32
 }
 
 func (c *fakeClient) PostHeartbeatWithResponse(ctx context.Context, body agentapi.PostHeartbeatJSONRequestBody, reqEditors ...agentapi.RequestEditorFn) (*agentapi.PostHeartbeatResponse, error) {
@@ -89,6 +90,7 @@ func (c *fakeClient) PostHeartbeatWithResponse(ctx context.Context, body agentap
 		if c.pending != nil {
 			out.JSON200.PendingJobIds = append([]string(nil), c.pending...)
 		}
+		out.JSON200.DesiredPolicyVersion = c.desired
 		c.mu.Unlock()
 	}
 	return out, nil
@@ -454,5 +456,53 @@ func TestLoopContextCanceledBeatIsSilent(t *testing.T) {
 	}
 	if strings.Contains(logs.joined(), "beat failed") {
 		t.Fatalf("context.Canceled must not log beat failed: %s", logs.joined())
+	}
+}
+
+type recordingPolicySink struct {
+	n atomic.Int32
+	v atomic.Int32
+}
+
+func (r *recordingPolicySink) NotifyDesired(version int32) {
+	r.n.Add(1)
+	r.v.Store(version)
+}
+
+func TestLoopNotifiesPolicyDesiredAndReportsApplied(t *testing.T) {
+	t.Parallel()
+	cfg := testCfg("http://127.0.0.1:9", 60)
+	fc := &fakeClient{desired: 12}
+	sink := &recordingPolicySink{}
+	loop := &Loop{
+		Version:        "0.0.1-dev",
+		Config:         &cfg,
+		Log:            NopLogger{},
+		Clock:          RealClock{},
+		Host:           fakeHost{},
+		Zone:           func(time.Time) (string, int32) { return "UTC", 0 },
+		Policy:         sink,
+		AppliedVersion: func() int32 { return 7 },
+		NewClient: func(string) (HeartbeatClient, error) {
+			return fc, nil
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = loop.Run(ctx) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for sink.n.Load() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("no policy notify")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sink.v.Load() != 12 {
+		t.Fatalf("desired=%d", sink.v.Load())
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if fc.lastBody == nil || fc.lastBody.AppliedPolicyVersion != 7 {
+		t.Fatalf("applied=%v", fc.lastBody)
 	}
 }

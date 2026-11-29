@@ -1,0 +1,218 @@
+package policyapply
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/barzoj/dad-joke/gen/go/agentapi"
+	"github.com/barzoj/dad-joke/internal/factsq"
+	"github.com/barzoj/dad-joke/internal/gpreg"
+)
+
+type fakeHost struct {
+	mu sync.Mutex
+
+	files       map[string][]byte
+	unreadable  map[string]bool
+	mkdirErr    error
+	writeErr    map[string]error
+	acl         []string
+	hive        map[string]bool
+	live        []string
+	machineRef  int
+	userRef     []string
+	failRefresh string
+}
+
+func newFakeHost() *fakeHost {
+	return &fakeHost{
+		files:      map[string][]byte{},
+		unreadable: map[string]bool{},
+		writeErr:   map[string]error{},
+		hive:       map[string]bool{},
+	}
+}
+
+func (h *fakeHost) ReadFile(path string) ([]byte, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.unreadable[path] {
+		return nil, fmt.Errorf("permission denied")
+	}
+	b, ok := h.files[path]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return append([]byte(nil), b...), nil
+}
+
+func (h *fakeHost) WriteFile(path string, data []byte) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.writeErr[path]; err != nil {
+		return err
+	}
+	if h.files == nil {
+		h.files = map[string][]byte{}
+	}
+	h.files[path] = append([]byte(nil), data...)
+	return nil
+}
+
+func (h *fakeHost) MkdirAll(string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.mkdirErr
+}
+
+func (h *fakeHost) ApplyACL(path string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.acl = append(h.acl, path)
+	return nil
+}
+
+func (h *fakeHost) HiveLoaded(sid string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hive[sid]
+}
+
+func (h *fakeHost) ApplyLive(_ LiveScope, sid string, desired []gpreg.Entry, _ []gpreg.Owned) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.live = append(h.live, fmt.Sprintf("%s:%d", sid, len(desired)))
+	return nil
+}
+
+func (h *fakeHost) RefreshMachine(context.Context) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.machineRef++
+	if h.failRefresh == "machine" {
+		return fmt.Errorf("refresh machine failed")
+	}
+	return nil
+}
+
+func (h *fakeHost) RefreshUser(_ context.Context, sid string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.userRef = append(h.userRef, sid)
+	if h.failRefresh == "user" {
+		return fmt.Errorf("refresh user failed")
+	}
+	return nil
+}
+
+type fakeAPI struct {
+	mu     sync.Mutex
+	status int
+	body   []byte
+	gets   int
+	err    error
+}
+
+func (a *fakeAPI) GetPolicyWithResponse(context.Context, *agentapi.GetPolicyParams, ...agentapi.RequestEditorFn) (*agentapi.GetPolicyResponse, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.gets++
+	if a.err != nil {
+		return nil, a.err
+	}
+	status := a.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	return &agentapi.GetPolicyResponse{
+		HTTPResponse: &http.Response{StatusCode: status},
+		Body:         a.body,
+	}, nil
+}
+
+type fakeQueue struct {
+	mu      sync.Mutex
+	batches [][]byte
+}
+
+func (q *fakeQueue) StreamID() string { return "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }
+
+func (q *fakeQueue) EnqueueBuild(build func(streamID string, seq int64, dropped factsq.Dropped) ([]byte, error)) (int64, factsq.Dropped, error) {
+	b, err := build(q.StreamID(), 1, factsq.Dropped{})
+	if err != nil {
+		return 0, factsq.Dropped{}, err
+	}
+	q.mu.Lock()
+	q.batches = append(q.batches, b)
+	q.mu.Unlock()
+	return 1, factsq.Dropped{}, nil
+}
+
+func (q *fakeQueue) lastOK() (ok bool, version int32, title string, n int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n = len(q.batches)
+	if n == 0 {
+		return false, 0, "", 0
+	}
+	var body agentapi.PostFactsRequest
+	if err := json.Unmarshal(q.batches[n-1], &body); err != nil {
+		return false, 0, "", n
+	}
+	if len(body.Facts) == 0 {
+		return false, 0, "", n
+	}
+	f := body.Facts[0]
+	if f.Data.Ok != nil {
+		ok = *f.Data.Ok
+	}
+	if f.Data.Version != nil {
+		version = *f.Data.Version
+	}
+	if f.Data.Title != nil {
+		title = *f.Data.Title
+	}
+	return ok, version, title, n
+}
+
+func policyBody(version int32, doc map[string]any) []byte {
+	raw, err := json.Marshal(map[string]any{
+		"version":    version,
+		"document":   doc,
+		"updated_at": "2026-11-29T00:00:00Z",
+	})
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+
+func emptyPolicyDoc() map[string]any {
+	return map[string]any{
+		"schema":  1,
+		"machine": []any{},
+		"users":   map[string]any{},
+	}
+}
+
+func dwordEntry(key, value string, data int) map[string]any {
+	return map[string]any{
+		"key": key, "value": value, "type": "REG_DWORD", "data": data, "op": "set",
+	}
+}
+
+func hasACL(h *fakeHost, substr string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, p := range h.acl {
+		if strings.Contains(p, substr) {
+			return true
+		}
+	}
+	return false
+}

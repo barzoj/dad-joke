@@ -39,7 +39,7 @@ Only what exists on `main` today:
 
 - **Windows service agent** — delayed auto-start under `LocalSystem`, SCM failure recovery (restart), outbound firewall allow rule for the agent binary, strict `SYSTEM` + `Administrators` ACLs on install and data directories.
 - **Heartbeat & machine inventory** — agent posts `POST /v1/heartbeat` (includes `time_zone` / `utc_offset_minutes`); ControlAPI lists machines with computed `online` / `offline` status.
-- **Versioned low-level policies** — typed `PolicyDocument` desired state per machine (`schema: 1`, `machine[]` / `users` SID map of MS-GPREG registry entries, optional `extras.logon_hours`). ControlAPI `PUT` and MCP `set_policy` validate the document (key allowlist, SID checks, type/op/`data` match); invalid → `400` `invalid_policy` and the stored version does not change. `expected_version` optimistic concurrency (`0` creates version `1`, mismatch `409`). Agents fetch the document via AgentAPI `GET /v1/policy`; they do not apply it yet (`applied_policy_version` stays `0`).
+- **Versioned low-level policies** — typed `PolicyDocument` desired state per machine (`schema: 1`, `machine[]` / `users` SID map of MS-GPREG registry entries, optional `extras.logon_hours`). ControlAPI `PUT` and MCP `set_policy` validate the document (key allowlist, SID checks, type/op/`data` match); invalid → `400` `invalid_policy` and the stored version does not change. `expected_version` optimistic concurrency (`0` creates version `1`, mismatch `409`). The Windows service fetches the document via AgentAPI `GET /v1/policy` when `desired_policy_version` is ahead of `applied_policy_version` and reconciles Administrative Templates into Local GPO `Registry.pol` (machine + per-user), with live `HKU\<SID>` writes when that hive is loaded. `applied_policy_version` advances only after a clean apply. `extras.logon_hours` is stored but not applied. The session agent does not apply policy.
 - **One-shot jobs** — enqueue `powershell` or `cmd` scripts; agent claims under a Job Object with hard timeouts, 64 KiB I/O caps, and local JSONL audit.
 - **Events** — agent telemetry ingest with idempotent `event_id`s and a 30-day MongoDB TTL.
 - **Facts & usage** — Windows agent samples interactive sessions (`session.state`) and per-user processes (`proc.sample`) on `sample_interval_seconds` (default 60), queues batches under `ProgramData\DadJoke\facts\` (20 MiB cap, `SYSTEM`+`Administrators` ACL), and uploads to AgentAPI `POST /v1/facts` with durable retry. The per-session agent also tracks the **foreground app** (`fg.sample`: exe/path/pid/title≤256 runes/raw `idle_s`) over versioned IPC; the service validates and enqueues into the same queue (no agent → no fabricated samples). Ingest is append-only and idempotent on `(stream_id, seq)` (retention via `DAD_JOKE_FACTS_RETENTION_DAYS`, default 30 days). ControlAPI `GET /v1/machines/{machine_id}/facts?from&to` (and MCP `list_facts`) returns raw facts including window titles over a time range and accepts kinds `policy.result` / `policy.drift` (`dur_s` must be 0; optional `version` / `ok`); `GET /v1/machines/{machine_id}/usage?date=` returns per-app `seconds` / `fg_seconds` for one machine-local calendar day.
@@ -51,7 +51,7 @@ Only what exists on `main` today:
 
 AgentAPI and ControlAPI share a single `cmd/server` binary and one MongoDB-backed DAL: agents speak **AgentAPI** with `dj_agt_…` bearer tokens; parents and MCP clients speak **ControlAPI** / **MCP** with `dj_pat_…` or session credentials. The Windows agent never applies product logic itself beyond reconciling desired state and running claimed jobs.
 
-On Windows the agent is **two processes, one binary**: a `LocalSystem` service in Session 0 (network, secrets, facts queue, job worker, **session supervision**, IPC server) and a per-user `dad-joke.exe session` process in each interactive session (GUI access; no token, no network, no `config.json`; IPC client). The service launches, restarts, and stops session agents, and speaks a versioned named-pipe protocol (`ProtocolVersion` = 1) with each session agent.
+On Windows the agent is **two processes, one binary**: a `LocalSystem` service in Session 0 (network, secrets, facts queue, job worker, **session supervision**, IPC server, **Administrative Templates apply**) and a per-user `dad-joke.exe session` process in each interactive session (GUI access; no token, no network, no `config.json`; IPC client). The service launches, restarts, and stops session agents, and speaks a versioned named-pipe protocol (`ProtocolVersion` = 1) with each session agent.
 
 ```mermaid
 flowchart LR
@@ -365,6 +365,16 @@ make cover      # race + coverage floor (needs CGO; set DAD_JOKE_MONGODB_URI for
 Agent and review guidance: [`AGENTS.md`](AGENTS.md). Canonical architecture: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 Native policy spike (T-24): `go test -tags=spike ./e2e/policy-spike/...` on Windows (CI workflow [`.github/workflows/policy-spike.yml`](.github/workflows/policy-spike.yml)); findings in [`docs/policy-spike-findings.md`](docs/policy-spike-findings.md).
+
+Windows E2E (`go test -tags=e2e ./e2e/...`) runs Administrative Templates apply against a mock AgentAPI on GitHub-hosted `windows-latest`. Windows 11 Pro interactive cases (`TestPolicyApplyPro_*`) are in the same package and stay off unless `DAD_JOKE_E2E_WIN11_PRO=1` (they need a console session of the target standard user; hosted CI must not set this):
+
+`go test` runs with the `e2e` directory as its working directory, so `DAD_JOKE_BIN` must be an absolute path to `dad-joke.exe`.
+
+```powershell
+$env:DAD_JOKE_E2E_WIN11_PRO='1'
+$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
+go test -tags=e2e -timeout 30m ./e2e -run 'TestPolicyApplyPro_'
+```
 
 Contributions: open a PR against `main`. Any change that affects user-visible behaviour, install/upgrade steps, config keys, env vars, CLI flags, release artifacts, or an HTTP/MCP API **must** update this README (and `docs/` when design changes) in the same PR.
 

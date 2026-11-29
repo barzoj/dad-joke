@@ -1,0 +1,288 @@
+//go:build windows
+
+package policyapply
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf16"
+
+	"github.com/barzoj/dad-joke/internal/acl"
+	"github.com/barzoj/dad-joke/internal/gpreg"
+	"github.com/barzoj/dad-joke/internal/winsess"
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+)
+
+func platformHost() Host { return osHost{} }
+
+func (osHost) ReadFile(path string) ([]byte, error) { return os.ReadFile(path) } // #nosec G304
+
+func (osHost) WriteFile(path string, data []byte) error { return writeFileAtomic(path, data) }
+
+func (osHost) MkdirAll(path string) error { return os.MkdirAll(path, 0o700) }
+
+func (osHost) ApplyACL(path string) error { return acl.Apply(path) }
+
+func (osHost) HiveLoaded(sid string) bool {
+	if sid == "" {
+		return false
+	}
+	k, err := registry.OpenKey(registry.USERS, sid, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	_ = k.Close()
+	return true
+}
+
+func (h osHost) ApplyLive(scope LiveScope, sid string, desired []gpreg.Entry, previous []gpreg.Owned) error {
+	root, prefix, err := liveRoot(scope, sid)
+	if err != nil {
+		return err
+	}
+	desiredID := map[gpregIdent]struct{}{}
+	for _, e := range desired {
+		desiredID[liveID(e)] = struct{}{}
+		if err := applyLiveEntry(root, prefix, e); err != nil {
+			return err
+		}
+	}
+	for _, o := range previous {
+		if _, keep := desiredID[liveID(o.Entry)]; keep {
+			continue
+		}
+		if o.Previous != nil && o.Previous.Present {
+			if err := applyLiveEntry(root, prefix, o.Previous.Entry); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := removeLiveEntry(root, prefix, o.Entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (osHost) RefreshMachine(ctx context.Context) error {
+	return runGPUpdate(ctx, []string{"/target:computer", "/force"})
+}
+
+func (h osHost) RefreshUser(ctx context.Context, sid string) error {
+	if sid == "" {
+		return nil
+	}
+	sessions, err := winsess.Default().Sessions(ctx)
+	if err != nil {
+		return err
+	}
+	var sessionID uint32
+	found := false
+	for _, s := range sessions {
+		if s.ID == 0 {
+			continue
+		}
+		if !strings.EqualFold(s.UserSID, sid) {
+			continue
+		}
+		sessionID = s.ID
+		found = true
+		break
+	}
+	if !found {
+		return nil // logged off: per-user .pol applies at next logon
+	}
+	tok, err := winsess.QueryUserToken(sessionID)
+	if err != nil {
+		return err
+	}
+	defer windows.Token(tok).Close()
+	child, err := winsess.CreateProcessAsUser(tok, gpupdateExe, []string{gpupdateExe, "/force", "/target:user"}, sessionID)
+	if err != nil {
+		return err
+	}
+	defer child.Close()
+	waitCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	return child.Wait(waitCtx)
+}
+
+func runGPUpdate(ctx context.Context, args []string) error {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, gpupdateExe, args...) // #nosec G204
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("gpupdate %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func liveRoot(scope LiveScope, sid string) (registry.Key, string, error) {
+	switch scope {
+	case LiveMachine:
+		return registry.LOCAL_MACHINE, "", nil
+	case LiveUser:
+		if sid == "" {
+			return 0, "", fmt.Errorf("policyapply: empty SID")
+		}
+		return registry.USERS, sid + `\`, nil
+	default:
+		return 0, "", fmt.Errorf("policyapply: unknown live scope")
+	}
+}
+
+type gpregIdent struct{ key, value string }
+
+func liveID(e gpreg.Entry) gpregIdent {
+	return gpregIdent{key: strings.ToLower(e.Key), value: strings.ToLower(e.Value)}
+}
+
+func applyLiveEntry(root registry.Key, prefix string, e gpreg.Entry) error {
+	val := e.Value
+	switch {
+	case strings.EqualFold(val, "**delvals."):
+		return deleteAllValues(root, prefix+e.Key)
+	case strings.EqualFold(val, "**DeleteKeys"):
+		return deleteSubkeys(root, prefix+e.Key, decodeSZ(e.Data))
+	case strings.HasPrefix(strings.ToLower(val), "**del."):
+		name := e.Value[len("**del."):]
+		return deleteValue(root, prefix+e.Key, name)
+	default:
+		return setValue(root, prefix+e.Key, e.Value, e.Type, e.Data)
+	}
+}
+
+func removeLiveEntry(root registry.Key, prefix string, e gpreg.Entry) error {
+	val := e.Value
+	if strings.EqualFold(val, "**delvals.") || strings.EqualFold(val, "**DeleteKeys") || strings.HasPrefix(strings.ToLower(val), "**del.") {
+		return nil
+	}
+	return deleteValue(root, prefix+e.Key, e.Value)
+}
+
+func setValue(root registry.Key, keyPath, name string, typ uint32, data []byte) error {
+	k, _, err := registry.CreateKey(root, keyPath, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	switch typ {
+	case gpreg.TypeDWORD:
+		if len(data) < 4 {
+			return fmt.Errorf("policyapply: DWORD too short")
+		}
+		return k.SetDWordValue(name, binary.LittleEndian.Uint32(data))
+	case gpreg.TypeQWORD:
+		if len(data) < 8 {
+			return fmt.Errorf("policyapply: QWORD too short")
+		}
+		return k.SetQWordValue(name, binary.LittleEndian.Uint64(data))
+	case gpreg.TypeSZ:
+		return k.SetStringValue(name, decodeSZ(data))
+	case gpreg.TypeExpandSZ:
+		return k.SetExpandStringValue(name, decodeSZ(data))
+	case gpreg.TypeMultiSZ:
+		return k.SetStringsValue(name, decodeMultiSZ(data))
+	case gpreg.TypeBinary:
+		return k.SetBinaryValue(name, data)
+	default:
+		return fmt.Errorf("policyapply: unsupported live type %d", typ)
+	}
+}
+
+func deleteValue(root registry.Key, keyPath, name string) error {
+	k, err := registry.OpenKey(root, keyPath, registry.SET_VALUE)
+	if err != nil {
+		if err == registry.ErrNotExist {
+			return nil
+		}
+		return err
+	}
+	defer k.Close()
+	err = k.DeleteValue(name)
+	if err == registry.ErrNotExist {
+		return nil
+	}
+	return err
+}
+
+func deleteAllValues(root registry.Key, keyPath string) error {
+	k, err := registry.OpenKey(root, keyPath, registry.SET_VALUE|registry.READ)
+	if err != nil {
+		if err == registry.ErrNotExist {
+			return nil
+		}
+		return err
+	}
+	defer k.Close()
+	names, err := k.ReadValueNames(-1)
+	if err != nil {
+		return err
+	}
+	for _, n := range names {
+		if err := k.DeleteValue(n); err != nil && err != registry.ErrNotExist {
+			return err
+		}
+	}
+	return nil
+}
+
+func deleteSubkeys(root registry.Key, keyPath, names string) error {
+	for _, name := range strings.Split(names, ";") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		_ = registry.DeleteKey(root, keyPath+`\`+name)
+	}
+	return nil
+}
+
+func decodeSZ(data []byte) string {
+	if len(data) < 2 {
+		return ""
+	}
+	n := len(data) / 2
+	u := make([]uint16, n)
+	for i := 0; i < n; i++ {
+		u[i] = uint16(data[i*2]) | uint16(data[i*2+1])<<8
+		if u[i] == 0 {
+			u = u[:i]
+			break
+		}
+	}
+	return string(utf16.Decode(u))
+}
+
+func decodeMultiSZ(data []byte) []string {
+	if len(data) < 2 {
+		return nil
+	}
+	var out []string
+	start := 0
+	n := len(data) / 2
+	u := make([]uint16, n)
+	for i := 0; i < n; i++ {
+		u[i] = uint16(data[i*2]) | uint16(data[i*2+1])<<8
+	}
+	for i, v := range u {
+		if v != 0 {
+			continue
+		}
+		if i == start {
+			break
+		}
+		out = append(out, string(utf16.Decode(u[start:i])))
+		start = i + 1
+	}
+	return out
+}
