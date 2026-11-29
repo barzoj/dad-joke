@@ -31,9 +31,21 @@ func quoteArg(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
 }
 
-// runAsUserCreateProcess launches exe as user via LogonUser + CreateProcessAsUser.
-// A non-nil error means CreateProcess failed (typical AppLocker deny).
+// runAsUserCreateProcess launches exe as user. Prefers CreateProcessAsUser;
+// hosted runners often lack SeAssignPrimaryTokenPrivilege, so we fall back to
+// a password LogonType scheduled task (same model as the T-24 spike).
+// A non-nil error means the launch failed (AppLocker deny or other).
 func runAsUserCreateProcess(t *testing.T, user, pass, exe string, args []string, wait time.Duration) (exitCode int, err error) {
+	t.Helper()
+	code, err := createProcessAsUserOnce(t, user, pass, exe, args, wait)
+	if err == nil {
+		return code, nil
+	}
+	t.Logf("CreateProcessAsUser failed (%v); falling back to scheduled task", err)
+	return runAsUserViaTask(t, user, pass, exe, args, wait)
+}
+
+func createProcessAsUserOnce(t *testing.T, user, pass, exe string, args []string, wait time.Duration) (int, error) {
 	t.Helper()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -99,6 +111,73 @@ func runAsUserCreateProcess(t *testing.T, user, pass, exe string, args []string,
 		return -1, err
 	}
 	return int(code), nil
+}
+
+func runAsUserViaTask(t *testing.T, user, pass, exe string, args []string, wait time.Duration) (int, error) {
+	t.Helper()
+	taskOutDir := filepath.Join(`C:\Windows\Temp`, "djal_task_"+randomSuffix(4))
+	if err := os.MkdirAll(taskOutDir, 0o755); err != nil {
+		return -1, err
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(taskOutDir) })
+	outFile := filepath.Join(taskOutDir, "out.txt")
+	argLine := ""
+	for _, a := range args {
+		argLine += " " + quoteArg(a)
+	}
+	task := "djal_run_" + randomSuffix(6)
+	script := fmt.Sprintf(`
+$ErrorActionPreference='Stop'
+$task = %s
+$u = %s; $p = %s
+$exe = %s
+$arg = %s
+$out = %s
+$principal = New-ScheduledTaskPrincipal -UserId $u -LogonType Password -RunLevel Limited
+# cmd.exe is under %%WINDIR%% (allowed); AppLocker deny of $exe shows up as non-zero EXITCODE.
+$wrap = '/C "' + $exe + ' ' + $arg + ' > "' + $out + '" 2>&1 & echo EXITCODE=%%ERRORLEVEL%%>> "' + $out + '"'
+$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument $wrap
+Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Force | Out-Null
+try {
+  Set-ScheduledTask -TaskName $task -User $u -Password $p | Out-Null
+  Start-ScheduledTask -TaskName $task
+  $deadline = (Get-Date).AddSeconds(%d)
+  do {
+    Start-Sleep -Milliseconds 200
+    $i = Get-ScheduledTaskInfo -TaskName $task
+  } while ($i.LastTaskResult -eq 267009 -and (Get-Date) -lt $deadline)
+  Start-Sleep -Milliseconds 400
+  if (-not (Test-Path -LiteralPath $out)) {
+    throw ("NO_OUT lastResult=" + $i.LastTaskResult)
+  }
+  Get-Content -LiteralPath $out -Raw
+} finally {
+  Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+}
+`, quotePS(task), quotePS(user), quotePS(pass), quotePS(exe), quotePS(strings.TrimSpace(argLine)), quotePS(outFile), int(wait.Seconds())+8)
+	out, err := powershell(t, script)
+	if err != nil {
+		return -1, fmt.Errorf("scheduled task: %w (%s)", err, strings.TrimSpace(out))
+	}
+	code := 0
+	if strings.Contains(out, "EXITCODE=") {
+		_, _ = fmt.Sscanf(out[strings.LastIndex(out, "EXITCODE="):], "EXITCODE=%d", &code)
+	} else {
+		return -1, fmt.Errorf("scheduled task: missing EXITCODE in %q", truncateAL(out, 200))
+	}
+	// AppLocker deny of the probe typically yields a large unsigned NTSTATUS-style
+	// ERRORLEVEL (e.g. 3221225781) or a small non-zero code — never a clean 0.
+	if code != 0 {
+		return code, fmt.Errorf("launch exit=%d (blocked or failed)", code)
+	}
+	return code, nil
+}
+
+func truncateAL(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
 }
 
 func startAsUserAsync(t *testing.T, user, pass, exe string, args []string) (pid uint32, err error) {
