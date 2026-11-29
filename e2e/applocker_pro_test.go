@@ -105,11 +105,14 @@ func TestAppLockerPro_TeardownFlushRequired(t *testing.T) {
 	mock.waitApplied(t, 2, 180*time.Second)
 	assertProUserMustLaunch(t, user, pass, probe, "after agent teardown+flush")
 
-	// Control: re-apply deny, then Set-AppLockerPolicy NotConfigured WITHOUT
-	// gpupdate /force. AppIDSvc can keep cached effective rules — a teardown
-	// that only clears local policy is not success (issue #62 / T-24).
+	// Control: re-apply deny until blocked, then Set-AppLockerPolicy Exe
+	// NotConfigured WITHOUT gpupdate /force. On Windows 11 Pro 26H2 that Set
+	// is itself an apply (event 8001); the previously denied SID can launch
+	// again within about a second with no gpupdate. Do not assert a lingering
+	// deny (issue #62).
 	mock.SetDocument(3, doc)
 	mock.waitApplied(t, 3, 180*time.Second)
+	assertProUserDeniedByAppLocker(t, user, pass, probe)
 	mustPowershell(t, `
 $ErrorActionPreference='Stop'
 $xml = @'
@@ -124,9 +127,7 @@ Set-AppLockerPolicy -XmlPolicy $path
 Remove-Item $path -Force
 # Deliberately do NOT gpupdate /force here.
 `)
-	assertProUserDeniedByAppLocker(t, user, pass, probe)
-	mustPowershell(t, `gpupdate.exe /force | Out-Null`)
-	assertProUserMustLaunch(t, user, pass, probe, "after explicit flush")
+	assertProUserMustLaunch(t, user, pass, probe, "after Set Exe NotConfigured without gpupdate")
 	clearAppLockerE2E(t)
 }
 
