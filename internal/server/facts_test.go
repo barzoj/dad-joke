@@ -54,7 +54,6 @@ func postFactsMap(t *testing.T, base, agentToken string, body map[string]any) (i
 	return code, m, out
 }
 
-
 func getUsageJSON(t *testing.T, base, pat, machineID, date string) (int, map[string]any, []byte) {
 	t.Helper()
 	code, _, raw := doJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/usage?date="+date, pat, nil)
@@ -161,6 +160,46 @@ func TestFacts_HappyPathAndIdleIgnored(t *testing.T) {
 	app = usageBody["apps"].([]any)[0].(map[string]any)
 	if int(app["seconds"].(float64)) != 60 || int(app["fg_seconds"].(float64)) != 60 {
 		t.Fatalf("idle=3600 must not affect totals: %v", app)
+	}
+}
+
+func TestFacts_PolicyResultAndDriftIngest(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	st := memory.New()
+	_, pat := seedTenantPAT(t, st, "facts-pol-"+uuid.NewString()[:8])
+	base := startTestServer(t, st, server.Config{Clock: fixedClock(now)})
+	agent := createAgentToken(t, base, pat)
+	machineID := uuid.NewString()
+	_ = enrollMachine(t, base, agent, machineID, "UTC", 0)
+
+	code, ack, raw := postFactsMap(t, base, agent, map[string]any{
+		"machine_id": machineID, "stream_id": uuid.NewString(), "seq": 1,
+		"sent_at": "2026-11-29T12:00:00Z", "time_zone": "UTC", "utc_offset_minutes": 0,
+		"facts": []any{
+			map[string]any{
+				"ts": "2026-11-29T12:00:00Z", "kind": "policy.result", "plugin": "p", "dur_s": 0,
+				"data": map[string]any{"version": 1, "ok": true},
+			},
+			map[string]any{
+				"ts": "2026-11-29T12:00:00Z", "kind": "policy.drift", "plugin": "p", "dur_s": 0,
+				"data": map[string]any{"version": 1},
+			},
+		},
+	})
+	if code != http.StatusOK || ack["duplicate"] != false {
+		t.Fatalf("status=%d ack=%v body=%s", code, ack, raw)
+	}
+	if st.FactCount() != 2 {
+		t.Fatalf("fact count=%d", st.FactCount())
+	}
+	code, usageBody, raw := getUsageJSON(t, base, pat, machineID, "2026-11-29")
+	if code != http.StatusOK {
+		t.Fatalf("usage %d %s", code, raw)
+	}
+	apps, _ := usageBody["apps"].([]any)
+	if len(apps) != 0 {
+		t.Fatalf("policy facts must not create usage: %v", usageBody)
 	}
 }
 
@@ -495,6 +534,18 @@ func TestFacts_ValidationMatrix(t *testing.T) {
 		b["facts"] = []any{map[string]any{
 			"ts": "2026-11-28T12:00:00Z", "kind": "queue.dropped", "plugin": "p", "dur_s": 1,
 			"data": map[string]any{"dropped_batches": 1, "dropped_bytes": 2},
+		}}
+	})
+	must400("dur_s_nonzero_policy_result", func(b map[string]any) {
+		b["facts"] = []any{map[string]any{
+			"ts": "2026-11-28T12:00:00Z", "kind": "policy.result", "plugin": "p", "dur_s": 1,
+			"data": map[string]any{},
+		}}
+	})
+	must400("dur_s_nonzero_policy_drift", func(b map[string]any) {
+		b["facts"] = []any{map[string]any{
+			"ts": "2026-11-28T12:00:00Z", "kind": "policy.drift", "plugin": "p", "dur_s": 1,
+			"data": map[string]any{},
 		}}
 	})
 	must400("ts_after_sent_at", func(b map[string]any) {
@@ -892,7 +943,7 @@ func TestContractNegatives_ProductionPath(t *testing.T) {
 			"machine_id": machineID, "stream_id": streamID, "seq": 1,
 			"sent_at": "2026-11-28T12:00:00Z", "time_zone": "UTC",
 			"utc_offset_minutes": nil,
-			"facts":            []any{},
+			"facts":              []any{},
 		})
 		if code != http.StatusBadRequest {
 			t.Fatalf("status=%d body=%s", code, raw)

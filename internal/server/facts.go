@@ -327,6 +327,8 @@ func toMachineFact(ft store.Fact) (controlapi.MachineFact, error) {
 	mf.IdleS = data.IdleS
 	mf.DroppedBatches = data.DroppedBatches
 	mf.DroppedBytes = data.DroppedBytes
+	mf.Version = data.Version
+	mf.Ok = data.Ok
 	// Empty titles omit from stored JSON (omitempty); restore "" for fg.sample.
 	if mf.Kind == controlapi.FgSample && mf.Title == nil {
 		empty := ""

@@ -44,7 +44,7 @@ func TestIntegration_PolicyCRUD_AllAcceptanceCriteria(t *testing.T) {
 	// AC1: first write → version 1
 	code, body = putPolicy(t, base, a.RawKey, machineID, map[string]any{
 		"expected_version": 0,
-		"document":         map[string]any{"block": []any{"notepad.exe"}},
+		"document":         emptyPolicyDoc(),
 	})
 	if code != http.StatusOK {
 		t.Fatalf("AC1 first put: %d %s", code, body)
@@ -57,7 +57,7 @@ func TestIntegration_PolicyCRUD_AllAcceptanceCriteria(t *testing.T) {
 	// AC1: update increments
 	code, body = putPolicy(t, base, a.RawKey, machineID, map[string]any{
 		"expected_version": 1,
-		"document":         map[string]any{"block": []any{"notepad.exe", "cmd.exe"}},
+		"document":         dwordPolicyDoc(2),
 	})
 	if code != http.StatusOK {
 		t.Fatalf("AC1 second put: %d %s", code, body)
@@ -70,7 +70,7 @@ func TestIntegration_PolicyCRUD_AllAcceptanceCriteria(t *testing.T) {
 	// AC2: stale → 409, no overwrite
 	code, body = putPolicy(t, base, a.RawKey, machineID, map[string]any{
 		"expected_version": 1,
-		"document":         map[string]any{"block": []any{"evil"}},
+		"document":         dwordPolicyDoc(9),
 	})
 	if code != http.StatusConflict {
 		t.Fatalf("AC2 stale: %d %s", code, body)
@@ -179,7 +179,7 @@ func TestIntegration_PolicyConcurrentPutRace(t *testing.T) {
 
 	code, body := putPolicy(t, base, boot.RawKey, machineID, map[string]any{
 		"expected_version": 0,
-		"document":         map[string]any{"n": 0},
+		"document":         emptyPolicyDoc(),
 	})
 	if code != http.StatusOK {
 		t.Fatalf("seed: %d %s", code, body)
@@ -200,7 +200,7 @@ func TestIntegration_PolicyConcurrentPutRace(t *testing.T) {
 			<-start
 			raw, err := json.Marshal(map[string]any{
 				"expected_version": 1,
-				"document":         map[string]any{"n": i + 1},
+				"document":         dwordPolicyDoc(i + 1),
 			})
 			if err != nil {
 				errs <- err.Error()
@@ -238,5 +238,111 @@ func TestIntegration_PolicyConcurrentPutRace(t *testing.T) {
 	}
 	if okCount.Load() != 1 || conflict.Load() != 1 {
 		t.Fatalf("AC6 ok=%d conflict=%d, want 1/1", okCount.Load(), conflict.Load())
+	}
+}
+
+func TestIntegration_PolicyDocumentRoundTripAnd400(t *testing.T) {
+	st := openMongoStore(t)
+	boot, err := bootstrap.Run(context.Background(), st, "mongo-pol-doc-"+uuid.NewString()[:8])
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	base := startTestServer(t, st, server.Config{Clock: func() time.Time { return now }})
+	agent := createAgentToken(t, base, boot.RawKey)
+	machineID := uuid.NewString()
+	sid := "S-1-5-21-1-2-3-1001"
+
+	doc := map[string]any{
+		"schema": 1,
+		"machine": []any{
+			map[string]any{
+				"key": `Software\Policies\Microsoft\Windows\System`, "value": "DisableCMD",
+				"type": "REG_DWORD", "data": 1, "op": "set",
+			},
+		},
+		"users": map[string]any{
+			sid: []any{
+				map[string]any{
+					"key": `Software\Microsoft\Windows\CurrentVersion\Policies\System`, "value": "DisableTaskMgr",
+					"type": "REG_DWORD", "data": 1, "op": "set",
+				},
+			},
+		},
+	}
+	code, body := putPolicy(t, base, boot.RawKey, machineID, map[string]any{
+		"expected_version": 0,
+		"document":         doc,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("put: %d %s", code, body)
+	}
+	ver, got := decodePolicyBody(t, body)
+	if ver != 1 {
+		t.Fatalf("version = %d", ver)
+	}
+
+	code, body = getControlPolicy(t, base, boot.RawKey, machineID)
+	if code != http.StatusOK {
+		t.Fatalf("control get: %d %s", code, body)
+	}
+	cver, gotCtrl := decodePolicyBody(t, body)
+	if cver != 1 {
+		t.Fatalf("control version = %d", cver)
+	}
+
+	code, body = getAgentPolicy(t, base, agent, machineID)
+	if code != http.StatusOK {
+		t.Fatalf("agent get: %d %s", code, body)
+	}
+	aver, gotAgent := decodePolicyBody(t, body)
+	if aver != 1 {
+		t.Fatalf("agent version = %d", aver)
+	}
+	ctrlJSON, _ := json.Marshal(gotCtrl)
+	agentJSON, _ := json.Marshal(gotAgent)
+	putJSON, _ := json.Marshal(got)
+	if string(ctrlJSON) != string(agentJSON) || string(ctrlJSON) != string(putJSON) {
+		t.Fatalf("mismatch put=%s control=%s agent=%s", putJSON, ctrlJSON, agentJSON)
+	}
+
+	code, body = postHeartbeat(t, base, agent, map[string]any{
+		"machine_id": machineID, "agent_version": "0.0.1", "hostname": "kid",
+		"os_version": "Win", "applied_policy_version": 0,
+		"time_zone": "UTC", "utc_offset_minutes": 0,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("heartbeat: %d %s", code, body)
+	}
+	var hb struct {
+		DesiredPolicyVersion int32 `json:"desired_policy_version"`
+	}
+	if err := json.Unmarshal(body, &hb); err != nil {
+		t.Fatal(err)
+	}
+	if hb.DesiredPolicyVersion != 1 {
+		t.Fatalf("desired_policy_version = %d", hb.DesiredPolicyVersion)
+	}
+
+	bad := []map[string]any{
+		{"schema": 2, "machine": []any{}, "users": map[string]any{}},
+		{"schema": 1, "machine": []any{map[string]any{
+			"key": `HKLM\Software\Policies\Microsoft`, "value": "X", "type": "REG_DWORD", "data": 1, "op": "set",
+		}}, "users": map[string]any{}},
+		{"schema": 1, "machine": []any{}, "users": map[string]any{"S-1-5-18": []any{}}},
+		{"schema": 1, "machine": []any{}, "users": map[string]any{}, "extra": true},
+	}
+	for i, d := range bad {
+		code, body = putPolicy(t, base, boot.RawKey, machineID, map[string]any{
+			"expected_version": 1,
+			"document":         d,
+		})
+		if code != http.StatusBadRequest {
+			t.Fatalf("case %d: %d %s", i, code, body)
+		}
+		gotPol, err := st.Policies().Get(context.Background(), boot.TenantID, machineID)
+		if err != nil || gotPol.Version != 1 {
+			t.Fatalf("case %d version changed: %v %+v", i, err, gotPol)
+		}
 	}
 }

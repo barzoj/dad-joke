@@ -95,7 +95,7 @@ func TestMCP_StructuredContentWireObject(t *testing.T) {
 	policy := callToolWire(t, mcpURL, pat, 15, "set_policy", map[string]any{
 		"machine_id":       machineID,
 		"expected_version": 0,
-		"document":         map[string]any{"block": []string{"game.exe"}},
+		"document":         map[string]any{"schema": 1, "machine": []any{}, "users": map[string]any{}},
 	})
 	assertWireObjectResult(t, policy, false)
 

@@ -526,10 +526,70 @@ func TestTC16_FullStackAccountTokenAgentMCPScript(t *testing.T) {
 	pol := decodeToolJSON(t, callTool(t, mcpA, "set_policy", map[string]any{
 		"machine_id":       machineID,
 		"expected_version": 0,
-		"document":         map[string]any{"block": []string{"game.exe"}},
+		"document": map[string]any{
+			"schema":  1,
+			"machine": []any{},
+			"users":   map[string]any{},
+		},
 	})).(map[string]any)
 	if int(pol["version"].(float64)) != 1 {
 		t.Fatalf("policy version = %v", pol["version"])
+	}
+
+	gotMachine := decodeToolJSON(t, callTool(t, mcpA, "get_machine", map[string]any{
+		"machine_id": machineID,
+	})).(map[string]any)
+	if int(gotMachine["desired_policy_version"].(float64)) != 1 {
+		t.Fatalf("get_machine desired_policy_version=%v", gotMachine)
+	}
+
+	badPol := callTool(t, mcpA, "set_policy", map[string]any{
+		"machine_id":       machineID,
+		"expected_version": 1,
+		"document":         map[string]any{"schema": 2, "machine": []any{}, "users": map[string]any{}},
+	})
+	if !badPol.IsError {
+		t.Fatal("invalid set_policy should error")
+	}
+
+	code, raw = postJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/policy", patA, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET policy: %d %s", code, raw)
+	}
+	var gotPol map[string]any
+	if err := json.Unmarshal(raw, &gotPol); err != nil {
+		t.Fatal(err)
+	}
+	if int(gotPol["version"].(float64)) != 1 {
+		t.Fatalf("invalid set_policy changed version: %v", gotPol)
+	}
+
+	policyFacts := map[string]any{
+		"machine_id": machineID, "stream_id": streamID, "seq": 2,
+		"sent_at": sentAt.Format(time.RFC3339), "time_zone": "UTC", "utc_offset_minutes": 0,
+		"facts": []any{
+			map[string]any{
+				"ts": sentAt.Format(time.RFC3339), "kind": "policy.result", "plugin": "e2e", "dur_s": 0,
+				"data": map[string]any{"version": 1, "ok": true},
+			},
+			map[string]any{
+				"ts": sentAt.Format(time.RFC3339), "kind": "policy.drift", "plugin": "e2e", "dur_s": 0,
+				"data": map[string]any{"version": 1},
+			},
+		},
+	}
+	code, raw = postJSON(t, http.MethodPost, base+"/v1/facts", agentTok, policyFacts)
+	if code != http.StatusOK {
+		t.Fatalf("POST policy facts: %d %s", code, raw)
+	}
+	for _, kind := range []string{"policy.result", "policy.drift"} {
+		listed := decodeToolJSON(t, callTool(t, mcpA, "list_facts", map[string]any{
+			"machine_id": machineID, "from": fromQ, "to": toQ, "kind": kind,
+		})).(map[string]any)
+		rows, _ := listed["facts"].([]any)
+		if len(rows) != 1 {
+			t.Fatalf("list_facts kind=%s: %v", kind, listed)
+		}
 	}
 
 	code, hb = heartbeat(t, base, agentTok, machineID, 0)

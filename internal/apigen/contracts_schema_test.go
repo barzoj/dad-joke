@@ -82,6 +82,18 @@ func TestOpenAPI_SeparateSecuritySchemes(t *testing.T) {
 	if !strings.Contains(controlText, "MachinePolicy:") || !strings.Contains(controlText, "PutMachinePolicyRequest:") {
 		t.Fatal("control OpenAPI missing MachinePolicy / PutMachinePolicyRequest schemas")
 	}
+	if !strings.Contains(controlText, "PolicyDocument:") || !strings.Contains(agentText, "PolicyDocument:") {
+		t.Fatal("OpenAPI missing PolicyDocument schema")
+	}
+	polDoc := schemaBlock(t, controlText, "PolicyDocument")
+	for _, req := range []string{"schema", "machine", "users"} {
+		if !strings.Contains(polDoc, "- "+req) {
+			t.Fatalf("PolicyDocument required missing %q in:\n%s", req, polDoc)
+		}
+	}
+	if !strings.Contains(polDoc, "Unknown fields are rejected") {
+		t.Fatalf("PolicyDocument must document unknown-field rejection:\n%s", polDoc)
+	}
 	if !strings.Contains(agentText, "/v1/jobs/{id}/claim:") || !strings.Contains(agentText, "/v1/jobs/{id}/result:") {
 		t.Fatal("agent OpenAPI missing job claim/result routes")
 	}
@@ -177,19 +189,25 @@ func TestOpenAPI_FactsAndUsageContractShapes(t *testing.T) {
 	if !strings.Contains(factData, "exes:") || !strings.Contains(factData, "ExeName") {
 		t.Fatal("FactData exes must reference ExeName (per-item maxLength)")
 	}
+	if !strings.Contains(factData, "version:") {
+		t.Fatal("FactData missing version for policy.result and policy.drift")
+	}
+	if !strings.Contains(factData, "ok:") {
+		t.Fatal("FactData missing ok for policy.result")
+	}
 	exeName := schemaBlock(t, agentText, "DadJoke.Common.ExeName")
 	if !strings.Contains(exeName, "maxLength: 260") {
 		t.Fatal("ExeName missing maxLength: 260 (exes item constraint)")
 	}
 
 	kindBlock := schemaBlock(t, agentText, "DadJoke.Common.FactKind")
-	wantKinds := []string{"session.state", "proc.sample", "fg.sample", "queue.dropped", "session.restarted"}
+	wantKinds := []string{"session.state", "proc.sample", "fg.sample", "queue.dropped", "session.restarted", "policy.result", "policy.drift"}
 	for _, k := range wantKinds {
 		if !strings.Contains(kindBlock, "- "+k) {
 			t.Fatalf("FactKind missing %q in:\n%s", k, kindBlock)
 		}
 	}
-	// Exact set: no extras beyond the five values.
+	// Exact set: no extras beyond the declared kinds.
 	enumLines := 0
 	for _, line := range strings.Split(kindBlock, "\n") {
 		trim := strings.TrimSpace(line)

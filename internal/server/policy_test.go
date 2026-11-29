@@ -63,6 +63,24 @@ func decodePolicyBody(t *testing.T, raw []byte) (version int32, doc map[string]a
 	return out.Version, out.Document
 }
 
+func emptyPolicyDoc() map[string]any {
+	return map[string]any{"schema": 1, "machine": []any{}, "users": map[string]any{}}
+}
+
+func dwordPolicyDoc(data int) map[string]any {
+	d := emptyPolicyDoc()
+	d["machine"] = []any{
+		map[string]any{
+			"key":   `Software\Policies\Microsoft\Windows\System`,
+			"value": "DisableCMD",
+			"type":  "REG_DWORD",
+			"data":  data,
+			"op":    "set",
+		},
+	}
+	return d
+}
+
 // AC1: first write → version 1; subsequent updates increment atomically.
 func TestPolicyCRUD_VersionIncrement(t *testing.T) {
 	t.Parallel()
@@ -73,7 +91,7 @@ func TestPolicyCRUD_VersionIncrement(t *testing.T) {
 
 	code, body := putPolicy(t, base, pat, machineID, map[string]any{
 		"expected_version": 0,
-		"document":         map[string]any{"v": 1},
+		"document":         emptyPolicyDoc(),
 	})
 	if code != http.StatusOK {
 		t.Fatalf("first put: %d %s", code, body)
@@ -85,7 +103,7 @@ func TestPolicyCRUD_VersionIncrement(t *testing.T) {
 
 	code, body = putPolicy(t, base, pat, machineID, map[string]any{
 		"expected_version": 1,
-		"document":         map[string]any{"v": 2},
+		"document":         dwordPolicyDoc(2),
 	})
 	if code != http.StatusOK {
 		t.Fatalf("second put: %d %s", code, body)
@@ -94,7 +112,8 @@ func TestPolicyCRUD_VersionIncrement(t *testing.T) {
 	if ver != 2 {
 		t.Fatalf("version = %d, want 2", ver)
 	}
-	if doc["v"].(float64) != 2 {
+	machine, _ := doc["machine"].([]any)
+	if len(machine) != 1 {
 		t.Fatalf("document = %#v", doc)
 	}
 
@@ -118,7 +137,7 @@ func TestPolicyCRUD_StaleExpectedVersion(t *testing.T) {
 
 	code, body := putPolicy(t, base, pat, machineID, map[string]any{
 		"expected_version": 0,
-		"document":         map[string]any{"keep": true},
+		"document":         emptyPolicyDoc(),
 	})
 	if code != http.StatusOK {
 		t.Fatalf("create: %d %s", code, body)
@@ -126,7 +145,7 @@ func TestPolicyCRUD_StaleExpectedVersion(t *testing.T) {
 
 	code, body = putPolicy(t, base, pat, machineID, map[string]any{
 		"expected_version": 99,
-		"document":         map[string]any{"keep": false},
+		"document":         dwordPolicyDoc(0),
 	})
 	if code != http.StatusConflict {
 		t.Fatalf("stale put: %d %s", code, body)
@@ -143,7 +162,8 @@ func TestPolicyCRUD_StaleExpectedVersion(t *testing.T) {
 	if err := json.Unmarshal(got.Document, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if doc["keep"] != true {
+	machine, _ := doc["machine"].([]any)
+	if len(machine) != 0 {
 		t.Fatalf("document overwritten: %#v", doc)
 	}
 }
@@ -160,7 +180,7 @@ func TestPolicyCRUD_HeartbeatReflectsVersion(t *testing.T) {
 
 	code, body := putPolicy(t, base, pat, machineID, map[string]any{
 		"expected_version": 0,
-		"document":         map[string]any{"ok": true},
+		"document":         emptyPolicyDoc(),
 	})
 	if code != http.StatusOK {
 		t.Fatalf("put: %d %s", code, body)
@@ -190,7 +210,7 @@ func TestPolicyCRUD_HeartbeatReflectsVersion(t *testing.T) {
 
 	code, _ = putPolicy(t, base, pat, machineID, map[string]any{
 		"expected_version": 1,
-		"document":         map[string]any{"ok": true, "n": 2},
+		"document":         dwordPolicyDoc(2),
 	})
 	if code != http.StatusOK {
 		t.Fatalf("update: %d", code)
@@ -230,7 +250,7 @@ func TestPolicyCRUD_AgentTenantIsolationAndAuth(t *testing.T) {
 
 	code, body := putPolicy(t, base, patA, machineID, map[string]any{
 		"expected_version": 0,
-		"document":         map[string]any{"tenant": "A"},
+		"document":         emptyPolicyDoc(),
 	})
 	if code != http.StatusOK {
 		t.Fatalf("put A: %d %s", code, body)
@@ -241,7 +261,7 @@ func TestPolicyCRUD_AgentTenantIsolationAndAuth(t *testing.T) {
 		t.Fatalf("agent A get: %d %s", code, body)
 	}
 	_, doc := decodePolicyBody(t, body)
-	if doc["tenant"] != "A" {
+	if doc["schema"].(float64) != 1 {
 		t.Fatalf("document = %#v", doc)
 	}
 
@@ -319,7 +339,7 @@ func TestPolicyCRUD_ConcurrentPutRace(t *testing.T) {
 
 	code, body := putPolicy(t, base, pat, machineID, map[string]any{
 		"expected_version": 0,
-		"document":         map[string]any{"n": 0},
+		"document":         emptyPolicyDoc(),
 	})
 	if code != http.StatusOK {
 		t.Fatalf("seed: %d %s", code, body)
@@ -340,7 +360,7 @@ func TestPolicyCRUD_ConcurrentPutRace(t *testing.T) {
 			<-start
 			raw, err := json.Marshal(map[string]any{
 				"expected_version": 1,
-				"document":         map[string]any{"n": i + 1},
+				"document":         dwordPolicyDoc(i + 1),
 			})
 			if err != nil {
 				errs <- err.Error()
@@ -406,14 +426,14 @@ func TestPolicyCRUD_AuditOnSuccess(t *testing.T) {
 
 	code, body := putPolicy(t, base, pat, machineID, map[string]any{
 		"expected_version": 0,
-		"document":         map[string]any{"a": 1},
+		"document":         emptyPolicyDoc(),
 	})
 	if code != http.StatusOK {
 		t.Fatalf("put1: %d %s", code, body)
 	}
 	code, body = putPolicy(t, base, pat, machineID, map[string]any{
 		"expected_version": 1,
-		"document":         map[string]any{"a": 2},
+		"document":         dwordPolicyDoc(2),
 	})
 	if code != http.StatusOK {
 		t.Fatalf("put2: %d %s", code, body)
@@ -422,7 +442,7 @@ func TestPolicyCRUD_AuditOnSuccess(t *testing.T) {
 	// Stale put must not audit.
 	code, _ = putPolicy(t, base, pat, machineID, map[string]any{
 		"expected_version": 1,
-		"document":         map[string]any{"a": 3},
+		"document":         dwordPolicyDoc(3),
 	})
 	if code != http.StatusConflict {
 		t.Fatalf("stale: %d", code)
@@ -498,6 +518,34 @@ func TestPolicyCRUD_InvalidAndOversized(t *testing.T) {
 	}
 }
 
+func TestPolicyCRUD_ControlRequiresAuth(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	_, pat := seedTenantPAT(t, st, "pol-auth-"+uuid.NewString()[:8])
+	base := startTestServer(t, st, server.Config{})
+	machineID := uuid.NewString()
+
+	code, body := putPolicy(t, base, "", machineID, map[string]any{
+		"expected_version": 0,
+		"document":         emptyPolicyDoc(),
+	})
+	if code != http.StatusUnauthorized {
+		t.Fatalf("unauth put: %d %s", code, body)
+	}
+	code, body = getControlPolicy(t, base, "", machineID)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("unauth get: %d %s", code, body)
+	}
+
+	code, body = putPolicy(t, base, pat, machineID, map[string]any{
+		"expected_version": 0,
+		"document":         emptyPolicyDoc(),
+	})
+	if code != http.StatusOK {
+		t.Fatalf("auth put: %d %s", code, body)
+	}
+}
+
 func TestPolicyCRUD_ControlCrossTenant404(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
@@ -508,7 +556,7 @@ func TestPolicyCRUD_ControlCrossTenant404(t *testing.T) {
 
 	code, body := putPolicy(t, base, patA, machineID, map[string]any{
 		"expected_version": 0,
-		"document":         map[string]any{"x": 1},
+		"document":         emptyPolicyDoc(),
 	})
 	if code != http.StatusOK {
 		t.Fatalf("put: %d %s", code, body)
@@ -540,7 +588,7 @@ func TestPolicyCRUD_SessionCanPut(t *testing.T) {
 	machineID := uuid.NewString()
 	code, body = putPolicy(t, base, sess.AccessToken, machineID, map[string]any{
 		"expected_version": 0,
-		"document":         map[string]any{"via": "session"},
+		"document":         emptyPolicyDoc(),
 	})
 	if code != http.StatusOK {
 		t.Fatalf("session put: %d %s", code, body)
@@ -559,5 +607,228 @@ func TestPolicyStore_CrossTenantIsolation(t *testing.T) {
 	}
 	if _, err := st.Policies().Get(ctx, "ten-b", machineID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("cross-tenant get: %v, want ErrNotFound", err)
+	}
+}
+
+type putCountStore struct {
+	store.Store
+	puts atomic.Int32
+}
+
+func (s *putCountStore) Policies() store.PolicyStore {
+	return putCountPolicies{inner: s.Store.Policies(), puts: &s.puts}
+}
+
+type putCountPolicies struct {
+	inner store.PolicyStore
+	puts  *atomic.Int32
+}
+
+func (p putCountPolicies) Get(ctx context.Context, tenantID, machineID string) (*store.Policy, error) {
+	return p.inner.Get(ctx, tenantID, machineID)
+}
+
+func (p putCountPolicies) Put(ctx context.Context, pol *store.Policy, expectedVersion int32) error {
+	p.puts.Add(1)
+	return p.inner.Put(ctx, pol, expectedVersion)
+}
+
+func TestPolicyPUT_ZeroCreatesVersion1(t *testing.T) {
+	t.Parallel()
+	inner := memory.New()
+	st := &putCountStore{Store: inner}
+	_, pat := seedTenantPAT(t, inner, "pol-zero-"+uuid.NewString()[:8])
+	base := startTestServer(t, st, server.Config{})
+	machineID := uuid.NewString()
+
+	code, body := putPolicy(t, base, pat, machineID, map[string]any{
+		"expected_version": 0,
+		"document":         emptyPolicyDoc(),
+	})
+	if code != http.StatusOK {
+		t.Fatalf("put: %d %s", code, body)
+	}
+	ver, doc := decodePolicyBody(t, body)
+	if ver != 1 {
+		t.Fatalf("version = %d, want 1", ver)
+	}
+	if doc["schema"].(float64) != 1 {
+		t.Fatalf("schema = %#v", doc["schema"])
+	}
+	if st.puts.Load() != 1 {
+		t.Fatalf("puts = %d, want 1", st.puts.Load())
+	}
+}
+
+func TestPolicyPUT_400DoesNotCallStoreWrite(t *testing.T) {
+	t.Parallel()
+	inner := memory.New()
+	st := &putCountStore{Store: inner}
+	_, pat := seedTenantPAT(t, inner, "pol-nowrite-"+uuid.NewString()[:8])
+	base := startTestServer(t, st, server.Config{})
+	machineID := uuid.NewString()
+
+	code, body := putPolicy(t, base, pat, machineID, map[string]any{
+		"expected_version": 0,
+		"document":         map[string]any{"block": []any{"game.exe"}},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("invalid put: %d %s", code, body)
+	}
+	var errBody struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &errBody); err != nil {
+		t.Fatal(err)
+	}
+	if errBody.Code != "invalid_policy" {
+		t.Fatalf("code = %q", errBody.Code)
+	}
+	if st.puts.Load() != 0 {
+		t.Fatalf("puts = %d, want 0", st.puts.Load())
+	}
+}
+
+func TestPolicyPUT_409PathUnchanged(t *testing.T) {
+	t.Parallel()
+	inner := memory.New()
+	st := &putCountStore{Store: inner}
+	_, pat := seedTenantPAT(t, inner, "pol-409-"+uuid.NewString()[:8])
+	base := startTestServer(t, st, server.Config{})
+	machineID := uuid.NewString()
+
+	code, body := putPolicy(t, base, pat, machineID, map[string]any{
+		"expected_version": 0,
+		"document":         emptyPolicyDoc(),
+	})
+	if code != http.StatusOK {
+		t.Fatalf("create: %d %s", code, body)
+	}
+	code, body = putPolicy(t, base, pat, machineID, map[string]any{
+		"expected_version": 99,
+		"document":         emptyPolicyDoc(),
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("stale: %d %s", code, body)
+	}
+	if st.puts.Load() != 2 {
+		t.Fatalf("puts = %d, want 2 (create + conflict attempt)", st.puts.Load())
+	}
+}
+
+func TestPolicyPUT_Representative400LeaveVersionUnchanged(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	tenantID, pat := seedTenantPAT(t, st, "pol-400v-"+uuid.NewString()[:8])
+	base := startTestServer(t, st, server.Config{})
+	machineID := uuid.NewString()
+
+	code, body := putPolicy(t, base, pat, machineID, map[string]any{
+		"expected_version": 0,
+		"document":         emptyPolicyDoc(),
+	})
+	if code != http.StatusOK {
+		t.Fatalf("seed: %d %s", code, body)
+	}
+
+	bad := []map[string]any{
+		{"schema": 2, "machine": []any{}, "users": map[string]any{}},
+		{"schema": 1, "machine": []any{map[string]any{
+			"key": `HKLM\Software\Policies\Microsoft`, "value": "X", "type": "REG_DWORD", "data": 1, "op": "set",
+		}}, "users": map[string]any{}},
+		{"schema": 1, "machine": []any{}, "users": map[string]any{"S-1-5-18": []any{}}},
+		{"schema": 1, "machine": []any{}, "users": map[string]any{}, "extra": true},
+	}
+	for i, doc := range bad {
+		code, body = putPolicy(t, base, pat, machineID, map[string]any{
+			"expected_version": 1,
+			"document":         doc,
+		})
+		if code != http.StatusBadRequest {
+			t.Fatalf("case %d: %d %s", i, code, body)
+		}
+		got, err := st.Policies().Get(context.Background(), tenantID, machineID)
+		if err != nil || got.Version != 1 {
+			t.Fatalf("case %d version changed: %v %+v", i, err, got)
+		}
+	}
+}
+
+func TestPolicyPUT_RoundTripMachineAndUserDWORD(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	_, pat := seedTenantPAT(t, st, "pol-rt-"+uuid.NewString()[:8])
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	base := startTestServer(t, st, server.Config{Clock: func() time.Time { return now }})
+	agentTok := createAgentToken(t, base, pat)
+	machineID := uuid.NewString()
+	sid := "S-1-5-21-1-2-3-1001"
+
+	doc := map[string]any{
+		"schema": 1,
+		"machine": []any{
+			map[string]any{
+				"key": `Software\Policies\Microsoft\Windows\System`, "value": "DisableCMD",
+				"type": "REG_DWORD", "data": 1, "op": "set",
+			},
+		},
+		"users": map[string]any{
+			sid: []any{
+				map[string]any{
+					"key": `Software\Microsoft\Windows\CurrentVersion\Policies\System`, "value": "DisableTaskMgr",
+					"type": "REG_DWORD", "data": 1, "op": "set",
+				},
+			},
+		},
+	}
+	code, body := putPolicy(t, base, pat, machineID, map[string]any{
+		"expected_version": 0,
+		"document":         doc,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("put: %d %s", code, body)
+	}
+	ver, got := decodePolicyBody(t, body)
+	if ver != 1 {
+		t.Fatalf("version = %d", ver)
+	}
+	if got["schema"].(float64) != 1 {
+		t.Fatalf("schema = %#v", got["schema"])
+	}
+
+	code, body = getControlPolicy(t, base, pat, machineID)
+	if code != http.StatusOK {
+		t.Fatalf("control get: %d %s", code, body)
+	}
+	_, gotCtrl := decodePolicyBody(t, body)
+
+	code, body = getAgentPolicy(t, base, agentTok, machineID)
+	if code != http.StatusOK {
+		t.Fatalf("agent get: %d %s", code, body)
+	}
+	_, gotAgent := decodePolicyBody(t, body)
+	ctrlJSON, _ := json.Marshal(gotCtrl)
+	agentJSON, _ := json.Marshal(gotAgent)
+	if string(ctrlJSON) != string(agentJSON) {
+		t.Fatalf("control vs agent document:\n%s\n%s", ctrlJSON, agentJSON)
+	}
+
+	code, body = postHeartbeat(t, base, agentTok, map[string]any{
+		"machine_id": machineID, "agent_version": "0.0.1", "hostname": "kid-pc",
+		"os_version": "Windows 11 Home", "applied_policy_version": 0,
+		"time_zone": "UTC", "utc_offset_minutes": 0,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("heartbeat: %d %s", code, body)
+	}
+	var hb struct {
+		DesiredPolicyVersion int32 `json:"desired_policy_version"`
+	}
+	if err := json.Unmarshal(body, &hb); err != nil {
+		t.Fatal(err)
+	}
+	if hb.DesiredPolicyVersion != 1 {
+		t.Fatalf("desired_policy_version = %d", hb.DesiredPolicyVersion)
 	}
 }

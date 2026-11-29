@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/barzoj/dad-joke/gen/go/controlapi"
+	"github.com/barzoj/dad-joke/internal/policy"
 	"github.com/google/uuid"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	openapi_types "github.com/oapi-codegen/runtime/types"
@@ -82,9 +83,9 @@ type getMachineArgs struct {
 }
 
 type setPolicyArgs struct {
-	MachineID        string         `json:"machine_id" jsonschema:"Machine id (UUIDv4)"`
-	ExpectedVersion  int32          `json:"expected_version" jsonschema:"Expected current policy version; 0 creates version 1"`
-	Document         map[string]any `json:"document" jsonschema:"Opaque low-level desired-state JSON object"`
+	MachineID       string         `json:"machine_id" jsonschema:"Machine id (UUIDv4)"`
+	ExpectedVersion int32          `json:"expected_version" jsonschema:"Expected current policy version; 0 creates version 1"`
+	Document        map[string]any `json:"document" jsonschema:"PolicyDocument (schema 1, machine[], users map)"`
 }
 
 type runScriptArgs struct {
@@ -180,9 +181,20 @@ func (s *Server) setPolicy(ctx context.Context, req *mcpsdk.CallToolRequest, in 
 	if in.Document == nil {
 		return nil, nil, validationError("document is required")
 	}
+	raw, err := json.Marshal(in.Document)
+	if err != nil {
+		return nil, nil, validationError("invalid document")
+	}
+	if err := policy.Validate(raw); err != nil {
+		return nil, nil, &ToolError{Code: policy.Code, Message: err.Error(), Status: http.StatusBadRequest}
+	}
+	var doc controlapi.PolicyDocument
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, nil, validationError("invalid document")
+	}
 	body := controlapi.PutMachinePolicyJSONRequestBody{
 		ExpectedVersion: in.ExpectedVersion,
-		Document:        in.Document,
+		Document:        doc,
 	}
 	resp, err := s.client.PutMachinePolicyWithResponse(ctx, id, body, editors...)
 	if err != nil {
