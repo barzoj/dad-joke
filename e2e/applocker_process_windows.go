@@ -17,51 +17,9 @@ import (
 )
 
 const (
-	logonInteractive = 2
-	logonNetwork     = 3
-	providerDefault  = 0
-
 	createUnicodeEnvironment = 0x00000400
 	createNewConsole         = 0x00000010
 )
-
-var (
-	modAdvapi32    = windows.NewLazySystemDLL("advapi32.dll")
-	procLogonUserW = modAdvapi32.NewProc("LogonUserW")
-)
-
-func logonUser(user, domain, pass string, logonType uint32) (windows.Token, error) {
-	u, err := syscall.UTF16PtrFromString(user)
-	if err != nil {
-		return 0, err
-	}
-	d, err := syscall.UTF16PtrFromString(domain)
-	if err != nil {
-		return 0, err
-	}
-	p, err := syscall.UTF16PtrFromString(pass)
-	if err != nil {
-		return 0, err
-	}
-	var token windows.Handle
-	r1, _, e1 := syscall.Syscall6(
-		procLogonUserW.Addr(),
-		6,
-		uintptr(unsafe.Pointer(u)),
-		uintptr(unsafe.Pointer(d)),
-		uintptr(unsafe.Pointer(p)),
-		uintptr(logonType),
-		uintptr(providerDefault),
-		uintptr(unsafe.Pointer(&token)),
-	)
-	if r1 == 0 {
-		if e1 != 0 {
-			return 0, error(e1)
-		}
-		return 0, syscall.EINVAL
-	}
-	return windows.Token(token), nil
-}
 
 func quoteArg(s string) string {
 	if s == "" {
@@ -75,7 +33,7 @@ func quoteArg(s string) string {
 
 // runAsUserCreateProcess launches exe as user via LogonUser + CreateProcessAsUser.
 // A non-nil error means CreateProcess failed (typical AppLocker deny).
-func runAsUserCreateProcess(t testing.TB, user, pass, exe string, args []string, wait time.Duration) (exitCode int, err error) {
+func runAsUserCreateProcess(t *testing.T, user, pass, exe string, args []string, wait time.Duration) (exitCode int, err error) {
 	t.Helper()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -143,7 +101,7 @@ func runAsUserCreateProcess(t testing.TB, user, pass, exe string, args []string,
 	return int(code), nil
 }
 
-func startAsUserAsync(t testing.TB, user, pass, exe string, args []string) (pid uint32, err error) {
+func startAsUserAsync(t *testing.T, user, pass, exe string, args []string) (pid uint32, err error) {
 	t.Helper()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -201,7 +159,7 @@ func startAsUserAsync(t testing.TB, user, pass, exe string, args []string) (pid 
 	return pid, nil
 }
 
-func processAlive(t testing.TB, pid uint32) bool {
+func processAlive(t *testing.T, pid uint32) bool {
 	t.Helper()
 	out, err := powershell(t, fmt.Sprintf(`
 $ErrorActionPreference='SilentlyContinue'
@@ -235,7 +193,6 @@ Remove-Item -LiteralPath %s -Recurse -Force
 $ErrorActionPreference='Stop'
 $i = Get-AppLockerFileInformation -Path %s
 $h = $i.Hash
-# Hash may be FileHash object with HashType/HashData or a formatted string.
 if ($null -eq $h) { throw 'no hash' }
 $data = $null
 if ($h.PSObject.Properties.Name -contains 'HashData') {

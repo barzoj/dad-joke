@@ -297,13 +297,13 @@ func ValidateExePolicy(p ExePolicy) error {
 	}
 	if mode == srpModeEnabled || mode == srpModeAudit {
 		if len(p.Rules) == 0 {
-			return fmt.Errorf("Exe EnforcementMode=%s with zero rules would deny all; refuse", mode)
+			return fmt.Errorf("exe EnforcementMode=%s with zero rules would deny all; refuse", mode)
 		}
 		if hasDeny && !hasAllowBaseline {
-			return fmt.Errorf("Exe rules include Deny without an allow baseline (Everyone Path=* or %%WINDIR%%/%%PROGRAMFILES%% allows); refuse")
+			return fmt.Errorf("exe rules include Deny without an allow baseline (Everyone Path=* or %%WINDIR%%/%%PROGRAMFILES%% allows); refuse")
 		}
 		if !hasAllowBaseline && mode == srpModeEnabled {
-			return fmt.Errorf("Exe EnforcementMode=Enabled without an allow baseline; refuse")
+			return fmt.Errorf("exe EnforcementMode=Enabled without an allow baseline; refuse")
 		}
 	}
 	return nil
