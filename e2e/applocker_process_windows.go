@@ -125,8 +125,8 @@ func createProcessWithLogonOnce(t *testing.T, user, pass, exe string, args []str
 		uintptr(unsafe.Pointer(&pi)),
 	)
 	if r1 == 0 {
-		if e1 != 0 {
-			return -1, error(e1)
+		if e1 != nil {
+			return -1, e1
 		}
 		return -1, syscall.EINVAL
 	}
