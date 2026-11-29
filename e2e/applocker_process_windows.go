@@ -464,15 +464,21 @@ try {
 	events, _ := powershellTimeout(t, to, `
 $ErrorActionPreference='SilentlyContinue'
 $log = 'Microsoft-Windows-AppLocker/EXE and DLL'
-if (-not (Get-WinEvent -ListLog $log -ErrorAction SilentlyContinue)) { 'events=log-absent'; return }
-Get-WinEvent -LogName $log -MaxEvents 12 -ErrorAction SilentlyContinue |
-  Where-Object { $_.Id -in 8002,8003,8004 } |
+$l = Get-WinEvent -ListLog $log -ErrorAction SilentlyContinue
+if (-not $l) { 'events=log-absent'; return }
+'log_enabled=' + $l.IsEnabled + ' records=' + $l.RecordCount
+Get-WinEvent -LogName $log -MaxEvents 20 -ErrorAction SilentlyContinue |
+  Where-Object { $_.Id -in 8000,8001,8002,8003,8004 } |
   ForEach-Object { 'id=' + $_.Id + ' time=' + $_.TimeCreated.ToString('o') + ' ' + (($_.Message -replace "\r|\n"," ").Substring(0, [Math]::Min(200, $_.Message.Length))) }
 `)
 	appid, _ := powershellTimeout(t, 20*time.Second, `
 $ErrorActionPreference='Continue'
 $s = Get-Service AppIDSvc -ErrorAction SilentlyContinue
 'AppIDSvc status=' + $(if ($s) { $s.Status.ToString() + ' start=' + $s.StartType.ToString() } else { 'absent' })
+$sc = (& sc.exe qc AppIDSvc 2>&1 | Out-String) -replace "\r|\n"," | "
+'sc_qc=' + $sc.Substring(0, [Math]::Min(300, $sc.Length))
+$drv = (& sc.exe query AppID 2>&1 | Out-String) -replace "\r|\n"," | "
+'sc_appid_driver=' + $drv.Substring(0, [Math]::Min(200, $drv.Length))
 `)
 	admins, _ := powershellTimeout(t, 20*time.Second, fmt.Sprintf(`
 $ErrorActionPreference='Continue'
@@ -487,23 +493,63 @@ $in = net localgroup Administrators | Select-String -Pattern ('(?i)^\s*' + [rege
 }
 
 // controlDirectSetAppLocker re-applies Effective policy via Set-AppLockerPolicy
-// outside the agent and retries CPWL — isolates agent merge vs SKU enforcement.
-func controlDirectSetAppLocker(t *testing.T, user, pass, exe string) string {
+// outside the agent (with AppIDSvc auto + restart) and retries CPWL. Also tries
+// a Path=* Deny for the same SID to see if ANY CreateProcess deny works.
+func controlDirectSetAppLocker(t *testing.T, user, pass, sid, exe string) string {
 	t.Helper()
-	out, err := powershellTimeout(t, 60*time.Second, `
+	out, err := powershellTimeout(t, 90*time.Second, fmt.Sprintf(`
 $ErrorActionPreference='Stop'
+& sc.exe config AppIDSvc start= auto | Out-Null
+& wevtutil.exe sl 'Microsoft-Windows-AppLocker/EXE and DLL' /e:true 2>&1 | Out-Null
 $xml = (Get-AppLockerPolicy -Effective).ToXml()
 $path = Join-Path $env:TEMP ('djal_ctrl_' + [guid]::NewGuid().ToString() + '.xml')
 Set-Content -LiteralPath $path -Value $xml -Encoding Unicode
 Set-AppLockerPolicy -XmlPolicy $path
+$pol = Get-AppLockerPolicy -Local
+Set-AppLockerPolicy -PolicyObject $pol
+Restart-Service AppIDSvc -Force
+Start-Sleep -Seconds 2
 Remove-Item $path -Force
-'control_set_ok'
-`)
+'control_set_ok start=' + (Get-Service AppIDSvc).StartType.ToString()
+`, sid))
 	if err != nil {
 		return fmt.Sprintf("control_set_err=%v out=%s", err, out)
 	}
 	code, launchErr := runAsUserCreateProcess(t, user, pass, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
-	return fmt.Sprintf("control_set=%s after_direct_set exit=%d err=%v", out, code, launchErr)
+	savedXML := ""
+	if x, e := powershellTimeout(t, 30*time.Second, `try { (Get-AppLockerPolicy -Local).ToXml() } catch { '' }`); e == nil {
+		savedXML = x
+	}
+	// Nuclear: Deny Path=* for this SID (Allow * for Everyone kept) — Deny wins.
+	nuke, nukeErr := powershellTimeout(t, 60*time.Second, fmt.Sprintf(`
+$ErrorActionPreference='Stop'
+$allowId = [guid]::NewGuid().ToString(); $denyId = [guid]::NewGuid().ToString()
+$xml = '<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode="Enabled">' +
+  '<FilePathRule Id="' + $allowId + '" Name="Allow All" Description="" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>' +
+  '<FilePathRule Id="' + $denyId + '" Name="Deny all for user" Description="" UserOrGroupSid="%s" Action="Deny"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>' +
+  '</RuleCollection></AppLockerPolicy>'
+$path = Join-Path $env:TEMP ('djal_nuke_' + [guid]::NewGuid().ToString() + '.xml')
+Set-Content -LiteralPath $path -Value $xml -Encoding Unicode
+Set-AppLockerPolicy -XmlPolicy $path
+Restart-Service AppIDSvc -Force
+Start-Sleep -Seconds 2
+Remove-Item $path -Force
+'nuke_set_ok'
+`, sid))
+	nCode, nErr := runAsUserCreateProcess(t, user, pass, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
+	if savedXML != "" {
+		rpath := filepath.Join(`C:\Windows\Temp`, "djal_restore_"+randomSuffix(4)+".xml")
+		if werr := os.WriteFile(rpath, []byte(savedXML), 0o644); werr == nil {
+			_, _ = powershellTimeout(t, 45*time.Second, fmt.Sprintf(`
+$ErrorActionPreference='SilentlyContinue'
+Set-AppLockerPolicy -XmlPolicy %s
+Restart-Service AppIDSvc -Force
+Remove-Item -LiteralPath %s -Force
+`, quotePS(rpath), quotePS(rpath)))
+		}
+	}
+	return fmt.Sprintf("control_set=%s after_direct_set exit=%d err=%v; nuke=%v/%s after_nuke exit=%d err=%v",
+		out, code, launchErr, nukeErr, nuke, nCode, nErr)
 }
 
 // assertUserDeniedByAppLocker requires CreateProcess of the probe as the target
@@ -516,7 +562,7 @@ func assertUserDeniedByAppLocker(t *testing.T, user, pass, sid, exe string, deny
 		t.Logf("probe launch blocked as required: exit=%d err=%v", code, err)
 		return
 	}
-	ctrl := controlDirectSetAppLocker(t, user, pass, exe)
+	ctrl := controlDirectSetAppLocker(t, user, pass, sid, exe)
 	diag := dumpAppLockerLaunchDiagnostics(t, user, pass, sid, exe, code, err)
 	for _, id := range denyGUIDs {
 		if id != "" && !strings.Contains(strings.ToLower(diag), strings.ToLower(id)) {

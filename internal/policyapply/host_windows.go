@@ -78,17 +78,20 @@ func (osHost) RefreshMachine(ctx context.Context) error {
 func (osHost) EnsureAppIDRunning(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
+	// AppIDSvc is a protected process on modern Windows: Services.msc / Set-Service
+	// cannot set StartupType=Automatic. Microsoft docs require sc.exe config.
 	script := `
 $ErrorActionPreference='Stop'
+$cfg = & sc.exe config AppIDSvc start= auto 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) { throw "sc config AppIDSvc start=auto failed: $cfg" }
 $s = Get-Service -Name 'AppIDSvc' -ErrorAction Stop
-if ($s.StartType -eq 'Disabled') {
-  Set-Service -Name 'AppIDSvc' -StartupType Automatic
-}
 if ($s.Status -ne 'Running') {
   Start-Service -Name 'AppIDSvc'
 }
 $s = Get-Service -Name 'AppIDSvc'
 if ($s.Status -ne 'Running') { throw "AppIDSvc status=$($s.Status)" }
+# Ensure EXE/DLL AppLocker channel can record 8001/8002/8004 (diagnosis + enforce path).
+& wevtutil.exe sl 'Microsoft-Windows-AppLocker/EXE and DLL' /e:true 2>&1 | Out-Null
 `
 	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script) // #nosec G204
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -134,8 +137,9 @@ func (osHost) SetAppLockerPolicyXML(ctx context.Context, xml string) error {
 		return err
 	}
 	// UTF-16 LE (Unicode) matches how secpol/AppLocker MMC writes policy XML.
-	// Do not Restart-Service AppIDSvc here: bouncing the service can drop the
-	// in-memory APPID policy while Get-AppLockerPolicy still shows Local/Effective.
+	// After Set: PolicyObject round-trip + AppIDSvc restart so the APPID driver
+	// reloads the local store (user-mode Get/Test-AppLockerPolicy alone is not
+	// kernel enforcement; hosted Server showed Denied with zero 8002/8004).
 	script := fmt.Sprintf(`
 $ErrorActionPreference='Stop'
 $utf8Path = %s
@@ -143,7 +147,19 @@ $unicodePath = Join-Path $env:TEMP ('dadjoke-applocker-u-' + [guid]::NewGuid().T
 $raw = Get-Content -LiteralPath $utf8Path -Raw -Encoding UTF8
 Set-Content -LiteralPath $unicodePath -Value $raw -Encoding Unicode
 try {
+  & sc.exe config AppIDSvc start= auto | Out-Null
+  & wevtutil.exe sl 'Microsoft-Windows-AppLocker/EXE and DLL' /e:true 2>&1 | Out-Null
   Set-AppLockerPolicy -XmlPolicy $unicodePath
+  $pol = Get-AppLockerPolicy -Local
+  Set-AppLockerPolicy -PolicyObject $pol
+  Restart-Service -Name 'AppIDSvc' -Force
+  $deadline = (Get-Date).AddSeconds(30)
+  do {
+    Start-Sleep -Milliseconds 400
+    $s = Get-Service -Name 'AppIDSvc'
+  } while ($s.Status -ne 'Running' -and (Get-Date) -lt $deadline)
+  if ($s.Status -ne 'Running') { throw "AppIDSvc status=$($s.Status) after Set-AppLockerPolicy restart" }
+  Start-Sleep -Seconds 2
 } finally {
   Remove-Item -LiteralPath $unicodePath -Force -ErrorAction SilentlyContinue
 }
