@@ -457,11 +457,10 @@ try {
 	whoOut := filepath.Join(`C:\Windows\Temp`, "djal_whoami_"+randomSuffix(4)+".txt")
 	_, _ = os.Remove(whoOut)
 	// whoami via cmd redirect (Allow Path=* covers cmd/whoami; avoids hung Start-Process -Credential).
-	_, _ = runAsUserCreateProcess(t, user, pass, `C:\Windows\System32\cmd.exe`, []string{"/c", "whoami /user > " + whoOut + " 2>&1"}, 15*time.Second)
-	wCode, wErr := 0, error(nil)
+	wCode, wErr := runAsUserCreateProcess(t, user, pass, `C:\Windows\System32\cmd.exe`, []string{"/c", "whoami /user > " + whoOut + " 2>&1"}, 15*time.Second)
 	whoBody, _ := os.ReadFile(whoOut)
 	_ = os.Remove(whoOut)
-	whoami := fmt.Sprintf("whoami_cpwl_exit=%d err=%v\n%s", wCode, wErr, string(whoBody))
+	whoami := fmt.Sprintf("cmd_whoami exit=%d err=%v\n%s", wCode, wErr, string(whoBody))
 	events, _ := powershellTimeout(t, to, `
 $ErrorActionPreference='SilentlyContinue'
 $log = 'Microsoft-Windows-AppLocker/EXE and DLL'
