@@ -497,7 +497,7 @@ $in = net localgroup Administrators | Select-String -Pattern ('(?i)^\s*' + [rege
 // a Path=* Deny for the same SID to see if ANY CreateProcess deny works.
 func controlDirectSetAppLocker(t *testing.T, user, pass, sid, exe string) string {
 	t.Helper()
-	out, err := powershellTimeout(t, 90*time.Second, fmt.Sprintf(`
+	out, err := powershellTimeout(t, 90*time.Second, `
 $ErrorActionPreference='Stop'
 & sc.exe config AppIDSvc start= auto | Out-Null
 & wevtutil.exe sl 'Microsoft-Windows-AppLocker/EXE and DLL' /e:true 2>&1 | Out-Null
@@ -511,7 +511,7 @@ Restart-Service AppIDSvc -Force
 Start-Sleep -Seconds 2
 Remove-Item $path -Force
 'control_set_ok start=' + (Get-Service AppIDSvc).StartType.ToString()
-`, sid))
+`)
 	if err != nil {
 		return fmt.Sprintf("control_set_err=%v out=%s", err, out)
 	}
