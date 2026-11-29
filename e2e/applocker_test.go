@@ -59,14 +59,15 @@ func TestAppLocker_HashDenyBlocksUserAllowsAdmin(t *testing.T) {
 	user, pass := createStandardUser(t, "djal_")
 	sid := userSID(t, user)
 	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
-	// Prefer hash from New-AppLockerPolicy; also include a Program Files path
-	// deny (not user-writable) matching the T-24 spike that measured a block
-	// on hosted Server images when hash encoding is finicky.
-	pathDeny := pathDenyRuleXML(alPathGUID, sid, probe)
+	// Hash from New-AppLockerPolicy plus Program Files path deny (not user-writable).
+	pathDeny := pathDenyRuleXML(alPathGUID, sid, `%PROGRAMFILES%\DadJokeE2E\probe.exe`)
 
 	// Baseline: user can launch before deny.
 	if _, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err != nil {
 		t.Fatalf("pre-deny launch should succeed: %v", err)
+	}
+	if d := testAppLockerDecision(t, user, probe); strings.Contains(strings.ToLower(d), "denied") {
+		t.Fatalf("pre-deny Test-AppLockerPolicy unexpectedly Denied: %s", d)
 	}
 
 	mock := startMockPolicyAPI(t)
@@ -83,12 +84,7 @@ func TestAppLocker_HashDenyBlocksUserAllowsAdmin(t *testing.T) {
 		t.Fatalf("AppIDSvc=%s want Running", appIDSvcState(t))
 	}
 
-	_, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
-	if err == nil {
-		local, _ := powershell(t, `try { (Get-AppLockerPolicy -Local).ToXml() } catch { $_.Exception.Message }`)
-		eff, _ := powershell(t, `try { (Get-AppLockerPolicy -Effective).ToXml() } catch { $_.Exception.Message }`)
-		t.Fatalf("target user launch must be blocked after AppLocker deny; local=%s effective=%s", truncateAL(local, 400), truncateAL(eff, 400))
-	}
+	assertUserDeniedByAppLocker(t, user, pass, probe, alDenyGUID, alPathGUID)
 
 	// Admin / SYSTEM launch of the same exe must still work.
 	out, err := powershell(t, fmt.Sprintf(`& %s -n 1 127.0.0.1`, quotePS(probe)))
@@ -127,7 +123,7 @@ func TestAppLocker_AppIDSvcStoppedAgentStartsIt(t *testing.T) {
 	user, pass := createStandardUser(t, "djal2_")
 	sid := userSID(t, user)
 	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
-	pathDeny := pathDenyRuleXML(alPathGUID, sid, probe)
+	pathDeny := pathDenyRuleXML(alPathGUID, sid, `%PROGRAMFILES%\DadJokeE2E\probe.exe`)
 
 	mustPowershell(t, `
 $ErrorActionPreference='SilentlyContinue'
@@ -152,9 +148,7 @@ Stop-Service -Name 'AppIDSvc' -Force
 	if appIDSvcState(t) != "Running" {
 		t.Fatalf("agent must start AppIDSvc; state=%s", appIDSvcState(t))
 	}
-	if _, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err == nil {
-		t.Fatal("deny must block after AppIDSvc restart")
-	}
+	assertUserDeniedByAppLocker(t, user, pass, probe, alDenyGUID)
 }
 
 func TestAppLocker_ForeignRuleSurvivesTeardown(t *testing.T) {

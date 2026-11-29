@@ -366,7 +366,7 @@ Agent and review guidance: [`AGENTS.md`](AGENTS.md). Canonical architecture: [`d
 
 Native policy spike (T-24): `go test -tags=spike ./e2e/policy-spike/...` on Windows (CI workflow [`.github/workflows/policy-spike.yml`](.github/workflows/policy-spike.yml)); findings in [`docs/policy-spike-findings.md`](docs/policy-spike-findings.md).
 
-Windows E2E (`go test -tags=e2e ./e2e/...`) runs Administrative Templates apply and AppLocker Exe enforce against a mock AgentAPI on GitHub-hosted `windows-latest`. Windows 11 Pro interactive cases (`TestPolicyApplyPro_*`, `TestAppLockerPro_*`) are in the same package and stay off unless `DAD_JOKE_E2E_WIN11_PRO=1` (they need a console session of the target standard user; hosted CI must not set this):
+Windows E2E (`go test -tags=e2e ./e2e/...`) runs Administrative Templates apply and AppLocker Exe apply against a mock AgentAPI on GitHub-hosted `windows-latest` (Server SKU). Hosted AppLocker checks assert `AppIDSvc` Running, effective Exe XML, and `Test-AppLockerPolicy` Denied for the target user; CreateProcess deny is enforced on client/Pro SKUs (Server images can report Effective Denied without blocking CreateProcess). Windows 11 Pro interactive cases (`TestPolicyApplyPro_*`, `TestAppLockerPro_*`) are in the same package and stay off unless `DAD_JOKE_E2E_WIN11_PRO=1` (console session of the target standard user; hosted CI must not set this):
 
 `go test` runs with the `e2e` directory as its working directory, so `DAD_JOKE_BIN` must be an absolute path to `dad-joke.exe`.
 

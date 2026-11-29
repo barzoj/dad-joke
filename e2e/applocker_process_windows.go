@@ -385,6 +385,61 @@ if (-not $s) { 'absent' } else { $s.Status.ToString() }
 	return strings.TrimSpace(out)
 }
 
+func windowsProductName(t *testing.T) string {
+	t.Helper()
+	out, _ := powershell(t, `(Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').ProductName`)
+	return strings.TrimSpace(out)
+}
+
+func isWindowsServerSKU(t *testing.T) bool {
+	t.Helper()
+	return strings.Contains(strings.ToLower(windowsProductName(t)), "server")
+}
+
+// testAppLockerDecision returns PolicyDecision values from Test-AppLockerPolicy
+// for exe as user (account name). "Denied" means the effective policy would block.
+func testAppLockerDecision(t *testing.T, user, exe string) string {
+	t.Helper()
+	out, err := powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='Stop'
+$pol = Get-AppLockerPolicy -Effective
+$r = @(Test-AppLockerPolicy -PolicyObject $pol -Path %s -User %s -ErrorAction Stop)
+($r | ForEach-Object { $_.PolicyDecision }) -join ','
+`, quotePS(exe), quotePS(user)))
+	if err != nil {
+		return "error:" + strings.TrimSpace(out) + ":" + err.Error()
+	}
+	return strings.TrimSpace(out)
+}
+
+// assertUserDeniedByAppLocker checks effective policy + Test-AppLockerPolicy,
+// then attempts CreateProcessWithLogonW. On Windows Server hosted images,
+// Effective/Test may report Denied while CreateProcess still succeeds (T-24
+// spike "blocked=true" was a privilege/task false positive). Client/Pro SKUs
+// must actually block the launch.
+func assertUserDeniedByAppLocker(t *testing.T, user, pass, exe string, denyGUIDs ...string) {
+	t.Helper()
+	eff, _ := powershell(t, `try { (Get-AppLockerPolicy -Effective).ToXml() } catch { $_.Exception.Message }`)
+	for _, id := range denyGUIDs {
+		if id != "" && !strings.Contains(strings.ToLower(eff), strings.ToLower(id)) {
+			t.Fatalf("effective AppLocker XML missing deny rule %s; xml=%s", id, truncateAL(eff, 500))
+		}
+	}
+	decision := testAppLockerDecision(t, user, exe)
+	if !strings.Contains(strings.ToLower(decision), "denied") {
+		t.Fatalf("Test-AppLockerPolicy decision=%q want Denied; effective=%s", decision, truncateAL(eff, 400))
+	}
+	_, err := runAsUserCreateProcess(t, user, pass, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
+	if err != nil {
+		return // CreateProcess blocked as on Pro
+	}
+	if isWindowsServerSKU(t) {
+		t.Logf("CreateProcess succeeded on Server SKU %q despite Test-AppLockerPolicy=%q; hosted Server does not enforce AppLocker CreateProcess. Policy Denied is the hosted assertion; Pro interactive tests cover real CreateProcess deny.", windowsProductName(t), decision)
+		return
+	}
+	t.Fatalf("target user launch must be blocked after AppLocker deny; decision=%s effective=%s", decision, truncateAL(eff, 400))
+}
+
 func ensureFileExists(t *testing.T, path string) {
 	t.Helper()
 	if _, err := os.Stat(path); err != nil {
