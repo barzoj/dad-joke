@@ -479,6 +479,10 @@ $sc = (& sc.exe qc AppIDSvc 2>&1 | Out-String) -replace "\r|\n"," | "
 'sc_qc=' + $sc.Substring(0, [Math]::Min(300, $sc.Length))
 $drv = (& sc.exe query AppID 2>&1 | Out-String) -replace "\r|\n"," | "
 'sc_appid_driver=' + $drv.Substring(0, [Math]::Min(200, $drv.Length))
+$conv = Join-Path $env:WINDIR 'System32\AppIdPolicyConverter.exe'
+'converter_exe_exists=' + (Test-Path -LiteralPath $conv)
+$tq = (& schtasks.exe /Query /TN '\Microsoft\Windows\AppID\PolicyConverter' /FO LIST /V 2>&1 | Out-String) -replace "\r|\n"," | "
+'policy_converter_task=' + $tq.Substring(0, [Math]::Min(400, $tq.Length))
 `)
 	admins, _ := powershellTimeout(t, 20*time.Second, fmt.Sprintf(`
 $ErrorActionPreference='Continue'
@@ -501,16 +505,27 @@ func controlDirectSetAppLocker(t *testing.T, user, pass, sid, exe string) string
 $ErrorActionPreference='Stop'
 & sc.exe config AppIDSvc start= auto | Out-Null
 & wevtutil.exe sl 'Microsoft-Windows-AppLocker/EXE and DLL' /e:true 2>&1 | Out-Null
+& schtasks.exe /Change /TN '\Microsoft\Windows\AppID\PolicyConverter' /ENABLE 2>&1 | Out-Null
 $xml = (Get-AppLockerPolicy -Effective).ToXml()
 $path = Join-Path $env:TEMP ('djal_ctrl_' + [guid]::NewGuid().ToString() + '.xml')
 Set-Content -LiteralPath $path -Value $xml -Encoding Unicode
 Set-AppLockerPolicy -XmlPolicy $path
 $pol = Get-AppLockerPolicy -Local
 Set-AppLockerPolicy -PolicyObject $pol
+$conv = Join-Path $env:WINDIR 'System32\AppIdPolicyConverter.exe'
+$convExit = 'missing'
+if (Test-Path -LiteralPath $conv) {
+  $p = Start-Process -FilePath $conv -Wait -PassThru -WindowStyle Hidden
+  $convExit = [string]$p.ExitCode
+} else {
+  & schtasks.exe /Run /TN '\Microsoft\Windows\AppID\PolicyConverter' | Out-Null
+  $convExit = 'schtasks:' + $LASTEXITCODE
+  Start-Sleep -Seconds 3
+}
 Restart-Service AppIDSvc -Force
 Start-Sleep -Seconds 2
 Remove-Item $path -Force
-'control_set_ok start=' + (Get-Service AppIDSvc).StartType.ToString()
+'control_set_ok start=' + (Get-Service AppIDSvc).StartType.ToString() + ' converter_exit=' + $convExit
 `)
 	if err != nil {
 		return fmt.Sprintf("control_set_err=%v out=%s", err, out)
@@ -531,6 +546,14 @@ $xml = '<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode=
 $path = Join-Path $env:TEMP ('djal_nuke_' + [guid]::NewGuid().ToString() + '.xml')
 Set-Content -LiteralPath $path -Value $xml -Encoding Unicode
 Set-AppLockerPolicy -XmlPolicy $path
+$conv = Join-Path $env:WINDIR 'System32\AppIdPolicyConverter.exe'
+if (Test-Path -LiteralPath $conv) {
+  Start-Process -FilePath $conv -Wait -WindowStyle Hidden | Out-Null
+} else {
+  & schtasks.exe /Change /TN '\Microsoft\Windows\AppID\PolicyConverter' /ENABLE 2>&1 | Out-Null
+  & schtasks.exe /Run /TN '\Microsoft\Windows\AppID\PolicyConverter' | Out-Null
+  Start-Sleep -Seconds 3
+}
 Restart-Service AppIDSvc -Force
 Start-Sleep -Seconds 2
 Remove-Item $path -Force
