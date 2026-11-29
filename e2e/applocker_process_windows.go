@@ -381,8 +381,14 @@ Write-Output $rule.OuterXml
 
 func clearAppLockerE2E(t *testing.T) {
 	t.Helper()
-	_, _ = powershell(t, `
-$ErrorActionPreference='SilentlyContinue'
+	// Must run AppIdPolicyConverter after Set: otherwise user-mode NotConfigured
+	// leaves the prior binary policy in appid.sys (ForeignRule's %WINDIR%\*-only
+	// allow then blocks D:\a\... and go.exe for every later test).
+	out, err := powershellTimeout(t, 120*time.Second, `
+$ErrorActionPreference='Stop'
+& sc.exe config AppIDSvc start= auto | Out-Null
+& wevtutil.exe sl 'Microsoft-Windows-AppLocker/EXE and DLL' /e:true 2>&1 | Out-Null
+& schtasks.exe /Change /TN '\Microsoft\Windows\AppID\PolicyConverter' /ENABLE 2>&1 | Out-Null
 $xml = @'
 <AppLockerPolicy Version="1">
   <RuleCollection Type="Exe" EnforcementMode="NotConfigured">
@@ -390,12 +396,30 @@ $xml = @'
 </AppLockerPolicy>
 '@
 $path = Join-Path $env:TEMP ('dadjoke_al_clear_' + [guid]::NewGuid().ToString() + '.xml')
-Set-Content -Path $path -Value $xml -Encoding UTF8
-try { Set-AppLockerPolicy -XmlPolicy $path } catch {}
-Remove-Item -LiteralPath $path -Force
-Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\SrpV2' -Recurse -Force
+Set-Content -LiteralPath $path -Value $xml -Encoding Unicode
+try {
+  Set-AppLockerPolicy -XmlPolicy $path
+  $conv = Join-Path $env:WINDIR 'System32\AppIdPolicyConverter.exe'
+  if (Test-Path -LiteralPath $conv) {
+    $p = Start-Process -FilePath $conv -Wait -PassThru -WindowStyle Hidden
+    if ($null -ne $p.ExitCode -and $p.ExitCode -ne 0) {
+      throw "AppIdPolicyConverter.exe exit=$($p.ExitCode)"
+    }
+  } else {
+    & schtasks.exe /Run /TN '\Microsoft\Windows\AppID\PolicyConverter' | Out-Null
+    Start-Sleep -Seconds 3
+  }
+  Restart-Service -Name 'AppIDSvc' -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 1
+} finally {
+  Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+}
+Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\SrpV2' -Recurse -Force -ErrorAction SilentlyContinue
 gpupdate.exe /force | Out-Null
 `)
+	if err != nil {
+		t.Logf("clearAppLockerE2E: %v\n%s", err, out)
+	}
 }
 
 func appIDSvcState(t *testing.T) string {
