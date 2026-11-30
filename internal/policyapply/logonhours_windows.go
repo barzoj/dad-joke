@@ -28,7 +28,7 @@ func (osHost) GetLogonHours(sid string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// ADSI LoginHours is the same 21-byte SAM bitfield (spike T-24).
+	// WinNT ADSI LoginHours (21-byte SAM bitfield). SetLogonHours writes ADSI too.
 	script := fmt.Sprintf(`
 $ErrorActionPreference='Stop'
 $u = %s
@@ -74,15 +74,26 @@ func (osHost) SetLogonHours(sid string, hours []byte) error {
 	if err != nil {
 		return err
 	}
-	// Spike T-24: `net user /times:` is the proven SAM write path on hosted Server.
-	// Empty spec = never; "all" = every hour.
+	// Read path is ADSI LoginHours; LSA follows `net user /times:`. Writing only
+	// via net user left ADSI lagging so removal could skip. Write both: net user
+	// first (LSA), then ADSI Put of the same 21 bytes so Get agrees with Set.
+	hexStr := hex.EncodeToString(hours)
 	script := fmt.Sprintf(`
 $ErrorActionPreference='Stop'
 $u = %s
 $spec = %s
+$hex = %s
+$n = %d
 net user $u /times:$spec
 if ($LASTEXITCODE -ne 0) { throw ("net user /times failed: exit=" + $LASTEXITCODE) }
-`, powershellQuote(name), powershellQuote(spec))
+$bytes = New-Object byte[] $n
+for ($i = 0; $i -lt $n; $i++) {
+  $bytes[$i] = [Convert]::ToByte($hex.Substring($i * 2, 2), 16)
+}
+$user = [ADSI]('WinNT://./' + $u + ',user')
+$user.Put('LoginHours', $bytes)
+$user.SetInfo()
+`, powershellQuote(name), powershellQuote(spec), powershellQuote(hexStr), policy.LogonHoursBytes)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	out, err := runHiddenPowerShell(ctx, script)

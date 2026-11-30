@@ -141,14 +141,11 @@ func (l *Loop) restoreLogonHours(sid string, man *Manifest) error {
 	if len(restore) != policy.LogonHoursBytes {
 		restore = policy.AllAllowedHours()
 	}
-	cur, err := h.GetLogonHours(sid)
-	if err != nil {
+	// Always write on removal. An outside net-user change can leave ADSI and LSA
+	// divergent; skipping when the read already equals Previous clears ownership
+	// while the account stays denied.
+	if err := h.SetLogonHours(sid, restore); err != nil {
 		return err
-	}
-	if !policy.HoursEqual(cur, restore) {
-		if err := h.SetLogonHours(sid, restore); err != nil {
-			return err
-		}
 	}
 	man.clearLogonHours(sid)
 	return nil
