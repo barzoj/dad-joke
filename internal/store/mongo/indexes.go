@@ -106,6 +106,13 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 			}},
 		},
 		{
+			coll: collProfiles,
+			models: []mongo.IndexModel{{
+				Keys:    bson.D{{Key: "id", Value: 1}},
+				Options: options.Index().SetUnique(true).SetName("uniq_profile_id"),
+			}},
+		},
+		{
 			coll: collJobs,
 			models: []mongo.IndexModel{
 				{

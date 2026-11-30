@@ -27,6 +27,7 @@ func ToolNames() []string {
 		"get_usage",
 		"manage_agent_tokens",
 		"search_policy_catalog",
+		"manage_profile",
 	}
 }
 
@@ -80,6 +81,11 @@ func (s *Server) registerTools(srv *mcpsdk.Server) {
 		Name:        "search_policy_catalog",
 		Description: "Search or list the product-global builtin policy definition catalog",
 	}, s.searchPolicyCatalog)
+
+	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+		Name:        "manage_profile",
+		Description: "List or get product-global builtin policy profiles/blueprints (action=list|get)",
+	}, s.manageProfile)
 }
 
 type emptyArgs struct{}
@@ -96,6 +102,11 @@ type setPolicyArgs struct {
 
 type searchPolicyCatalogArgs struct {
 	Q string `json:"q,omitempty" jsonschema:"Optional substring filter on id, display_name, or explain"`
+}
+
+type manageProfileArgs struct {
+	Action string `json:"action" jsonschema:"One of list, get"`
+	ID     string `json:"id,omitempty" jsonschema:"Profile id (required for get)"`
 }
 
 type runScriptArgs struct {
@@ -200,6 +211,44 @@ func (s *Server) searchPolicyCatalog(ctx context.Context, req *mcpsdk.CallToolRe
 		defs = []controlapi.PolicyDefinition{}
 	}
 	return jsonToolResult(map[string]any{"definitions": defs})
+}
+
+func (s *Server) manageProfile(ctx context.Context, req *mcpsdk.CallToolRequest, in manageProfileArgs) (*mcpsdk.CallToolResult, any, error) {
+	editors, secret, err := s.toolEditors(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	action := strings.ToLower(strings.TrimSpace(in.Action))
+	switch action {
+	case "list":
+		resp, err := s.client.ListProfilesWithResponse(ctx, editors...)
+		if err != nil {
+			return nil, nil, mapClientErr(err, secret)
+		}
+		if resp.StatusCode() != http.StatusOK || resp.JSON200 == nil {
+			return nil, nil, mapResponseStatus(resp.StatusCode(), resp.Body, resp.HTTPResponse, secret)
+		}
+		profiles := *resp.JSON200
+		if profiles == nil {
+			profiles = []controlapi.Profile{}
+		}
+		return jsonToolResult(map[string]any{"profiles": profiles})
+	case "get":
+		id := strings.TrimSpace(in.ID)
+		if id == "" {
+			return nil, nil, validationError("id is required for get")
+		}
+		resp, err := s.client.GetProfileWithResponse(ctx, id, editors...)
+		if err != nil {
+			return nil, nil, mapClientErr(err, secret)
+		}
+		if resp.StatusCode() != http.StatusOK || resp.JSON200 == nil {
+			return nil, nil, mapResponseStatus(resp.StatusCode(), resp.Body, resp.HTTPResponse, secret)
+		}
+		return jsonToolResult(*resp.JSON200)
+	default:
+		return nil, nil, validationError("action must be list or get")
+	}
 }
 
 func (s *Server) setPolicy(ctx context.Context, req *mcpsdk.CallToolRequest, in setPolicyArgs) (*mcpsdk.CallToolResult, any, error) {

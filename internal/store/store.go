@@ -84,6 +84,20 @@ type PolicyDefinitionStore interface {
 	Search(ctx context.Context, q string) ([]PolicyDefinition, error)
 }
 
+// ProfileStore persists product-global policy profiles (blueprints).
+// Builtin profiles have no tenant_id; every authenticated caller sees the
+// same set. Tenant CRUD is out of scope while only builtins exist.
+type ProfileStore interface {
+	// Upsert inserts or replaces by id. Same import_rev → no-op (idempotent seed).
+	Upsert(ctx context.Context, p *Profile) error
+	Get(ctx context.Context, id string) (*Profile, error)
+	// List returns all profiles ordered by id ascending.
+	List(ctx context.Context) ([]Profile, error)
+	// Delete removes a profile by id. Builtin profiles return ErrConflict
+	// (immutable). Unknown id → ErrNotFound.
+	Delete(ctx context.Context, id string) error
+}
+
 // JobIOMaxBytes is the hard cap for job payload and result stdout/stderr.
 const JobIOMaxBytes = 64 * 1024
 
@@ -248,6 +262,7 @@ type Store interface {
 	Machines() MachineStore
 	Policies() PolicyStore
 	PolicyDefinitions() PolicyDefinitionStore
+	Profiles() ProfileStore
 	Jobs() JobStore
 	Events() EventStore
 	Facts() FactStore

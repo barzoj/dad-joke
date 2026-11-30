@@ -46,7 +46,8 @@ Only what exists on `main` today:
 - **Self-update** — SHA-256–verified updates from GitHub Releases (poll interval default 60s); automatic service restart after apply.
 - **Multi-tenant backend** — local email/password auth, revocable sessions (`dj_ses_…`), agent tokens (`dj_agt_…`), API keys (`dj_pat_…`).
 - **Builtin policy catalog** — product-global definitions (`GET /v1/policy-definitions`, optional `?q=`; `GET /v1/policy-definitions/{id}`) seeded at server startup (`builtin:logon_hours`, `builtin:applocker.block_exe`, `builtin:disable_taskmgr`, `builtin:no_control_panel`). Keys exist only as emit of a known definition; privileged SIDs and unsafe AppLocker path-only rules are refused. MCP `search_policy_catalog` lists/searches the same set. Direct `set_policy` / ControlAPI PUT of a T-25 `PolicyDocument` remains available.
-- **Remote MCP** — Streamable HTTP at `/mcp` with ten tools: `list_machines`, `get_machine`, `set_policy`, `run_script`, `get_job`, `list_events`, `list_facts`, `get_usage`, `manage_agent_tokens`, `search_policy_catalog`.
+- **Builtin policy profiles (blueprints)** — product-global named compositions of catalog settings (`GET /v1/profiles`; `GET /v1/profiles/{id}`) seeded at server startup (`builtin:school_hours`, `builtin:block_exe`, `builtin:lockdown_ui`, `builtin:games_blocked`). Settings reference `definition_id` only; child-specific params use `$CHILD_SID` / `$EXE_SHA256` placeholders validated via catalog Emit. **Builtin-only** (no tenant CRUD). MCP `manage_profile` (`action=list|get`). `set_policy` remains.
+- **Remote MCP** — Streamable HTTP at `/mcp` with eleven tools: `list_machines`, `get_machine`, `set_policy`, `run_script`, `get_job`, `list_events`, `list_facts`, `get_usage`, `manage_agent_tokens`, `search_policy_catalog`, `manage_profile`.
 
 ## Architecture at a glance
 
@@ -245,7 +246,7 @@ Example generic client config:
 }
 ```
 
-**Tools:** `list_machines`, `get_machine`, `set_policy`, `run_script`, `get_job`, `list_events`, `list_facts`, `get_usage`, `manage_agent_tokens`, `search_policy_catalog`.
+**Tools:** `list_machines`, `get_machine`, `set_policy`, `run_script`, `get_job`, `list_events`, `list_facts`, `get_usage`, `manage_agent_tokens`, `search_policy_catalog`, `manage_profile`.
 
 Sample prompt: *List my machines, then create an agent token named `laptop` and show the new token id (not the secret if already shown).*
 

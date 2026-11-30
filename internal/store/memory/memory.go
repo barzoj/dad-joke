@@ -30,6 +30,7 @@ type Store struct {
 	machines    map[string]store.Machine
 	policies    map[string]store.Policy
 	definitions map[string]store.PolicyDefinition // id → definition (global)
+	profiles    map[string]store.Profile          // id → profile (global)
 	jobs        map[string]store.Job
 	events      map[string]store.Event // tenant|machine|event_id
 	facts       map[string]store.Fact  // tenant|machine|stream|seq|idx
@@ -61,6 +62,7 @@ func New() *Store {
 		machines:    make(map[string]store.Machine),
 		policies:    make(map[string]store.Policy),
 		definitions: make(map[string]store.PolicyDefinition),
+		profiles:    make(map[string]store.Profile),
 		jobs:        make(map[string]store.Job),
 		events:      make(map[string]store.Event),
 		facts:       make(map[string]store.Fact),
@@ -92,6 +94,7 @@ func (s *Store) Tokens() store.TokenStore                       { return tokenSt
 func (s *Store) Machines() store.MachineStore                   { return machineStore{s} }
 func (s *Store) Policies() store.PolicyStore                    { return policyStore{s} }
 func (s *Store) PolicyDefinitions() store.PolicyDefinitionStore { return definitionStore{s} }
+func (s *Store) Profiles() store.ProfileStore                   { return profileStore{s} }
 func (s *Store) Jobs() store.JobStore                           { return jobStore{s} }
 func (s *Store) Events() store.EventStore                       { return eventStore{s} }
 func (s *Store) Facts() store.FactStore                         { return factStore{s} }
@@ -554,6 +557,101 @@ func cloneDefinition(def store.PolicyDefinition) *store.PolicyDefinition {
 		cp.Emits = append([]string(nil), def.Emits...)
 	}
 	return &cp
+}
+
+type profileStore struct{ s *Store }
+
+func (p profileStore) Upsert(_ context.Context, prof *store.Profile) error {
+	if prof == nil || strings.TrimSpace(prof.ID) == "" {
+		return store.ErrInvalid
+	}
+	p.s.mu.Lock()
+	defer p.s.mu.Unlock()
+	cp := cloneProfileValue(*prof)
+	cp.ID = strings.TrimSpace(prof.ID)
+	if cur, ok := p.s.profiles[cp.ID]; ok && cur.ImportRev == cp.ImportRev {
+		return nil // identical rev → no-op
+	}
+	p.s.profiles[cp.ID] = cp
+	return nil
+}
+
+func (p profileStore) Get(_ context.Context, id string) (*store.Profile, error) {
+	p.s.mu.Lock()
+	defer p.s.mu.Unlock()
+	prof, ok := p.s.profiles[id]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return cloneProfile(prof), nil
+}
+
+func (p profileStore) List(_ context.Context) ([]store.Profile, error) {
+	p.s.mu.Lock()
+	defer p.s.mu.Unlock()
+	out := make([]store.Profile, 0, len(p.s.profiles))
+	for _, prof := range p.s.profiles {
+		out = append(out, *cloneProfile(prof))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (p profileStore) Delete(_ context.Context, id string) error {
+	p.s.mu.Lock()
+	defer p.s.mu.Unlock()
+	prof, ok := p.s.profiles[id]
+	if !ok {
+		return store.ErrNotFound
+	}
+	if prof.Source == store.ProfileSourceBuiltin {
+		return store.ErrConflict
+	}
+	delete(p.s.profiles, id)
+	return nil
+}
+
+func cloneProfile(prof store.Profile) *store.Profile {
+	cp := cloneProfileValue(prof)
+	return &cp
+}
+
+func cloneProfileValue(prof store.Profile) store.Profile {
+	cp := prof
+	if prof.Settings != nil {
+		cp.Settings = make([]store.ProfileSetting, len(prof.Settings))
+		for i, s := range prof.Settings {
+			cp.Settings[i] = store.ProfileSetting{
+				DefinitionID: s.DefinitionID,
+				State:        s.State,
+				Params:       cloneParams(s.Params),
+			}
+		}
+	}
+	return cp
+}
+
+func cloneParams(params map[string]any) map[string]any {
+	if params == nil {
+		return nil
+	}
+	// Deep-ish copy via JSON so nested slices/maps are independent.
+	raw, err := json.Marshal(params)
+	if err != nil {
+		out := make(map[string]any, len(params))
+		for k, v := range params {
+			out[k] = v
+		}
+		return out
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		out = make(map[string]any, len(params))
+		for k, v := range params {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 type jobStore struct{ s *Store }
