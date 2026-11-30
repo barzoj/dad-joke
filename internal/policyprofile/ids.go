@@ -2,19 +2,17 @@ package policyprofile
 
 // Builtin profile ids (stable contracts).
 const (
-	IDSchoolHours  = "builtin:school_hours"
-	IDBlockExe     = "builtin:block_exe"
-	IDLockdownUI   = "builtin:lockdown_ui"
-	IDGamesBlocked = "builtin:games_blocked"
+	IDSchoolHours = "builtin:school_hours"
+	IDBlockExe    = "builtin:block_exe"
+	IDLockdownUI  = "builtin:lockdown_ui"
 )
 
 // ImportRev is the seed revision for all builtin profiles in this ticket.
-const ImportRev int32 = 1
+const ImportRev int32 = 2
 
 // ExpectedBuiltinIDs is the exact sorted set of seeded profile ids.
 var ExpectedBuiltinIDs = []string{
 	IDBlockExe,
-	IDGamesBlocked,
 	IDLockdownUI,
 	IDSchoolHours,
 }

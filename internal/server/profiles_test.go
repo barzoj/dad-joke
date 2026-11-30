@@ -60,8 +60,19 @@ func TestProfiles_ListGetAuth(t *testing.T) {
 		t.Fatalf("get id=%v", one["id"])
 	}
 	settings, _ := one["settings"].([]any)
-	if len(settings) != 2 {
-		t.Fatalf("lockdown settings=%v", settings)
+	gotDefs := make([]string, 0, len(settings))
+	for _, raw := range settings {
+		s, _ := raw.(map[string]any)
+		id, _ := s["definition_id"].(string)
+		gotDefs = append(gotDefs, id)
+	}
+	sort.Strings(gotDefs)
+	wantDefs := []string{
+		"builtin:disable_taskmgr",
+		"builtin:no_control_panel",
+	}
+	if !reflect.DeepEqual(gotDefs, wantDefs) {
+		t.Fatalf("lockdown definition_ids=%v want %v", gotDefs, wantDefs)
 	}
 
 	code, _, raw = doJSON(t, http.MethodGet, base+"/v1/profiles/"+url.PathEscape("builtin:nope"), pat, nil)

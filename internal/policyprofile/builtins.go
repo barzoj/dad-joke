@@ -11,13 +11,16 @@ import (
 // $EXE_SHA256). Validation substitutes fixtures and calls catalog Emit.
 // At assignment (later ticket) ResolveParams replaces them with the
 // child's real SID/hash. No schedule, quota, plugin, or trainer fields.
+//
+// builtin:games_blocked was dropped: there is no real install root to
+// target by path; blocking a game by hash goes through builtin:block_exe.
 func Builtins() []store.Profile {
 	return []store.Profile{
 		{
 			ID:          IDSchoolHours,
 			Source:      store.ProfileSourceBuiltin,
 			Name:        "School hours",
-			Description: "Restrict logon to weekday daytime hours (Mon–Fri 08:00–20:00 local wall-clock) for a standard-user child.",
+			Description: "Restrict logon to weekday daytime hours (Mon–Fri 08:00–20:00 local wall-clock) for a standard-user child. Saturday and Sunday are fully denied (all 48 weekend bits cleared).",
 			Version:     1,
 			ImportRev:   ImportRev,
 			Settings: []store.ProfileSetting{
@@ -73,25 +76,6 @@ func Builtins() []store.Profile {
 					DefinitionID: policycatalog.IDNoControlPanel,
 					State:        store.ProfileSettingEnabled,
 					Params:       map[string]any{"sid": PlaceholderChildSID},
-				},
-			},
-		},
-		{
-			ID:          IDGamesBlocked,
-			Source:      store.ProfileSourceBuiltin,
-			Name:        "Games blocked",
-			Description: "AppLocker Exe deny for executables under %PROGRAMFILES%\\Games for a standard-user child (path condition + allow baseline).",
-			Version:     1,
-			ImportRev:   ImportRev,
-			Settings: []store.ProfileSetting{
-				{
-					DefinitionID: policycatalog.IDAppLockerBlockExe,
-					State:        store.ProfileSettingEnabled,
-					Params: map[string]any{
-						"sid":  PlaceholderChildSID,
-						"mode": "enforce",
-						"path": `%PROGRAMFILES%\Games\*`,
-					},
 				},
 			},
 		},

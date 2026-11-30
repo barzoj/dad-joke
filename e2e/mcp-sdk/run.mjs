@@ -194,9 +194,15 @@ async function main() {
 
     res = await callTool(client, "manage_profile", { action: "list" });
     payload = structuredPayload(res);
-    const profiles = assertArrayField(payload, "profiles", 1);
-    if (!profiles.some((p) => p.id === "builtin:school_hours")) {
-      fail(`manage_profile list missing school_hours: ${JSON.stringify(payload)}`);
+    const profiles = assertArrayField(payload, "profiles", 3);
+    const gotProfileIDs = profiles.map((p) => p.id).sort();
+    const wantProfileIDs = [
+      "builtin:block_exe",
+      "builtin:lockdown_ui",
+      "builtin:school_hours",
+    ];
+    if (JSON.stringify(gotProfileIDs) !== JSON.stringify(wantProfileIDs)) {
+      fail(`manage_profile list ids=${JSON.stringify(gotProfileIDs)} want ${JSON.stringify(wantProfileIDs)}`);
     }
     console.log("manage_profile list ok");
 

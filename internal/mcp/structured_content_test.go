@@ -118,7 +118,7 @@ func TestMCP_StructuredContentWireObject(t *testing.T) {
 		"action": "list",
 	})
 	assertWireObjectResult(t, profiles, false)
-	assertWireListField(t, profiles, "profiles", 4)
+	assertWireListField(t, profiles, "profiles", 3)
 
 	job := callToolWire(t, mcpURL, pat, 16, "run_script", map[string]any{
 		"machine_id": machineID,
