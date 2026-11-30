@@ -282,6 +282,44 @@ func TestLogonHours_RestoreOnRemoval(t *testing.T) {
 	}
 }
 
+// TestLogonHours_FirstOwnNeverAllowedPreviousBecomesAll ensures that when ADSI
+// reports never-allowed for a SID we have not owned before, removal restores
+// /times:all rather than re-denying the account.
+func TestLogonHours_FirstOwnNeverAllowedPreviousBecomesAll(t *testing.T) {
+	t.Parallel()
+	host := newFakeHost()
+	deny := policy.AllDeniedHours()
+	allow := policy.AllAllowedHours()
+	host.logonHours = map[string][]byte{testSID: append([]byte(nil), deny...)}
+
+	l, _ := testLoop(t, host, &fakeAPI{body: policyBody(1, hoursDoc(testSID, deny))})
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	man := mustLoadMan(t, l)
+	owned, ok := man.LogonHours[testSID]
+	if !ok {
+		t.Fatal("expected ownership")
+	}
+	if !policy.HoursEqual(owned.Previous, allow) {
+		t.Fatalf("Previous=%x want all-allowed (not never-allowed ADSI default)", owned.Previous)
+	}
+
+	api2 := &fakeAPI{body: policyBody(2, emptyPolicyDoc())}
+	l.NewClient = func(string) (API, error) { return api2, nil }
+	l.desired.Store(2)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	host.mu.Lock()
+	got := append([]byte(nil), host.logonHours[testSID]...)
+	host.mu.Unlock()
+	if !policy.HoursEqual(got, allow) {
+		t.Fatalf("after removal: %x want all-allowed", got)
+	}
+}
+
 // TestLogonHours_RestoreWritesEvenWhenReadReportsAllowed covers the ADSI/LSA
 // desync: GetLogonHours can already report Previous/all-allowed while LSA still
 // denies. Removal must still SetLogonHours (no equal-skip) before clearing ownership.

@@ -314,6 +314,9 @@ func TestPolicyDrift_LogonHoursRestored(t *testing.T) {
 	user, pass := createStandardUser(t, "djdrh_")
 	sid := userSID(t, user)
 	t.Cleanup(func() { restoreUserHoursAll(t, user) })
+	// Ensure LSA + a usable baseline before the agent captures Previous.
+	restoreUserHoursAll(t, user)
+	assertLogonUserHours(t, user, pass, 0, "baseline before deny mask")
 
 	mock := startMockPolicyAPI(t)
 	deny := policy.AllDeniedHours()

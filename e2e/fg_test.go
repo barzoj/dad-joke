@@ -239,9 +239,11 @@ Start-Sleep -Milliseconds 800
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public class FgWin {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SetWindowText(IntPtr hWnd, string text);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 }
 "@
@@ -249,7 +251,17 @@ $h = $p.MainWindowHandle
 if ($h -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 800; $p.Refresh(); $h = $p.MainWindowHandle }
 [void][FgWin]::ShowWindow($h, 5)
 [void][FgWin]::SetForegroundWindow($h)
-[void][FgWin]::SetWindowText($h, '%s')
+$title = '%s'
+$ok = $false
+for ($i = 0; $i -lt 10; $i++) {
+  [void][FgWin]::SetWindowText($h, $title)
+  Start-Sleep -Milliseconds 200
+  $p.Refresh(); $h = $p.MainWindowHandle
+  $sb = New-Object System.Text.StringBuilder 1024
+  [void][FgWin]::GetWindowText($h, $sb, $sb.Capacity)
+  if ($sb.ToString() -eq $title) { $ok = $true; break }
+}
+if (-not $ok) { throw ("SetWindowText failed; got='" + $sb.ToString() + "'") }
 Write-Output $p.Id
 `, esc)
 	out := mustPowershell(t, script)

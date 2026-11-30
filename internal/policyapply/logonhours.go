@@ -120,6 +120,12 @@ func (l *Loop) setOwnedLogonHours(ctx context.Context, sid string, want []byte, 
 	prev := append([]byte(nil), owned.Previous...)
 	if !had {
 		prev = append([]byte(nil), cur...)
+		// Fresh ownership: ADSI sometimes reports never-allowed for a brand-new
+		// local account while LSA still allows logon. Capturing that as Previous
+		// makes empty-doc removal re-deny the user. Prefer /times:all.
+		if policy.HoursEqual(prev, policy.AllDeniedHours()) {
+			prev = policy.AllAllowedHours()
+		}
 	}
 	if !policy.HoursEqual(cur, want) {
 		if err := h.SetLogonHours(sid, want); err != nil {
