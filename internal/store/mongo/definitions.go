@@ -60,7 +60,7 @@ func (d definitionStore) List(ctx context.Context) ([]store.PolicyDefinition, er
 	if err != nil {
 		return nil, err
 	}
-	defer cur.Close(ctx)
+	defer func() { _ = cur.Close(ctx) }()
 	var out []store.PolicyDefinition
 	for cur.Next(ctx) {
 		var doc definitionDoc

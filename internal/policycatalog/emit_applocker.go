@@ -1,7 +1,7 @@
 package policycatalog
 
 import (
-	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/json"
 	"regexp"
 	"strings"
@@ -133,11 +133,12 @@ func pathDenyXML(id, sid, path string) string {
 }
 
 func ruleGUID(kind, sid, material string) string {
-	sum := sha1.Sum([]byte(kind + "\x00" + sid + "\x00" + material))
-	// UUID v5 layout from SHA-1 (name-based; namespace baked into the preimage).
+	// Deterministic AppLocker rule Id from params (not a security hash).
+	// SHA-256 → first 16 bytes with RFC 4122 version 8 (custom) + variant bits.
+	sum := sha256.Sum256([]byte(kind + "\x00" + sid + "\x00" + material))
 	var u uuid.UUID
 	copy(u[:], sum[:16])
-	u[6] = (u[6] & 0x0f) | 0x50
+	u[6] = (u[6] & 0x0f) | 0x80 // version 8
 	u[8] = (u[8] & 0x3f) | 0x80
 	return u.String()
 }
