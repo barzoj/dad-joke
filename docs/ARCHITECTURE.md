@@ -16,18 +16,27 @@ The system is split into two layers with a one-way desired-state flow. Product l
 
 ### Lower layer — Policy Enforcement Engine
 
-Intentionally dumb. A **stateless / desired-state reconciler** that applies native Windows policy primitives and compatible Home-edition enforcement:
+Intentionally dumb. A **stateless / desired-state reconciler** that applies native Windows policy primitives:
 
-- Registry policies under `HKLM` and `HKU\<SID>`
-- Windows Firewall
-- Logon Hours
-- Compatible enforcement for native Windows policy formats that Home ignores (for example AppLocker `SrpV2`)
+- Registry policies under `HKLM` and `HKU\<SID>` (Administrative Templates / Local GPO `Registry.pol`)
+- Windows Firewall (when present in desired state)
+- Logon Hours (SAM)
+- AppLocker Exe via ordinary `SrpV2` registry entries on Pro/Server (`AppIDSvc` + effective policy). Home-edition AppLocker emulation is out of scope.
 
 The lower layer does not schedule, quota, or run interactive product flows. It reconciles whatever desired state the upper layer supplies.
 
 ### Upper layer — Control Plane / Product Logic
 
 Owns **stateful** logic: schedules, quotas, and interactive user flows. It pushes desired state to the lower layer over **explicit contracts**. It never applies Windows policy primitives directly.
+
+### Policy composition (GPO-port model)
+
+Desired state for a machine is composed the same way Group Policy is thought about operationally — not as a raw registry dump from a client:
+
+1. **Catalog** (`policy_definitions`) — named bricks with params; only Emit produces registry/hours fragments.
+2. **Profiles** (blueprints) — ordered compositions of catalog settings; child-specific values use `$CHILD_SID` / `$EXE_SHA256` placeholders.
+3. **Assignment** — which profiles (+ definition-level overrides and `vars`) apply to one machine. Overrides use the same `{definition_id, state, params}` shape as profile settings (never raw registry keys). Builtin profiles are examples; a parent can set any hours/days via a `builtin:logon_hours` override.
+4. **Compiled document** — pure resolver (`assignment + profiles → PolicyDocument`) writes the machine's `policies` record (`source_rev` records assignment and profile versions). Unbound placeholders → `400`, nothing written. Agent downloads only that document via AgentAPI `GET /v1/policy` and never sees profiles.
 
 ## API-First
 
@@ -85,7 +94,7 @@ Raw token secrets appear **only** on `201 Created` models (`CreatedAgentToken`, 
 
 Domain models are plain Go structs (string UUIDs, no `bson` tags, no `ObjectID`). Repository interfaces live in `internal/store`:
 
-`TenantStore`, `UserStore`, `SessionStore`, `TokenStore`, `MachineStore`, `PolicyStore`, `PolicyDefinitionStore`, `ProfileStore`, `JobStore`, `EventStore`, `FactStore`, `UsageStore`, `AuditStore`, plus `Pinger` and a `Store` facade (`EnsureIndexes`, `Close`).
+`TenantStore`, `UserStore`, `SessionStore`, `TokenStore`, `MachineStore`, `PolicyStore`, `AssignmentStore`, `PolicyDefinitionStore`, `ProfileStore`, `JobStore`, `EventStore`, `FactStore`, `UsageStore`, `AuditStore`, plus `Pinger` and a `Store` facade (`EnsureIndexes`, `Close`).
 
 HTTP handlers and product logic talk only to these interfaces. An architecture test (`internal/archtest`) fails CI if any package outside `internal/store/mongo` imports `go.mongodb.org/mongo-driver`. MCP packages additionally fail CI if they import `internal/store` or `mongo-driver`.
 
@@ -94,9 +103,10 @@ Collections / models of note:
 - `users`: `id`, `tenant_id`, `email` (lowercased/trimmed, unique), `password_hash` (argon2id; never in JSON/logs), `created_at`
 - `user_identities`: `id`, `user_id`, `provider`, `subject` (unique on `(provider, subject)`), `created_at`
 - `sessions`: hashed `dj_ses_...` credentials with expiry and revoke timestamp
-- `policies`: one document per `(tenant_id, machine_id)` with monotonic `version`, JSON `document` (`PolicyDocument` schema 1), and `updated_at`. `PolicyStore.Put` uses `expected_version` (0 creates version 1; otherwise the stored version must match or `ErrConflict`) so concurrent writers cannot lose updates. The store keeps the validated JSON as sent; product logic is not part of the document.
+- `policies`: one document per `(tenant_id, machine_id)` with monotonic `version`, JSON `document` (`PolicyDocument` schema 1), optional `source_rev` (assignment version + profile versions used to compile), and `updated_at`. Sole writer is assignment resolve. `PolicyStore.Put` uses `expected_version` (0 creates version 1; otherwise the stored version must match or `ErrConflict`). `policies.version` is bumped only when the compiled document's semantic content changes; re-assigning the same content leaves it unchanged.
+- `assignments`: one document per `(tenant_id, machine_id)` with monotonic `version`, `profile_ids[]`, `overrides[]` (same shape as profile settings), `vars` (`CHILD_SID` / `EXE_SHA256`), and `updated_at`. Assignment version always bumps on write. `ListByProfile` supports fan-out when a referenced builtin profile changes on seed.
 - `policy_definitions`: product-global catalog bricks (no `tenant_id`). Unique on `id`. Seeded at startup with `source=builtin` and `import_rev` (identical rev upsert is a no-op). Auth required to list/get/search; no tenant-scoped write of definitions.
-- `profiles`: product-global blueprints (no `tenant_id`). Unique on `id`. Seeded at startup with `source=builtin` and `import_rev` (identical rev upsert is a no-op). Each profile has `settings[]` of `{definition_id, state, params}` only — no registry `key`. Builtin delete is refused (`ErrConflict`). **Current design is builtin-only** (`source=builtin`); there is no tenant CRUD for profiles.
+- `profiles`: product-global blueprints (no `tenant_id`). Unique on `id`. Seeded at startup with `source=builtin` and `import_rev` (identical rev upsert is a no-op). Each profile has `settings[]` of `{definition_id, state, params}` only — no registry `key`. Builtin delete is refused (`ErrConflict`). **Current design is builtin-only** (`source=builtin`); there is no tenant CRUD for profiles. When seed upserts a changed `import_rev`/`version`, fan-out recompiles machines whose assignment references that profile.
 - `jobs`: one-shot command/script assignments with interpreter `type` (`powershell`/`cmd`), mandatory `expires_at`, optional `timeout_seconds` (1..300), hard 64 KiB caps on `payload`/`stdout`/`stderr`, and status `pending` → `running` → terminal (`succeeded`/`failed`/`canceled`/`timed_out`)
 - `events`: agent telemetry with client `event_id` idempotency key, `ts`, `type`, and opaque JSON `payload`. `EventStore.InsertBatch` skips duplicate `(tenant_id, machine_id, event_id)` idempotently (within and across batches). `EventStore.List` is tenant-scoped, ordered by `ts` ascending then `event_id`, and supports opaque cursor pagination.
 - `facts`: append-only agent samples/markers. Unique `(tenant_id, machine_id, stream_id, seq, idx)` makes batch replays idempotent. Application code never updates or deletes facts — only the TTL index on `ts_server` expires them (`DAD_JOKE_FACTS_RETENTION_DAYS`, default 30; `collMod` reconciles TTL at startup). The **day** of a fact is the calendar date of skew-corrected `ts_server` in the batch's IANA `time_zone`. `FactStore.List` is tenant-scoped, ordered by `ts` ascending then fact `id`, supports opaque cursor pagination, optional exact `kind`, required `[from,to)` on agent `ts`, and omits rows whose `ts_server` is older than retention.
