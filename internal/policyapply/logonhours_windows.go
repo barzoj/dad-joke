@@ -4,8 +4,12 @@ package policyapply
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
-	"unsafe"
+	"os/exec"
+	"strings"
+	"syscall"
+	"time"
 
 	"github.com/barzoj/dad-joke/internal/policy"
 	"github.com/barzoj/dad-joke/internal/winsess"
@@ -13,50 +17,49 @@ import (
 )
 
 var (
-	modNetapi32        = windows.NewLazySystemDLL("netapi32.dll")
-	procNetUserGetInfo = modNetapi32.NewProc("NetUserGetInfo")
-	procNetUserSetInfo = modNetapi32.NewProc("NetUserSetInfo")
-	procNetApiBufferFree = modNetapi32.NewProc("NetApiBufferFree")
-
 	modWtsapi32          = windows.NewLazySystemDLL("wtsapi32.dll")
 	procWTSLogoffSession = modWtsapi32.NewProc("WTSLogoffSession")
 )
 
-const (
-	userInfoLogonHoursLevel = 1020
-	unitsPerWeek            = 168
-	wtsCurrentServer        = 0
-)
-
-type userInfo1020 struct {
-	UnitsPerWeek uint32
-	LogonHours   *byte
-}
+const wtsCurrentServer = 0
 
 func (osHost) GetLogonHours(sid string) ([]byte, error) {
 	name, err := sidToAccountName(sid)
 	if err != nil {
 		return nil, err
 	}
-	var buf unsafe.Pointer
-	r0, _, _ := procNetUserGetInfo.Call(
-		0, // local
-		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(name))),
-		uintptr(userInfoLogonHoursLevel),
-		uintptr(unsafe.Pointer(&buf)),
-	)
-	if r0 != 0 {
-		return nil, fmt.Errorf("NetUserGetInfo(%s): %w", name, windows.Errno(r0))
+	// ADSI LoginHours is the same 21-byte SAM bitfield (spike T-24).
+	script := fmt.Sprintf(`
+$ErrorActionPreference='Stop'
+$u = %s
+$user = [ADSI]('WinNT://./' + $u + ',user')
+$hours = $user.LoginHours.Value
+if ($null -eq $hours) { Write-Output ('HEX=' + ('ff' * 21)); exit 0 }
+$hex = ($hours | ForEach-Object { $_.ToString('x2') }) -join ''
+Write-Output ('HEX=' + $hex)
+`, powershellQuote(name))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := runHiddenPowerShell(ctx, script)
+	if err != nil {
+		return nil, fmt.Errorf("GetLogonHours(%s): %w (%s)", name, err, strings.TrimSpace(out))
 	}
-	defer procNetApiBufferFree.Call(uintptr(buf))
-	info := (*userInfo1020)(buf)
-	if info.LogonHours == nil {
-		return policy.AllAllowedHours(), nil
+	hexStr := ""
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "HEX=") {
+			hexStr = strings.TrimPrefix(line, "HEX=")
+			break
+		}
 	}
-	src := unsafe.Slice(info.LogonHours, policy.LogonHoursBytes)
-	out := make([]byte, policy.LogonHoursBytes)
-	copy(out, src)
-	return out, nil
+	if len(hexStr) != policy.LogonHoursBytes*2 {
+		return nil, fmt.Errorf("GetLogonHours(%s): bad LoginHours hex %q", name, hexStr)
+	}
+	raw, err := hex.DecodeString(hexStr)
+	if err != nil || len(raw) != policy.LogonHoursBytes {
+		return nil, fmt.Errorf("GetLogonHours(%s): decode: %v", name, err)
+	}
+	return raw, nil
 }
 
 func (osHost) SetLogonHours(sid string, hours []byte) error {
@@ -67,24 +70,30 @@ func (osHost) SetLogonHours(sid string, hours []byte) error {
 	if err != nil {
 		return err
 	}
-	// NetUserSetInfo copies the pointed-at bytes before return.
-	mask := append([]byte(nil), hours...)
-	info := userInfo1020{
-		UnitsPerWeek: unitsPerWeek,
-		LogonHours:   &mask[0],
-	}
-	var parmErr uint32
-	r0, _, _ := procNetUserSetInfo.Call(
-		0,
-		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(name))),
-		uintptr(userInfoLogonHoursLevel),
-		uintptr(unsafe.Pointer(&info)),
-		uintptr(unsafe.Pointer(&parmErr)),
-	)
-	if r0 != 0 {
-		return fmt.Errorf("NetUserSetInfo(%s): %w (parm=%d)", name, windows.Errno(r0), parmErr)
+	hexStr := hex.EncodeToString(hours)
+	script := fmt.Sprintf(`
+$ErrorActionPreference='Stop'
+$u = %s
+$hex = %s
+$bytes = for ($i = 0; $i -lt $hex.Length; $i += 2) { [Convert]::ToByte($hex.Substring($i, 2), 16) }
+$user = [ADSI]('WinNT://./' + $u + ',user')
+$user.LoginHours.Value = [byte[]]$bytes
+$user.SetInfo()
+`, powershellQuote(name), powershellQuote(hexStr))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := runHiddenPowerShell(ctx, script)
+	if err != nil {
+		return fmt.Errorf("SetLogonHours(%s): %w (%s)", name, err, strings.TrimSpace(out))
 	}
 	return nil
+}
+
+func runHiddenPowerShell(ctx context.Context, script string) (string, error) {
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script) // #nosec G204
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	return string(out), err
 }
 
 func (osHost) EnumerateSessions(ctx context.Context) ([]HostSession, error) {
