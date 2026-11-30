@@ -67,6 +67,10 @@ type PolicyStore interface {
 	// Put writes a policy. expectedVersion 0 creates version 1; otherwise the
 	// stored version must equal expectedVersion or ErrConflict is returned.
 	Put(ctx context.Context, p *Policy, expectedVersion int32) error
+	// UpdateSourceRev updates source_rev (and updated_at) without bumping version.
+	// Used when a recompile is a semantic no-op but provenance must stay fresh.
+	// Missing policy → ErrNotFound.
+	UpdateSourceRev(ctx context.Context, tenantID, machineID string, rev *PolicySourceRev, at time.Time) error
 }
 
 // AssignmentStore persists per-machine blueprint assignments.
@@ -75,6 +79,8 @@ type AssignmentStore interface {
 	// Put writes an assignment. expectedVersion 0 creates version 1; otherwise
 	// the stored version must equal expectedVersion or ErrConflict.
 	Put(ctx context.Context, a *Assignment, expectedVersion int32) error
+	// ListAll returns every assignment (all tenants). Used by startup reconcile.
+	ListAll(ctx context.Context) ([]Assignment, error)
 	// ListByProfile returns assignments whose profile_ids contain profileID.
 	// Used by fan-out when a referenced profile definition changes on seed.
 	ListByProfile(ctx context.Context, profileID string) ([]Assignment, error)

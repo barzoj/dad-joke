@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 	"time"
 
@@ -20,8 +21,11 @@ import (
 // is asserted via mock.waitApplied (heartbeat applied_policy_version).
 //
 // Off by default (t.Skip) unless DAD_JOKE_E2E_WIN11_PRO=1 and DAD_JOKE_BIN is set.
+// Requires DAD_JOKE_E2E_CONSOLE_USER naming an already Active console standard
+// user (tests never AutoLogon/LogonUser/logoff/kill/restart AppIDSvc).
 //
 //	$env:DAD_JOKE_E2E_WIN11_PRO='1'
+//	$env:DAD_JOKE_E2E_CONSOLE_USER='child'
 //	$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
 //	go test -tags=e2e -timeout 30m ./e2e -run 'TestAssignmentPro_'
 func resolveAssignmentDoc(t *testing.T, profileIDs []string, vars store.AssignmentVars) map[string]any {
@@ -46,14 +50,13 @@ func resolveAssignmentDoc(t *testing.T, profileIDs []string, vars store.Assignme
 }
 
 func TestAssignmentPro_RestrictiveBuiltinApplies(t *testing.T) {
-	win11ProInteractive(t)
+	user, sid, _ := requireActiveConsoleUser(t)
+	_ = user
 	backupLocalGPO(t)
-	sid := consoleUserSID(t)
 	t.Cleanup(func() {
 		_ = os.RemoveAll(filepath.Join(`C:\Windows\System32\GroupPolicyUsers`, sid))
 	})
 
-	// Assignment scenario: builtin:lockdown_ui with CHILD_SID → compiled via policyresolve.
 	doc := resolveAssignmentDoc(t, []string{policyprofile.IDLockdownUI}, store.AssignmentVars{
 		ChildSID: sid,
 	})
@@ -67,9 +70,9 @@ func TestAssignmentPro_RestrictiveBuiltinApplies(t *testing.T) {
 }
 
 func TestAssignmentPro_OpenRemovesRestriction(t *testing.T) {
-	win11ProInteractive(t)
+	user, sid, _ := requireActiveConsoleUser(t)
+	_ = user
 	backupLocalGPO(t)
-	sid := consoleUserSID(t)
 	t.Cleanup(func() {
 		_ = os.RemoveAll(filepath.Join(`C:\Windows\System32\GroupPolicyUsers`, sid))
 	})
@@ -83,7 +86,6 @@ func TestAssignmentPro_OpenRemovesRestriction(t *testing.T) {
 	mock.waitApplied(t, 1, 120*time.Second)
 	waitRegDWORD(t, `Registry::HKEY_USERS\`+sid+`\Software\Microsoft\Windows\CurrentVersion\Policies\System`, "DisableTaskMgr", 1, 120*time.Second)
 
-	// Empty profile_ids assignment → open / no restriction (same as server resolve).
 	open := resolveAssignmentDoc(t, []string{}, store.AssignmentVars{})
 	mock.SetDocument(2, open)
 	mock.waitApplied(t, 2, 120*time.Second)
@@ -99,4 +101,40 @@ func TestAssignmentPro_OpenRemovesRestriction(t *testing.T) {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+}
+
+func TestAssignmentPro_AppLockerBlockThenOpen(t *testing.T) {
+	user, sid, sessionID := requireActiveConsoleUser(t)
+	backupLocalGPO(t)
+	backupAppLocker(t)
+
+	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
+	hash := extractAppLockerHashData(t, denyXML)
+
+	blockDoc := resolveAssignmentDoc(t, []string{policyprofile.IDBlockExe}, store.AssignmentVars{
+		ChildSID:  sid,
+		ExeSHA256: hash,
+	})
+	mock := startMockPolicyAPI(t)
+	mock.SetDocument(1, blockDoc)
+	installPolicyAgent(t, mock)
+	mock.waitApplied(t, 1, 180*time.Second)
+
+	assertConsoleSessionDeniedByAppLocker(t, sessionID, user, probe)
+
+	open := resolveAssignmentDoc(t, []string{}, store.AssignmentVars{})
+	mock.SetDocument(2, open)
+	mock.waitApplied(t, 2, 180*time.Second)
+	assertConsoleSessionMustLaunch(t, sessionID, user, probe, "after open assignment + T-27 AppLocker cache flush")
+}
+
+var appLockerHashDataRE = regexp.MustCompile(`(?i)Data="(0x)?([0-9a-f]{64})"`)
+
+func extractAppLockerHashData(t *testing.T, denyXML string) string {
+	t.Helper()
+	m := appLockerHashDataRE.FindStringSubmatch(denyXML)
+	if m == nil {
+		t.Fatalf("no FileHash Data in deny XML: %q", truncateAL(denyXML, 300))
+	}
+	return m[2] // bare 64 hex; catalog Emit adds 0x
 }

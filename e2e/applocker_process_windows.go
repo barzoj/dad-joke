@@ -716,3 +716,90 @@ func ensureFileExists(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 }
+
+// runAsConsoleSession launches exe in the already-Active console session via
+// WTSQueryUserToken + CreateProcessAsUser (no password, no logoff).
+func runAsConsoleSession(t *testing.T, sessionID uint32, exe string, args []string, wait time.Duration) (exitCode int, err error) {
+	t.Helper()
+	if sessionID == 0 {
+		return -1, fmt.Errorf("console session id is 0")
+	}
+	var token windows.Token
+	if err := windows.WTSQueryUserToken(sessionID, &token); err != nil {
+		return -1, fmt.Errorf("WTSQueryUserToken(%d): %w (run elevated with SeTcbPrivilege / as SYSTEM for console-session launches)", sessionID, err)
+	}
+	defer token.Close()
+
+	var primary windows.Token
+	if err := windows.DuplicateTokenEx(token, windows.MAXIMUM_ALLOWED, nil, windows.SecurityImpersonation, windows.TokenPrimary, &primary); err != nil {
+		return -1, fmt.Errorf("DuplicateTokenEx: %w", err)
+	}
+	defer primary.Close()
+
+	appName, cmdPtr, err := buildCmdline(exe, args)
+	if err != nil {
+		return -1, err
+	}
+	var si windows.StartupInfo
+	si.Cb = uint32(unsafe.Sizeof(si))
+	var pi windows.ProcessInformation
+	if err := windows.CreateProcessAsUser(
+		primary,
+		appName,
+		cmdPtr,
+		nil,
+		nil,
+		false,
+		createProcessFlags,
+		nil,
+		nil,
+		&si,
+		&pi,
+	); err != nil {
+		return -1, err
+	}
+	code, waitErr := waitProcessExit(&pi, wait)
+	if waitErr != nil {
+		return code, waitErr
+	}
+	return code, exitCodeAsLaunchError(code)
+}
+
+func assertConsoleSessionDeniedByAppLocker(t *testing.T, sessionID uint32, user, exe string) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	var code int
+	var err error
+	for {
+		code, err = runAsConsoleSession(t, sessionID, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
+		if isAppLockerCreateDenied(err) {
+			t.Logf("console user %s CreateProcess blocked by AppLocker as required: %v", user, err)
+			return
+		}
+		if err == nil {
+			if time.Now().After(deadline) {
+				t.Fatalf("console user %s launch must be blocked by AppLocker/group policy (1260); got exit=0", user)
+			}
+			time.Sleep(250 * time.Millisecond)
+			continue
+		}
+		t.Fatalf("console user %s launch must be blocked by AppLocker/group policy (1260); got exit=%d err=%v", user, code, err)
+	}
+}
+
+func assertConsoleSessionMustLaunch(t *testing.T, sessionID uint32, user, exe, when string) {
+	t.Helper()
+	deadline := time.Now().Add(90 * time.Second)
+	var code int
+	var err error
+	for {
+		code, err = runAsConsoleSession(t, sessionID, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s, console user %s must launch (create+exit=0): exit=%d err=%v", when, user, code, err)
+		}
+		time.Sleep(2 * time.Second)
+	}
+}

@@ -484,6 +484,35 @@ func (p policyStore) Put(_ context.Context, pol *store.Policy, expectedVersion i
 	return nil
 }
 
+func (p policyStore) UpdateSourceRev(_ context.Context, tenantID, machineID string, rev *store.PolicySourceRev, at time.Time) error {
+	p.s.mu.Lock()
+	defer p.s.mu.Unlock()
+	key := machineKey(tenantID, machineID)
+	cur, ok := p.s.policies[key]
+	if !ok {
+		return store.ErrNotFound
+	}
+	cp := clonePolicyValue(cur)
+	if rev != nil {
+		r := *rev
+		if rev.ProfileVersions != nil {
+			r.ProfileVersions = make(map[string]int32, len(rev.ProfileVersions))
+			for k, v := range rev.ProfileVersions {
+				r.ProfileVersions[k] = v
+			}
+		}
+		cp.SourceRev = &r
+	} else {
+		cp.SourceRev = nil
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	cp.UpdatedAt = at.UTC()
+	p.s.policies[key] = cp
+	return nil
+}
+
 func clonePolicyValue(pol store.Policy) store.Policy {
 	cp := pol
 	if pol.Document != nil {
@@ -546,6 +575,22 @@ func (a assignmentStore) Put(_ context.Context, as *store.Assignment, expectedVe
 	a.s.assignments[key] = cp
 	*as = cp
 	return nil
+}
+
+func (a assignmentStore) ListAll(_ context.Context) ([]store.Assignment, error) {
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
+	out := make([]store.Assignment, 0, len(a.s.assignments))
+	for _, as := range a.s.assignments {
+		out = append(out, *cloneAssignment(as))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TenantID != out[j].TenantID {
+			return out[i].TenantID < out[j].TenantID
+		}
+		return out[i].MachineID < out[j].MachineID
+	})
+	return out, nil
 }
 
 func (a assignmentStore) ListByProfile(_ context.Context, profileID string) ([]store.Assignment, error) {

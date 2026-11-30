@@ -90,6 +90,12 @@ func (c *ControlAPI) PutMachineAssignment(ctx context.Context, req controlapi.Pu
 }
 
 func mapAssignPutErr(err error) controlapi.PutMachineAssignmentResponseObject {
+	// Client 409 is only for a stale assignment expected_version.
+	// Internal policy version conflicts are retried inside policyassign and
+	// never surface here as 409; persistent policy failure is 5xx (ErrPolicyWrite).
+	if errors.Is(err, policyassign.ErrPolicyWrite) {
+		return controlapi.PutMachineAssignment500JSONResponse{Code: "internal_error", Message: "policy write failed after assignment", RequestId: uuid.NewString()}
+	}
 	if errors.Is(err, store.ErrConflict) {
 		return controlapi.PutMachineAssignment409JSONResponse{Code: "conflict", Message: "expected_version mismatch", RequestId: uuid.NewString()}
 	}

@@ -2,7 +2,10 @@ package policyassign_test
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -83,7 +86,6 @@ func TestPut_BumpsAssignmentAlways_PolicyOnlyWhenChanged(t *testing.T) {
 		t.Fatalf("first: assign=%d pol=%d written=%v", r1.Assignment.Version, r1.Policy.Version, r1.PolicyWritten)
 	}
 
-	// Same semantic content again: assignment bumps, policy does not.
 	r2, err := svc.Put(context.Background(), policyassign.PutInput{
 		TenantID: tenant, MachineID: machine, ExpectedVersion: 1,
 		ProfileIDs: []string{policyprofile.IDBlockExe},
@@ -98,8 +100,17 @@ func TestPut_BumpsAssignmentAlways_PolicyOnlyWhenChanged(t *testing.T) {
 	if r2.Policy.Version != 1 || r2.PolicyWritten {
 		t.Fatalf("policy should stay at 1; ver=%d written=%v", r2.Policy.Version, r2.PolicyWritten)
 	}
+	if r2.Policy.SourceRev == nil || r2.Policy.SourceRev.AssignmentVersion != 2 {
+		t.Fatalf("source_rev must refresh to assignment 2 on semantic no-op: %+v", r2.Policy.SourceRev)
+	}
+	stored, err := st.Policies().Get(context.Background(), tenant, machine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Version != 1 || stored.SourceRev == nil || stored.SourceRev.AssignmentVersion != 2 {
+		t.Fatalf("stored policy ver=%d source_rev=%+v", stored.Version, stored.SourceRev)
+	}
 
-	// Different content: both bump.
 	r3, err := svc.Put(context.Background(), policyassign.PutInput{
 		TenantID: tenant, MachineID: machine, ExpectedVersion: 2,
 		ProfileIDs: []string{policyprofile.IDSchoolHours},
@@ -138,17 +149,12 @@ func TestFanOut_OnlyReferencingMachines(t *testing.T) {
 	p1, _ := st.Policies().Get(context.Background(), tenant, m1)
 	p2, _ := st.Policies().Get(context.Background(), tenant, m2)
 
-	// Simulate seed change of block_exe: bump stored profile version.
 	prof, err := st.Profiles().Get(context.Background(), policyprofile.IDBlockExe)
 	if err != nil {
 		t.Fatal(err)
 	}
 	prof.Version = prof.Version + 1
 	prof.ImportRev = prof.ImportRev + 1
-	// Change a setting description-equivalent: alter params slightly by re-upserting
-	// with a different sha placeholder still valid — force document change via override path.
-	// Actually fan-out re-resolves; same params → same document → no policy bump.
-	// Force content change: update builtin params' mode to audit via store.
 	prof.Settings[0].Params["mode"] = "audit"
 	if err := st.Profiles().Upsert(context.Background(), prof); err != nil {
 		t.Fatal(err)
@@ -169,7 +175,137 @@ func TestFanOut_OnlyReferencingMachines(t *testing.T) {
 	if p2b.Version != p2.Version {
 		t.Fatalf("m2 unrelated bumped: %d → %d", p2.Version, p2b.Version)
 	}
-	_ = json.RawMessage(nil) // keep encoding/json import used if needed
+}
+
+func TestReconcileAll_ContinuesOnMachineError_AndRepairsStuck(t *testing.T) {
+	t.Parallel()
+	base := memory.New()
+	seed(t, base)
+	mOK := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	mBad := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+	// Simulate crash between assignment write and policy fan-out: assignments
+	// exist, policies do not.
+	for _, mid := range []string{mOK, mBad} {
+		as := &store.Assignment{
+			TenantID: tenant, MachineID: mid, Version: 1,
+			ProfileIDs: []string{policyprofile.IDSchoolHours},
+			Vars:       store.AssignmentVars{ChildSID: childSID},
+			UpdatedAt:  time.Now().UTC(),
+		}
+		if err := base.Assignments().Put(context.Background(), as, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	failing := &failMachinePolicyStore{
+		Store:   base,
+		failFor: map[string]bool{mBad: true},
+	}
+	var logs []string
+	svc := &policyassign.Service{
+		Store: failing,
+		Log: func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		},
+	}
+	n, err := svc.ReconcileAll(context.Background())
+	if err == nil {
+		t.Fatal("want aggregated error")
+	}
+	if !strings.Contains(err.Error(), mBad) {
+		t.Fatalf("aggregated err missing bad machine: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("wrote %d want 1 (ok machine)", n)
+	}
+	if _, err := base.Policies().Get(context.Background(), tenant, mOK); err != nil {
+		t.Fatalf("ok machine not recompiled: %v", err)
+	}
+	if _, err := base.Policies().Get(context.Background(), tenant, mBad); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("bad machine should still lack policy: %v", err)
+	}
+	for _, line := range logs {
+		if strings.Contains(strings.ToLower(line), exeHash) {
+			t.Fatalf("log leaked hash: %q", line)
+		}
+	}
+
+	// Second reconcile after clearing the failure: stuck machine converges.
+	failing.failFor = map[string]bool{}
+	n2, err := svc.ReconcileAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n2 != 1 {
+		t.Fatalf("second reconcile wrote %d want 1", n2)
+	}
+	if _, err := base.Policies().Get(context.Background(), tenant, mBad); err != nil {
+		t.Fatalf("stuck machine not repaired: %v", err)
+	}
+}
+
+func TestPut_PolicyVersionConflictRetried(t *testing.T) {
+	t.Parallel()
+	base := memory.New()
+	seed(t, base)
+	st := &conflictOncePolicyStore{Store: base, remaining: 1}
+	svc := &policyassign.Service{Store: st}
+
+	res, err := svc.Put(context.Background(), policyassign.PutInput{
+		TenantID: tenant, MachineID: machine, ExpectedVersion: 0,
+		ProfileIDs: []string{policyprofile.IDSchoolHours},
+		Vars:       store.AssignmentVars{ChildSID: childSID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Policy.Version != 1 || !res.PolicyWritten {
+		t.Fatalf("want policy v1 written; got ver=%d written=%v", res.Policy.Version, res.PolicyWritten)
+	}
+	if st.puts < 2 {
+		t.Fatalf("expected retry puts >=2, got %d", st.puts)
+	}
+}
+
+func TestPut_PersistentPolicyFailureGivesErrPolicyWrite_ReconcileConverges(t *testing.T) {
+	t.Parallel()
+	base := memory.New()
+	seed(t, base)
+	st := &failMachinePolicyStore{
+		Store:   base,
+		failFor: map[string]bool{machine: true},
+	}
+	svc := &policyassign.Service{Store: st}
+
+	_, err := svc.Put(context.Background(), policyassign.PutInput{
+		TenantID: tenant, MachineID: machine, ExpectedVersion: 0,
+		ProfileIDs: []string{policyprofile.IDSchoolHours},
+		Vars:       store.AssignmentVars{ChildSID: childSID},
+	})
+	if !errors.Is(err, policyassign.ErrPolicyWrite) {
+		t.Fatalf("want ErrPolicyWrite, got %v", err)
+	}
+	as, err := base.Assignments().Get(context.Background(), tenant, machine)
+	if err != nil || as.Version != 1 {
+		t.Fatalf("assignment must be written: %v %+v", err, as)
+	}
+	if _, err := base.Policies().Get(context.Background(), tenant, machine); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("policy must be absent: %v", err)
+	}
+
+	st.failFor = map[string]bool{}
+	n, err := (&policyassign.Service{Store: st}).ReconcileAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("reconcile wrote %d", n)
+	}
+	pol, err := base.Policies().Get(context.Background(), tenant, machine)
+	if err != nil || pol.Version != 1 {
+		t.Fatalf("converged policy: %v %+v", err, pol)
+	}
 }
 
 type writeSpy struct {
@@ -199,4 +335,69 @@ type spyPolicy struct {
 func (s spyPolicy) Put(ctx context.Context, p *store.Policy, expectedVersion int32) error {
 	s.w.policyPuts++
 	return s.PolicyStore.Put(ctx, p, expectedVersion)
+}
+
+type failMachinePolicyStore struct {
+	store.Store
+	failFor map[string]bool
+}
+
+func (f *failMachinePolicyStore) Policies() store.PolicyStore {
+	return failPolicies{inner: f.Store.Policies(), parent: f}
+}
+
+type failPolicies struct {
+	inner  store.PolicyStore
+	parent *failMachinePolicyStore
+}
+
+func (p failPolicies) Get(ctx context.Context, tenantID, machineID string) (*store.Policy, error) {
+	return p.inner.Get(ctx, tenantID, machineID)
+}
+
+func (p failPolicies) Put(ctx context.Context, pol *store.Policy, expectedVersion int32) error {
+	if p.parent.failFor[pol.MachineID] {
+		return errors.New("simulated policy write failure")
+	}
+	return p.inner.Put(ctx, pol, expectedVersion)
+}
+
+func (p failPolicies) UpdateSourceRev(ctx context.Context, tenantID, machineID string, rev *store.PolicySourceRev, at time.Time) error {
+	if p.parent.failFor[machineID] {
+		return errors.New("simulated policy write failure")
+	}
+	return p.inner.UpdateSourceRev(ctx, tenantID, machineID, rev, at)
+}
+
+type conflictOncePolicyStore struct {
+	store.Store
+	remaining int32
+	puts      int32
+}
+
+func (c *conflictOncePolicyStore) Policies() store.PolicyStore {
+	return conflictOncePolicies{parent: c, inner: c.Store.Policies()}
+}
+
+type conflictOncePolicies struct {
+	parent *conflictOncePolicyStore
+	inner  store.PolicyStore
+}
+
+func (p conflictOncePolicies) Get(ctx context.Context, tenantID, machineID string) (*store.Policy, error) {
+	return p.inner.Get(ctx, tenantID, machineID)
+}
+
+func (p conflictOncePolicies) Put(ctx context.Context, pol *store.Policy, expectedVersion int32) error {
+	atomic.AddInt32(&p.parent.puts, 1)
+	if atomic.AddInt32(&p.parent.remaining, -1) >= 0 {
+		return store.ErrConflict
+	}
+	// After simulated conflict, expectedVersion from retry is still 0 (no row),
+	// so a normal Put succeeds.
+	return p.inner.Put(ctx, pol, expectedVersion)
+}
+
+func (p conflictOncePolicies) UpdateSourceRev(ctx context.Context, tenantID, machineID string, rev *store.PolicySourceRev, at time.Time) error {
+	return p.inner.UpdateSourceRev(ctx, tenantID, machineID, rev, at)
 }

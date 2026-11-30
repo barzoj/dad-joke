@@ -50,9 +50,10 @@ type Result struct {
 
 // Resolve compiles assignment + profiles into a PolicyDocument.
 // Order: settings from profile_ids (in order), then overrides.
-// Later overrides always win. Two profile settings that claim the same
-// slot with different content → conflict. Identical content merges.
-// Unbound placeholders, unknown definitions, privileged SIDs → error.
+// Later overrides always win. A conflict is the same (side, sid, key, value)
+// slot with a different payload; identical payloads (e.g. the shared
+// AppLocker allow baseline) merge. Unbound placeholders, unknown
+// definitions, privileged SIDs → error.
 func Resolve(in Input) (*Result, error) {
 	vars, err := validateVars(in.Vars)
 	if err != nil {
@@ -209,22 +210,14 @@ func asPolicyErr(err error, target **policy.Error) bool {
 	return false
 }
 
+// rejectRawKey rejects a registry key smuggled via params.key. The typed
+// ProfileSetting has no key field, so only params are checked.
 func rejectRawKey(s store.ProfileSetting, src string) error {
-	raw, err := json.Marshal(s)
-	if err != nil {
-		return fail(src, "encode failed")
+	if s.Params == nil {
+		return nil
 	}
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return fail(src, "decode failed")
-	}
-	if _, ok := m["key"]; ok {
-		return fail(src+".key", "raw registry key is not allowed")
-	}
-	if params, ok := m["params"].(map[string]any); ok {
-		if _, ok := params["key"]; ok {
-			return fail(src+".params.key", "raw registry key is not allowed")
-		}
+	if _, ok := s.Params["key"]; ok {
+		return fail(src+".params.key", "raw registry key is not allowed")
 	}
 	return nil
 }

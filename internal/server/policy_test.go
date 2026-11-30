@@ -651,6 +651,10 @@ func (p putCountAssignments) ListByProfile(ctx context.Context, profileID string
 	return p.inner.ListByProfile(ctx, profileID)
 }
 
+func (p putCountAssignments) ListAll(ctx context.Context) ([]store.Assignment, error) {
+	return p.inner.ListAll(ctx)
+}
+
 type putCountPolicies struct {
 	inner store.PolicyStore
 	puts  *atomic.Int32
@@ -663,6 +667,10 @@ func (p putCountPolicies) Get(ctx context.Context, tenantID, machineID string) (
 func (p putCountPolicies) Put(ctx context.Context, pol *store.Policy, expectedVersion int32) error {
 	p.puts.Add(1)
 	return p.inner.Put(ctx, pol, expectedVersion)
+}
+
+func (p putCountPolicies) UpdateSourceRev(ctx context.Context, tenantID, machineID string, rev *store.PolicySourceRev, at time.Time) error {
+	return p.inner.UpdateSourceRev(ctx, tenantID, machineID, rev, at)
 }
 
 func TestAssignment_ZeroCreatesVersion1(t *testing.T) {
@@ -882,4 +890,140 @@ func asSlice(v any) []any {
 func asMap(v any) map[string]any {
 	m, _ := v.(map[string]any)
 	return m
+}
+
+func TestAssignment_BlockExeExactAppLockerRoundTrip(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	seedCatalogAndProfiles(t, st)
+	_, pat := seedTenantPAT(t, st, "asg-al-"+uuid.NewString()[:8])
+	base := startTestServer(t, st, server.Config{})
+	agentTok := createAgentToken(t, base, pat)
+	machineID := uuid.NewString()
+
+	code, body := putAssignment(t, base, pat, machineID, map[string]any{
+		"expected_version": 0,
+		"profile_ids":      []string{policyprofile.IDBlockExe},
+		"vars": map[string]any{
+			"CHILD_SID":  testChildSID,
+			"EXE_SHA256": testExeSHA,
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("assign: %d %s", code, body)
+	}
+	_, _, assignDoc, _ := decodeAssignBody(t, body)
+	assertExactBlockExeDoc(t, assignDoc, testChildSID, testExeSHA)
+
+	code, body = getAgentPolicy(t, base, agentTok, machineID)
+	if code != http.StatusOK {
+		t.Fatalf("agent get: %d %s", code, body)
+	}
+	_, agentDoc := decodePolicyBody(t, body)
+	assertExactBlockExeDoc(t, agentDoc, testChildSID, testExeSHA)
+}
+
+func TestAssignment_ConflictLeavesVersionsUnchanged(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	seedCatalogAndProfiles(t, st)
+	tenantID, pat := seedTenantPAT(t, st, "asg-cf-"+uuid.NewString()[:8])
+	base := startTestServer(t, st, server.Config{})
+	machineID := uuid.NewString()
+
+	code, body := putAssignment(t, base, pat, machineID, emptyAssign(0))
+	if code != http.StatusOK {
+		t.Fatalf("seed: %d %s", code, body)
+	}
+
+	seedConflictingProfiles(t, st)
+	code, body = putAssignment(t, base, pat, machineID, map[string]any{
+		"expected_version": 1,
+		"profile_ids":      []string{"test:conflict_a", "test:conflict_b"},
+		"vars":             map[string]any{"CHILD_SID": testChildSID},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("conflict: %d %s", code, body)
+	}
+	if !strings.Contains(strings.ToLower(string(body)), "conflict") {
+		t.Fatalf("body should mention conflict: %s", body)
+	}
+	as, err := st.Assignments().Get(context.Background(), tenantID, machineID)
+	if err != nil || as.Version != 1 {
+		t.Fatalf("assignment version changed: %v %+v", err, as)
+	}
+	pol, err := st.Policies().Get(context.Background(), tenantID, machineID)
+	if err != nil || pol.Version != 1 {
+		t.Fatalf("policy version changed: %v %+v", err, pol)
+	}
+}
+
+func seedConflictingProfiles(t *testing.T, st store.Store) {
+	t.Helper()
+	for _, p := range []store.Profile{
+		{
+			ID: "test:conflict_a", Source: store.ProfileSourceBuiltin, Name: "A", Version: 1, ImportRev: 1,
+			Settings: []store.ProfileSetting{{
+				DefinitionID: policycatalog.IDDisableTaskMgr,
+				State:        store.ProfileSettingEnabled,
+				Params:       map[string]any{"sid": "$CHILD_SID"},
+			}},
+		},
+		{
+			ID: "test:conflict_b", Source: store.ProfileSourceBuiltin, Name: "B", Version: 1, ImportRev: 1,
+			Settings: []store.ProfileSetting{{
+				DefinitionID: policycatalog.IDDisableTaskMgr,
+				State:        store.ProfileSettingDisabled,
+				Params:       map[string]any{"sid": "$CHILD_SID"},
+			}},
+		},
+	} {
+		cp := p
+		if err := st.Profiles().Upsert(context.Background(), &cp); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func assertExactBlockExeDoc(t *testing.T, doc map[string]any, sid, hash string) {
+	t.Helper()
+	wantRaw, err := policycatalog.Emit(policycatalog.IDAppLockerBlockExe, map[string]any{
+		"sid": sid, "mode": "enforce", "sha256": hash,
+	})
+	if err != nil {
+		t.Fatalf("Emit: %v", err)
+	}
+	var wantDoc map[string]any
+	if err := json.Unmarshal(wantRaw, &wantDoc); err != nil {
+		t.Fatal(err)
+	}
+	wantByKey := map[string]map[string]any{}
+	for _, e := range asSlice(wantDoc["machine"]) {
+		m := asMap(e)
+		wantByKey[m["key"].(string)] = m
+	}
+	gotByKey := map[string]map[string]any{}
+	for _, e := range asSlice(doc["machine"]) {
+		m := asMap(e)
+		gotByKey[m["key"].(string)] = m
+	}
+	if len(wantByKey) != len(gotByKey) {
+		t.Fatalf("machine entries got=%d want=%d", len(gotByKey), len(wantByKey))
+	}
+	for k, want := range wantByKey {
+		got, ok := gotByKey[k]
+		if !ok {
+			t.Fatalf("missing key %q", k)
+		}
+		for _, field := range []string{"key", "value", "type", "data", "op"} {
+			wb, _ := json.Marshal(want[field])
+			gb, _ := json.Marshal(got[field])
+			if string(wb) != string(gb) {
+				t.Fatalf("key %q field %s:\n got=%s\nwant=%s", k, field, gb, wb)
+			}
+		}
+	}
+	if users := asMap(doc["users"]); len(users) != 0 {
+		t.Fatalf("users must be empty, got %#v", users)
+	}
 }

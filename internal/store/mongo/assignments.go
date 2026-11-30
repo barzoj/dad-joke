@@ -71,6 +71,34 @@ func (a assignmentStore) Put(ctx context.Context, as *store.Assignment, expected
 	return nil
 }
 
+func (a assignmentStore) ListAll(ctx context.Context) ([]store.Assignment, error) {
+	cur, err := a.s.coll(collAssignments).Find(ctx, bson.D{},
+		options.Find().SetSort(bson.D{
+			{Key: "tenant_id", Value: 1},
+			{Key: "machine_id", Value: 1},
+		}),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = cur.Close(ctx) }()
+	var out []store.Assignment
+	for cur.Next(ctx) {
+		var d assignmentDoc
+		if err := cur.Decode(&d); err != nil {
+			return nil, err
+		}
+		out = append(out, *assignmentFromDoc(d))
+	}
+	if err := cur.Err(); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []store.Assignment{}
+	}
+	return out, nil
+}
+
 func (a assignmentStore) ListByProfile(ctx context.Context, profileID string) ([]store.Assignment, error) {
 	cur, err := a.s.coll(collAssignments).Find(ctx,
 		bson.D{{Key: "profile_ids", Value: profileID}},

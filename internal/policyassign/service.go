@@ -5,11 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"strings"
 	"time"
 
 	"github.com/barzoj/dad-joke/internal/policyresolve"
 	"github.com/barzoj/dad-joke/internal/store"
 )
+
+// ErrPolicyWrite means the assignment was persisted but the derived policy
+// document could not be written after bounded retries. Maps to HTTP 5xx;
+// startup ReconcileAll repairs drift. Never surfaces as a client 409.
+var ErrPolicyWrite = errors.New("policyassign: policy write failed after assignment")
+
+const policyWriteMaxAttempts = 5
 
 // StoreWriter is the subset of store used by Assign (narrow for preview tests).
 type StoreWriter interface {
@@ -19,10 +28,15 @@ type StoreWriter interface {
 	Machines() store.MachineStore
 }
 
-// Service compiles and persists assignments.
+// Service compiles and persists assignments. policies is a derived document:
+// the assignment is the source of truth; the compiled policy is always
+// recomputable and writing it is idempotent (write only on semantic change).
 type Service struct {
 	Store StoreWriter
 	Now   func() time.Time
+	// Log receives fan-out / reconcile per-machine failures without secrets.
+	// When nil, log.Printf is used.
+	Log func(format string, args ...any)
 }
 
 func (s *Service) now() time.Time {
@@ -30,6 +44,14 @@ func (s *Service) now() time.Time {
 		return s.Now().UTC()
 	}
 	return time.Now().UTC()
+}
+
+func (s *Service) logf(format string, args ...any) {
+	if s != nil && s.Log != nil {
+		s.Log(format, args...)
+		return
+	}
+	log.Printf(format, args...)
 }
 
 // PutInput is one assign / preview call.
@@ -52,7 +74,12 @@ type PutResult struct {
 	PolicyWritten bool
 }
 
-// Put validates, resolves, and optionally persists.
+// Put validates and resolves before any write so every resolve/validation
+// failure (client 400) leaves the store untouched. The only client-facing
+// 409 is a stale assignment expected_version. The derived policy write uses
+// the current policy version with a short bounded retry on internal version
+// conflict; persistent policy failure after the assignment is written returns
+// ErrPolicyWrite (5xx). Startup ReconcileAll repairs that drift.
 func (s *Service) Put(ctx context.Context, in PutInput) (*PutResult, error) {
 	if s == nil || s.Store == nil {
 		return nil, fmt.Errorf("policyassign: store is required")
@@ -127,11 +154,46 @@ func (s *Service) Put(ctx context.Context, in PutInput) (*PutResult, error) {
 		return nil, err
 	}
 
-	pol, written, err := s.writePolicyIfChanged(ctx, in.TenantID, in.MachineID, resolved.Document, sourceRev)
+	pol, written, err := s.writePolicyWithRetry(ctx, in.TenantID, in.MachineID, in.ProfileIDs, in.Overrides, in.Vars, sourceRev)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrPolicyWrite, err)
 	}
 	return &PutResult{Assignment: assign, Policy: *pol, PolicyWritten: written}, nil
+}
+
+func (s *Service) writePolicyWithRetry(ctx context.Context, tenantID, machineID string, profileIDs []string, overrides []store.ProfileSetting, vars store.AssignmentVars, rev *store.PolicySourceRev) (*store.Policy, bool, error) {
+	var last error
+	for attempt := 0; attempt < policyWriteMaxAttempts; attempt++ {
+		profiles, err := s.loadProfiles(ctx, profileIDs)
+		if err != nil {
+			return nil, false, err
+		}
+		resolved, err := policyresolve.Resolve(policyresolve.Input{
+			ProfileIDs: profileIDs,
+			Overrides:  overrides,
+			Vars:       vars,
+			Profiles:   profiles,
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		if rev != nil {
+			rev = &store.PolicySourceRev{
+				AssignmentVersion: rev.AssignmentVersion,
+				ProfileVersions:   resolved.ProfileVersions,
+			}
+		}
+		pol, written, err := s.writePolicyIfChanged(ctx, tenantID, machineID, resolved.Document, rev)
+		if err == nil {
+			return pol, written, nil
+		}
+		last = err
+		if !errors.Is(err, store.ErrConflict) {
+			return nil, false, err
+		}
+		// Internal policy version conflict: re-read, re-resolve, retry.
+	}
+	return nil, false, last
 }
 
 func (s *Service) writePolicyIfChanged(ctx context.Context, tenantID, machineID string, doc json.RawMessage, rev *store.PolicySourceRev) (*store.Policy, bool, error) {
@@ -140,10 +202,13 @@ func (s *Service) writePolicyIfChanged(ctx context.Context, tenantID, machineID 
 		return nil, false, err
 	}
 	if err == nil && policyresolve.DocumentsEqual(cur.Document, doc) {
-		// Content unchanged: refresh source_rev in-place without bumping version
-		// by rewriting with expected=current (Put always bumps). So we skip write.
-		// Keep existing policy version; still sync desired if needed.
+		// Semantic no-op: refresh source_rev without bumping policies.version.
+		if err := s.Store.Policies().UpdateSourceRev(ctx, tenantID, machineID, rev, s.now()); err != nil {
+			return nil, false, err
+		}
 		cp := *cur
+		cp.SourceRev = cloneSourceRev(rev)
+		cp.UpdatedAt = s.now()
 		return &cp, false, nil
 	}
 	expected := int32(0)
@@ -212,8 +277,22 @@ func cloneParams(params map[string]any) map[string]any {
 	return out
 }
 
+func cloneSourceRev(rev *store.PolicySourceRev) *store.PolicySourceRev {
+	if rev == nil {
+		return nil
+	}
+	out := &store.PolicySourceRev{AssignmentVersion: rev.AssignmentVersion}
+	if rev.ProfileVersions != nil {
+		out.ProfileVersions = make(map[string]int32, len(rev.ProfileVersions))
+		for k, v := range rev.ProfileVersions {
+			out.ProfileVersions[k] = v
+		}
+	}
+	return out
+}
+
 // FanOut recompiles every assignment that references profileID.
-// Pure selection via policyresolve.SelectReferencing; store I/O only here.
+// Continues on per-machine errors; returns an aggregated error.
 func (s *Service) FanOut(ctx context.Context, profileID string) (int, error) {
 	if s == nil || s.Store == nil {
 		return 0, fmt.Errorf("policyassign: store is required")
@@ -223,30 +302,88 @@ func (s *Service) FanOut(ctx context.Context, profileID string) (int, error) {
 		return 0, err
 	}
 	selected := policyresolve.SelectReferencing(all, profileID)
+	return s.recompileMany(ctx, selected)
+}
+
+// ReconcileAll recompiles every stored assignment (startup durability).
+// Idempotent: writes the derived policy only when the compiled document
+// changed (or refreshes source_rev on a semantic no-op). Continues on
+// per-machine errors, logs them without secrets, and returns an aggregated error.
+func (s *Service) ReconcileAll(ctx context.Context) (int, error) {
+	if s == nil || s.Store == nil {
+		return 0, fmt.Errorf("policyassign: store is required")
+	}
+	all, err := s.Store.Assignments().ListAll(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return s.recompileMany(ctx, all)
+}
+
+func (s *Service) recompileMany(ctx context.Context, assignments []store.Assignment) (int, error) {
 	n := 0
-	for _, a := range selected {
-		profiles, err := s.loadProfiles(ctx, a.ProfileIDs)
+	var errs []string
+	for _, a := range assignments {
+		written, err := s.recompileOne(ctx, a)
 		if err != nil {
-			return n, err
+			s.logf("policyassign: recompile tenant=%s machine=%s: %v", a.TenantID, a.MachineID, sanitizeErr(err))
+			errs = append(errs, fmt.Sprintf("%s/%s: %v", a.TenantID, a.MachineID, sanitizeErr(err)))
+			continue
 		}
-		resolved, err := policyresolve.Resolve(policyresolve.Input{
-			ProfileIDs: a.ProfileIDs,
-			Overrides:  a.Overrides,
-			Vars:       a.Vars,
-			Profiles:   profiles,
-		})
-		if err != nil {
-			return n, err
-		}
-		rev := &store.PolicySourceRev{
-			AssignmentVersion: a.Version,
-			ProfileVersions:   resolved.ProfileVersions,
-		}
-		if _, written, err := s.writePolicyIfChanged(ctx, a.TenantID, a.MachineID, resolved.Document, rev); err != nil {
-			return n, err
-		} else if written {
+		if written {
 			n++
 		}
 	}
+	if len(errs) > 0 {
+		return n, fmt.Errorf("policyassign: recompile failed for %d machine(s): %s", len(errs), strings.Join(errs, "; "))
+	}
 	return n, nil
+}
+
+func (s *Service) recompileOne(ctx context.Context, a store.Assignment) (bool, error) {
+	profiles, err := s.loadProfiles(ctx, a.ProfileIDs)
+	if err != nil {
+		return false, err
+	}
+	resolved, err := policyresolve.Resolve(policyresolve.Input{
+		ProfileIDs: a.ProfileIDs,
+		Overrides:  a.Overrides,
+		Vars:       a.Vars,
+		Profiles:   profiles,
+	})
+	if err != nil {
+		return false, err
+	}
+	rev := &store.PolicySourceRev{
+		AssignmentVersion: a.Version,
+		ProfileVersions:   resolved.ProfileVersions,
+	}
+	_, written, err := s.writePolicyIfChanged(ctx, a.TenantID, a.MachineID, resolved.Document, rev)
+	return written, err
+}
+
+// sanitizeErr strips hex-like blobs that could be EXE_SHA256 / secrets from logs.
+func sanitizeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	// Drop long hex runs (hashes) and SID-looking material is OK to keep for ops.
+	const hexRun = "0123456789abcdefABCDEF"
+	var b strings.Builder
+	run := 0
+	for _, r := range msg {
+		if strings.ContainsRune(hexRun, r) {
+			run++
+			if run <= 8 {
+				b.WriteRune(r)
+			} else if run == 9 {
+				b.WriteString("…")
+			}
+			continue
+		}
+		run = 0
+		b.WriteRune(r)
+	}
+	return errors.New(b.String())
 }

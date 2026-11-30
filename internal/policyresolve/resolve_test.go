@@ -3,6 +3,8 @@ package policyresolve_test
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"sort"
 	"strings"
 	"testing"
 
@@ -50,38 +52,14 @@ func TestResolve_Table(t *testing.T) {
 			},
 		},
 		{
-			name: "block_exe emits SrpV2 deny + baseline for SID only",
+			name: "block_exe emits exact SrpV2 deny + allow baseline for SID only",
 			in: policyresolve.Input{
 				ProfileIDs: []string{policyprofile.IDBlockExe},
 				Vars:       store.AssignmentVars{ChildSID: childSID, ExeSHA256: exeHash},
 				Profiles:   profiles,
 			},
 			check: func(t *testing.T, r *policyresolve.Result) {
-				var doc map[string]any
-				if err := json.Unmarshal(r.Document, &doc); err != nil {
-					t.Fatal(err)
-				}
-				machine := asSlice(doc["machine"])
-				if len(machine) < 2 {
-					t.Fatalf("machine entries=%d want >=2", len(machine))
-				}
-				foundDeny := false
-				for _, e := range machine {
-					m := asMap(e)
-					data, _ := m["data"].(string)
-					if strings.Contains(data, "Action=\"Deny\"") && strings.Contains(data, childSID) {
-						foundDeny = true
-					}
-					if strings.Contains(data, "Action=\"Deny\"") && strings.Contains(data, "S-1-5-21-9-9-9-1001") {
-						t.Fatal("deny must not target other users")
-					}
-				}
-				if !foundDeny {
-					t.Fatal("expected deny rule for child SID")
-				}
-				if _, ok := doc["extras"]; ok {
-					t.Fatal("block_exe must not set extras")
-				}
+				assertExactBlockExeMachine(t, r.Document, childSID, exeHash)
 			},
 		},
 		{
@@ -290,6 +268,90 @@ func TestResolve_Table(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "shared AppLocker allow baseline merges; different deny hashes coexist",
+			in: policyresolve.Input{
+				ProfileIDs: []string{"a", "b"},
+				Profiles: map[string]store.Profile{
+					"a": {
+						ID: "a", Version: 1,
+						Settings: []store.ProfileSetting{{
+							DefinitionID: policycatalog.IDAppLockerBlockExe,
+							State:        store.ProfileSettingEnabled,
+							Params: map[string]any{
+								"sid": childSID, "mode": "enforce",
+								"sha256": exeHash,
+							},
+						}},
+					},
+					"b": {
+						ID: "b", Version: 1,
+						Settings: []store.ProfileSetting{{
+							DefinitionID: policycatalog.IDAppLockerBlockExe,
+							State:        store.ProfileSettingEnabled,
+							Params: map[string]any{
+								"sid": childSID, "mode": "enforce",
+								"sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+							},
+						}},
+					},
+				},
+			},
+			check: func(t *testing.T, r *policyresolve.Result) {
+				var doc map[string]any
+				if err := json.Unmarshal(r.Document, &doc); err != nil {
+					t.Fatal(err)
+				}
+				machine := asSlice(doc["machine"])
+				// EnforcementMode + allow baseline + two distinct hash denies.
+				if len(machine) != 4 {
+					t.Fatalf("machine entries=%d want 4 (mode+baseline+2 denies)", len(machine))
+				}
+				baseline := 0
+				denies := 0
+				for _, e := range machine {
+					m := asMap(e)
+					data, _ := m["data"].(string)
+					if data == "" {
+						continue
+					}
+					if strings.Contains(data, `Action="Allow"`) && strings.Contains(data, "S-1-1-0") {
+						baseline++
+					}
+					if strings.Contains(data, `Action="Deny"`) && strings.Contains(data, childSID) {
+						denies++
+					}
+				}
+				if baseline != 1 || denies != 2 {
+					t.Fatalf("baseline=%d denies=%d want 1/2", baseline, denies)
+				}
+			},
+		},
+		{
+			name: "conflict is same slot different payload",
+			in: policyresolve.Input{
+				ProfileIDs: []string{"a", "b"},
+				Profiles: map[string]store.Profile{
+					"a": {
+						ID: "a", Version: 1,
+						Settings: []store.ProfileSetting{{
+							DefinitionID: policycatalog.IDDisableTaskMgr,
+							State:        store.ProfileSettingEnabled,
+							Params:       map[string]any{"sid": childSID},
+						}},
+					},
+					"b": {
+						ID: "b", Version: 1,
+						Settings: []store.ProfileSetting{{
+							DefinitionID: policycatalog.IDDisableTaskMgr,
+							State:        store.ProfileSettingDisabled,
+							Params:       map[string]any{"sid": childSID},
+						}},
+					},
+				},
+			},
+			wantErr: "conflict",
+		},
 	}
 
 	// Fix conflict test ProfileIDs
@@ -367,4 +429,81 @@ func asSlice(v any) []any {
 func asMap(v any) map[string]any {
 	m, _ := v.(map[string]any)
 	return m
+}
+
+// assertExactBlockExeMachine checks the resolved document's machine[] against
+// catalog Emit for applocker.block_exe: exact EnforcementMode, allow baseline
+// (action/SID/rule id), deny rule for sid+hash, and no other-user entries.
+func assertExactBlockExeMachine(t *testing.T, gotDoc json.RawMessage, sid, hash string) {
+	t.Helper()
+	wantRaw, err := policycatalog.Emit(policycatalog.IDAppLockerBlockExe, map[string]any{
+		"sid": sid, "mode": "enforce", "sha256": hash,
+	})
+	if err != nil {
+		t.Fatalf("Emit: %v", err)
+	}
+	var wantDoc, got map[string]any
+	if err := json.Unmarshal(wantRaw, &wantDoc); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(gotDoc, &got); err != nil {
+		t.Fatal(err)
+	}
+	wantByKey := indexMachineEntries(t, wantDoc)
+	gotByKey := indexMachineEntries(t, got)
+	if len(wantByKey) != len(gotByKey) {
+		t.Fatalf("machine entry count got=%d want=%d\ngot keys=%v\nwant keys=%v",
+			len(gotByKey), len(wantByKey), keysOf(gotByKey), keysOf(wantByKey))
+	}
+	for k, want := range wantByKey {
+		gotE, ok := gotByKey[k]
+		if !ok {
+			t.Fatalf("missing machine key %q", k)
+		}
+		for _, field := range []string{"key", "value", "type", "data", "op"} {
+			if fmtAny(gotE[field]) != fmtAny(want[field]) {
+				t.Fatalf("key %q field %s:\n got=%v\nwant=%v", k, field, gotE[field], want[field])
+			}
+		}
+	}
+	if users := asMap(got["users"]); len(users) != 0 {
+		t.Fatalf("users must be empty (no other-user entries), got %#v", users)
+	}
+	if _, ok := got["extras"]; ok {
+		t.Fatal("block_exe must not set extras")
+	}
+}
+
+func indexMachineEntries(t *testing.T, doc map[string]any) map[string]map[string]any {
+	t.Helper()
+	out := map[string]map[string]any{}
+	for _, e := range asSlice(doc["machine"]) {
+		m := asMap(e)
+		k, _ := m["key"].(string)
+		if k == "" {
+			t.Fatalf("machine entry missing key: %#v", m)
+		}
+		if _, dup := out[k]; dup {
+			t.Fatalf("duplicate machine key %q", k)
+		}
+		out[k] = m
+	}
+	return out
+}
+
+func keysOf(m map[string]map[string]any) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func fmtAny(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprintf("%v", v)
+	}
+	return string(b)
 }

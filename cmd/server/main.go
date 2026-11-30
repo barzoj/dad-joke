@@ -109,19 +109,17 @@ func runServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "server: seed policy catalog: %v\n", err)
 		return 1
 	}
-	changedProfiles, err := policyprofile.Seed(openCtx, st)
-	if err != nil {
+	if _, err := policyprofile.Seed(openCtx, st); err != nil {
 		fmt.Fprintf(os.Stderr, "server: seed policy profiles: %v\n", err)
 		return 1
 	}
-	if len(changedProfiles) > 0 {
-		assignSvc := &policyassign.Service{Store: st}
-		for _, id := range changedProfiles {
-			if _, err := assignSvc.FanOut(openCtx, id); err != nil {
-				fmt.Fprintf(os.Stderr, "server: fan-out profile %s: %v\n", id, err)
-				return 1
-			}
-		}
+	// policies is derived: after seed, reconcile ALL assignments so a crash
+	// between seed and fan-out (or a stale compiled doc) converges. Continues
+	// on per-machine errors and returns an aggregated failure.
+	assignSvc := &policyassign.Service{Store: st}
+	if _, err := assignSvc.ReconcileAll(openCtx); err != nil {
+		fmt.Fprintf(os.Stderr, "server: reconcile assignments: %v\n", err)
+		return 1
 	}
 
 	allowSignup := envBool("ALLOW_SIGNUP", true)

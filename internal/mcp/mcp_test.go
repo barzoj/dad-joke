@@ -244,7 +244,7 @@ func heartbeat(t *testing.T, base, agentTok, machineID string) int {
 	return res.StatusCode
 }
 
-func TestMCP_ToolsListExactlyEight(t *testing.T) {
+func TestMCP_ToolsListExactSet(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
 	_, pat := seedPAT(t, st, "mcp-tools-"+uuid.NewString()[:8])
@@ -690,5 +690,74 @@ func TestMCP_AssignPolicyInvalidAndPolicyFacts(t *testing.T) {
 		if len(facts) != 1 {
 			t.Fatalf("kind %s: %v", kind, page)
 		}
+	}
+}
+
+func TestMCP_AssignPolicyConflictLeavesVersionsUnchanged(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	if err := policycatalog.Seed(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policyprofile.Seed(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	tenantID, pat := seedPAT(t, st, "mcp-cf-"+uuid.NewString()[:8])
+	base := startFullServer(t, st, server.Config{})
+	session := mcpConnect(t, base, pat, "")
+
+	machineID := uuid.NewString()
+	ok := decodeToolJSON(t, callTool(t, session, "assign_policy", map[string]any{
+		"machine_id": machineID, "expected_version": 0, "profile_ids": []string{},
+	})).(map[string]any)
+	assign, _ := ok["assignment"].(map[string]any)
+	policy, _ := ok["policy"].(map[string]any)
+	if int(assign["version"].(float64)) != 1 || int(policy["version"].(float64)) != 1 {
+		t.Fatalf("seed versions=%v", ok)
+	}
+
+	for _, p := range []store.Profile{
+		{
+			ID: "test:conflict_a", Source: store.ProfileSourceBuiltin, Name: "A", Version: 1, ImportRev: 1,
+			Settings: []store.ProfileSetting{{
+				DefinitionID: policycatalog.IDDisableTaskMgr,
+				State:        store.ProfileSettingEnabled,
+				Params:       map[string]any{"sid": "$CHILD_SID"},
+			}},
+		},
+		{
+			ID: "test:conflict_b", Source: store.ProfileSourceBuiltin, Name: "B", Version: 1, ImportRev: 1,
+			Settings: []store.ProfileSetting{{
+				DefinitionID: policycatalog.IDDisableTaskMgr,
+				State:        store.ProfileSettingDisabled,
+				Params:       map[string]any{"sid": "$CHILD_SID"},
+			}},
+		},
+	} {
+		cp := p
+		if err := st.Profiles().Upsert(context.Background(), &cp); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bad := callTool(t, session, "assign_policy", map[string]any{
+		"machine_id":       machineID,
+		"expected_version": 1,
+		"profile_ids":      []string{"test:conflict_a", "test:conflict_b"},
+		"vars":             map[string]any{"CHILD_SID": "S-1-5-21-1-2-3-1001"},
+	})
+	if !bad.IsError {
+		t.Fatal("conflict must be a tool error")
+	}
+	if !strings.Contains(strings.ToLower(toolText(t, bad)), "conflict") {
+		t.Fatalf("tool error should mention conflict: %s", toolText(t, bad))
+	}
+	as, err := st.Assignments().Get(context.Background(), tenantID, machineID)
+	if err != nil || as.Version != 1 {
+		t.Fatalf("assignment version changed: %v %+v", err, as)
+	}
+	pol, err := st.Policies().Get(context.Background(), tenantID, machineID)
+	if err != nil || pol.Version != 1 {
+		t.Fatalf("policy version changed: %v %+v", err, pol)
 	}
 }
