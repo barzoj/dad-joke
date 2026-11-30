@@ -141,7 +141,7 @@ d=json.loads(raw)
 # Streamable JSON may wrap result under "result"
 tools=(d.get("result") or d).get("tools") or []
 names={t.get("name") for t in tools}
-need={"list_machines","get_machine","set_policy","run_script","get_job","list_events","list_facts","get_usage","manage_agent_tokens"}
+need={"list_machines","get_machine","set_policy","run_script","get_job","list_events","list_facts","get_usage","manage_agent_tokens","search_policy_catalog"}
 missing=need-names
 if missing:
   raise SystemExit(f"missing tools: {missing}")

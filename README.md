@@ -45,7 +45,8 @@ Only what exists on `main` today:
 - **Facts & usage** — Windows agent samples interactive sessions (`session.state`) and per-user processes (`proc.sample`) on `sample_interval_seconds` (default 60), queues batches under `ProgramData\DadJoke\facts\` (20 MiB cap, `SYSTEM`+`Administrators` ACL), and uploads to AgentAPI `POST /v1/facts` with durable retry. The per-session agent also tracks the **foreground app** (`fg.sample`: exe/path/pid/title≤256 runes/raw `idle_s`) over versioned IPC; the service validates and enqueues into the same queue (no agent → no fabricated samples). Ingest is append-only and idempotent on `(stream_id, seq)` (retention via `DAD_JOKE_FACTS_RETENTION_DAYS`, default 30 days). ControlAPI `GET /v1/machines/{machine_id}/facts?from&to` (and MCP `list_facts`) returns raw facts including window titles over a time range and accepts kinds `policy.result` / `policy.drift` (`dur_s` must be 0; optional `version` / `ok`); `GET /v1/machines/{machine_id}/usage?date=` returns per-app `seconds` / `fg_seconds` for one machine-local calendar day.
 - **Self-update** — SHA-256–verified updates from GitHub Releases (poll interval default 60s); automatic service restart after apply.
 - **Multi-tenant backend** — local email/password auth, revocable sessions (`dj_ses_…`), agent tokens (`dj_agt_…`), API keys (`dj_pat_…`).
-- **Remote MCP** — Streamable HTTP at `/mcp` with nine tools: `list_machines`, `get_machine`, `set_policy`, `run_script`, `get_job`, `list_events`, `list_facts`, `get_usage`, `manage_agent_tokens`.
+- **Builtin policy catalog** — product-global definitions (`GET /v1/policy-definitions`, optional `?q=`; `GET /v1/policy-definitions/{id}`) seeded at server startup (`builtin:logon_hours`, `builtin:applocker.block_exe`, `builtin:disable_taskmgr`, `builtin:no_control_panel`). Keys exist only as emit of a known definition; privileged SIDs and unsafe AppLocker path-only rules are refused. MCP `search_policy_catalog` lists/searches the same set. Direct `set_policy` / ControlAPI PUT of a T-25 `PolicyDocument` remains available.
+- **Remote MCP** — Streamable HTTP at `/mcp` with ten tools: `list_machines`, `get_machine`, `set_policy`, `run_script`, `get_job`, `list_events`, `list_facts`, `get_usage`, `manage_agent_tokens`, `search_policy_catalog`.
 
 ## Architecture at a glance
 
@@ -244,7 +245,7 @@ Example generic client config:
 }
 ```
 
-**Tools:** `list_machines`, `get_machine`, `set_policy`, `run_script`, `get_job`, `list_events`, `list_facts`, `get_usage`, `manage_agent_tokens`.
+**Tools:** `list_machines`, `get_machine`, `set_policy`, `run_script`, `get_job`, `list_events`, `list_facts`, `get_usage`, `manage_agent_tokens`, `search_policy_catalog`.
 
 Sample prompt: *List my machines, then create an agent token named `laptop` and show the new token id (not the secret if already shown).*
 

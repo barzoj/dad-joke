@@ -80,21 +80,21 @@ type Machine struct {
 
 // Fact is one append-only agent fact row (never updated/deleted by app code).
 type Fact struct {
-	ID         string // server-assigned UUID
-	TenantID   string
-	MachineID  string
-	StreamID   string
-	Seq        int64
-	Idx        int32 // index within the batch (0..n-1)
-	TS         time.Time
-	TSServer   time.Time
-	Kind       string
-	Plugin     string
-	UserSID    string
-	DurS       int32
-	Data       json.RawMessage
-	TimeZone   string
-	SentAt     time.Time
+	ID        string // server-assigned UUID
+	TenantID  string
+	MachineID string
+	StreamID  string
+	Seq       int64
+	Idx       int32 // index within the batch (0..n-1)
+	TS        time.Time
+	TSServer  time.Time
+	Kind      string
+	Plugin    string
+	UserSID   string
+	DurS      int32
+	Data      json.RawMessage
+	TimeZone  string
+	SentAt    time.Time
 }
 
 // UsageDelta is one guarded increment applied to usage_daily.
@@ -124,6 +124,30 @@ type Policy struct {
 	UpdatedAt time.Time
 }
 
+// PolicyDefinitionSource identifies who authored a catalog definition.
+const (
+	PolicyDefinitionSourceBuiltin = "builtin"
+)
+
+// PolicyDefinitionClass is the primary OS class a definition targets.
+const (
+	PolicyDefinitionClassMachine = "machine"
+	PolicyDefinitionClassUser    = "user"
+	PolicyDefinitionClassBoth    = "both"
+)
+
+// PolicyDefinition is a product-global catalog brick (no tenant_id).
+type PolicyDefinition struct {
+	ID           string
+	Source       string // builtin
+	Class        string // machine | user | both
+	DisplayName  string
+	Explain      string
+	ParamsSchema json.RawMessage // JSON Schema object
+	Emits        []string
+	ImportRev    int32
+}
+
 // JobStatus is the job state machine.
 type JobStatus string
 
@@ -150,21 +174,21 @@ const (
 
 // Job is a one-shot remote command/script assignment.
 type Job struct {
-	ID              string
-	TenantID        string
-	MachineID       string
-	Status          JobStatus
-	Type            string // powershell | cmd
-	Payload         string
-	TimeoutSeconds  *int32
-	ExitCode        *int32
-	Stdout          string
-	Stderr          string
-	DurationMS      *int64
-	CreatedAt       time.Time
-	ExpiresAt       time.Time
-	ClaimedAt       *time.Time
-	FinishedAt      *time.Time
+	ID             string
+	TenantID       string
+	MachineID      string
+	Status         JobStatus
+	Type           string // powershell | cmd
+	Payload        string
+	TimeoutSeconds *int32
+	ExitCode       *int32
+	Stdout         string
+	Stderr         string
+	DurationMS     *int64
+	CreatedAt      time.Time
+	ExpiresAt      time.Time
+	ClaimedAt      *time.Time
+	FinishedAt     *time.Time
 }
 
 // Event is a compact agent telemetry record.

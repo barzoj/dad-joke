@@ -287,7 +287,7 @@ func ValidateExePolicy(p ExePolicy) error {
 		if strings.EqualFold(action, "Allow") && isAllowBaseline(sid, pathCond) {
 			hasAllowBaseline = true
 		}
-		if pathCond != "" && isUserWritablePath(pathCond) && !hasHash && !hasPub {
+		if pathCond != "" && policy.IsUserWritablePath(pathCond) && !hasHash && !hasPub {
 			return fmt.Errorf("rule %s: Exe path %q is user-writable and has no hash or publisher condition", rule.ID, pathCond)
 		}
 	}
@@ -356,34 +356,6 @@ func inspectRule(xmlStr string) (action, sid, pathCond string, hasHash, hasPub b
 		}
 	}
 	return action, sid, pathCond, hasHash, hasPub, nil
-}
-
-// isUserWritablePath reports paths a standard user can replace (AC5).
-func isUserWritablePath(path string) bool {
-	p := strings.TrimSpace(path)
-	p = strings.ReplaceAll(p, "/", `\`)
-	upper := strings.ToUpper(p)
-
-	writable := []string{
-		`%LOCALAPPDATA%`,
-		`%APPDATA%`,
-		`%USERPROFILE%`,
-		`%TEMP%`,
-		`%TMP%`,
-		`%HOMEPATH%`,
-		`%HOMEDRIVE%%HOMEPATH%`,
-		`\USERS\`,
-		`\APPDATA\LOCAL\`,
-		`\APPDATA\ROAMING\`,
-		`\TEMP\`,
-		`\TMP\`,
-	}
-	for _, w := range writable {
-		if strings.Contains(upper, w) {
-			return true
-		}
-	}
-	return strings.HasPrefix(upper, `C:\USERS\`)
 }
 
 // OurExeRuleIDs returns lowercase GUIDs we own in an ExePolicy.

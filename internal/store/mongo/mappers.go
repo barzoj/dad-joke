@@ -194,21 +194,21 @@ func machineFromDoc(d machineDoc) *store.Machine {
 }
 
 type factDoc struct {
-	ID         string          `bson:"_id"`
-	TenantID   string          `bson:"tenant_id"`
-	MachineID  string          `bson:"machine_id"`
-	StreamID   string          `bson:"stream_id"`
-	Seq        int64           `bson:"seq"`
-	Idx        int32           `bson:"idx"`
-	TS         time.Time       `bson:"ts"`
-	TSServer   time.Time       `bson:"ts_server"`
-	Kind       string          `bson:"kind"`
-	Plugin     string          `bson:"plugin"`
-	UserSID    string          `bson:"user_sid,omitempty"`
-	DurS       int32           `bson:"dur_s"`
-	Data       json.RawMessage `bson:"data,omitempty"`
-	TimeZone   string          `bson:"time_zone"`
-	SentAt     time.Time       `bson:"sent_at"`
+	ID        string          `bson:"_id"`
+	TenantID  string          `bson:"tenant_id"`
+	MachineID string          `bson:"machine_id"`
+	StreamID  string          `bson:"stream_id"`
+	Seq       int64           `bson:"seq"`
+	Idx       int32           `bson:"idx"`
+	TS        time.Time       `bson:"ts"`
+	TSServer  time.Time       `bson:"ts_server"`
+	Kind      string          `bson:"kind"`
+	Plugin    string          `bson:"plugin"`
+	UserSID   string          `bson:"user_sid,omitempty"`
+	DurS      int32           `bson:"dur_s"`
+	Data      json.RawMessage `bson:"data,omitempty"`
+	TimeZone  string          `bson:"time_zone"`
+	SentAt    time.Time       `bson:"sent_at"`
 }
 
 func factToDoc(f *store.Fact) factDoc {
@@ -290,6 +290,54 @@ func policyFromDoc(d policyDoc) *store.Policy {
 	return &store.Policy{
 		TenantID: d.TenantID, MachineID: d.MachineID,
 		Version: d.Version, Document: doc, UpdatedAt: d.UpdatedAt.UTC(),
+	}
+}
+
+type definitionDoc struct {
+	ID           string          `bson:"_id"` // same as id
+	DefID        string          `bson:"id"`
+	Source       string          `bson:"source"`
+	Class        string          `bson:"class"`
+	DisplayName  string          `bson:"display_name"`
+	Explain      string          `bson:"explain"`
+	ParamsSchema json.RawMessage `bson:"params_schema"`
+	Emits        []string        `bson:"emits"`
+	ImportRev    int32           `bson:"import_rev"`
+}
+
+func definitionToDoc(d *store.PolicyDefinition) definitionDoc {
+	schema := json.RawMessage(nil)
+	if d.ParamsSchema != nil {
+		schema = append(json.RawMessage(nil), d.ParamsSchema...)
+	}
+	emits := []string{}
+	if d.Emits != nil {
+		emits = append([]string(nil), d.Emits...)
+	}
+	return definitionDoc{
+		ID: d.ID, DefID: d.ID, Source: d.Source, Class: d.Class,
+		DisplayName: d.DisplayName, Explain: d.Explain,
+		ParamsSchema: schema, Emits: emits, ImportRev: d.ImportRev,
+	}
+}
+
+func definitionFromDoc(d definitionDoc) *store.PolicyDefinition {
+	schema := json.RawMessage(nil)
+	if d.ParamsSchema != nil {
+		schema = append(json.RawMessage(nil), d.ParamsSchema...)
+	}
+	emits := []string{}
+	if d.Emits != nil {
+		emits = append([]string(nil), d.Emits...)
+	}
+	id := d.DefID
+	if id == "" {
+		id = d.ID
+	}
+	return &store.PolicyDefinition{
+		ID: id, Source: d.Source, Class: d.Class,
+		DisplayName: d.DisplayName, Explain: d.Explain,
+		ParamsSchema: schema, Emits: emits, ImportRev: d.ImportRev,
 	}
 }
 

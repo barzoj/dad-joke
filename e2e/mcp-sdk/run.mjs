@@ -102,6 +102,7 @@ async function main() {
       "list_facts",
       "get_usage",
       "manage_agent_tokens",
+      "search_policy_catalog",
     ];
     if (names.size !== need.length) {
       fail(`tools/list count=${names.size} want ${need.length}`);
@@ -181,6 +182,14 @@ async function main() {
     payload = structuredPayload(res);
     if (payload.version !== 1) fail(`set_policy version: ${JSON.stringify(payload)}`);
     console.log("set_policy ok");
+
+    res = await callTool(client, "search_policy_catalog", { q: "Task Manager" });
+    payload = structuredPayload(res);
+    const defs = assertArrayField(payload, "definitions", 1);
+    if (!defs.some((d) => d.id === "builtin:disable_taskmgr")) {
+      fail(`search_policy_catalog missing disable_taskmgr: ${JSON.stringify(payload)}`);
+    }
+    console.log("search_policy_catalog ok");
 
     res = await callTool(client, "run_script", {
       machine_id: machineID,

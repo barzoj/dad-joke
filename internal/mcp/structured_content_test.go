@@ -2,6 +2,7 @@ package mcp_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	djmcp "github.com/barzoj/dad-joke/internal/mcp"
+	"github.com/barzoj/dad-joke/internal/policycatalog"
 	"github.com/barzoj/dad-joke/internal/server"
 	"github.com/barzoj/dad-joke/internal/store/memory"
 	"github.com/google/uuid"
@@ -21,6 +23,9 @@ import (
 func TestMCP_StructuredContentWireObject(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
+	if err := policycatalog.Seed(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
 	_, pat := seedPAT(t, st, "mcp-sc-"+uuid.NewString()[:8])
 	base := startFullServer(t, st, server.Config{})
 	mcpURL := strings.TrimRight(base, "/") + "/mcp"
@@ -98,6 +103,12 @@ func TestMCP_StructuredContentWireObject(t *testing.T) {
 		"document":         map[string]any{"schema": 1, "machine": []any{}, "users": map[string]any{}},
 	})
 	assertWireObjectResult(t, policy, false)
+
+	catalog := callToolWire(t, mcpURL, pat, 23, "search_policy_catalog", map[string]any{
+		"q": "Task Manager",
+	})
+	assertWireObjectResult(t, catalog, false)
+	assertWireListField(t, catalog, "definitions", 1)
 
 	job := callToolWire(t, mcpURL, pat, 16, "run_script", map[string]any{
 		"machine_id": machineID,

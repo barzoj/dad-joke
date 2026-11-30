@@ -29,6 +29,7 @@ type Store struct {
 	tokenHash   map[string]string // kind+"|"+hash -> id
 	machines    map[string]store.Machine
 	policies    map[string]store.Policy
+	definitions map[string]store.PolicyDefinition // id → definition (global)
 	jobs        map[string]store.Job
 	events      map[string]store.Event // tenant|machine|event_id
 	facts       map[string]store.Fact  // tenant|machine|stream|seq|idx
@@ -59,6 +60,7 @@ func New() *Store {
 		tokenHash:   make(map[string]string),
 		machines:    make(map[string]store.Machine),
 		policies:    make(map[string]store.Policy),
+		definitions: make(map[string]store.PolicyDefinition),
 		jobs:        make(map[string]store.Job),
 		events:      make(map[string]store.Event),
 		facts:       make(map[string]store.Fact),
@@ -83,17 +85,18 @@ func (s *Store) EnsureIndexes(context.Context) error { return nil }
 
 func (s *Store) Close(context.Context) error { return nil }
 
-func (s *Store) Tenants() store.TenantStore   { return tenantStore{s} }
-func (s *Store) Users() store.UserStore       { return userStore{s} }
-func (s *Store) Sessions() store.SessionStore { return sessionStore{s} }
-func (s *Store) Tokens() store.TokenStore     { return tokenStore{s} }
-func (s *Store) Machines() store.MachineStore { return machineStore{s} }
-func (s *Store) Policies() store.PolicyStore  { return policyStore{s} }
-func (s *Store) Jobs() store.JobStore         { return jobStore{s} }
-func (s *Store) Events() store.EventStore     { return eventStore{s} }
-func (s *Store) Facts() store.FactStore       { return factStore{s} }
-func (s *Store) Usage() store.UsageStore      { return usageStore{s} }
-func (s *Store) Audits() store.AuditStore     { return auditStore{s} }
+func (s *Store) Tenants() store.TenantStore                     { return tenantStore{s} }
+func (s *Store) Users() store.UserStore                         { return userStore{s} }
+func (s *Store) Sessions() store.SessionStore                   { return sessionStore{s} }
+func (s *Store) Tokens() store.TokenStore                       { return tokenStore{s} }
+func (s *Store) Machines() store.MachineStore                   { return machineStore{s} }
+func (s *Store) Policies() store.PolicyStore                    { return policyStore{s} }
+func (s *Store) PolicyDefinitions() store.PolicyDefinitionStore { return definitionStore{s} }
+func (s *Store) Jobs() store.JobStore                           { return jobStore{s} }
+func (s *Store) Events() store.EventStore                       { return eventStore{s} }
+func (s *Store) Facts() store.FactStore                         { return factStore{s} }
+func (s *Store) Usage() store.UsageStore                        { return usageStore{s} }
+func (s *Store) Audits() store.AuditStore                       { return auditStore{s} }
 
 type tenantStore struct{ s *Store }
 
@@ -476,6 +479,81 @@ func (p policyStore) Put(_ context.Context, pol *store.Policy, expectedVersion i
 	p.s.policies[key] = cp
 	*pol = cp
 	return nil
+}
+
+type definitionStore struct{ s *Store }
+
+func (d definitionStore) Upsert(_ context.Context, def *store.PolicyDefinition) error {
+	if def == nil || strings.TrimSpace(def.ID) == "" {
+		return store.ErrInvalid
+	}
+	d.s.mu.Lock()
+	defer d.s.mu.Unlock()
+	cp := *def
+	cp.ID = strings.TrimSpace(def.ID)
+	if cp.ParamsSchema != nil {
+		cp.ParamsSchema = append(json.RawMessage(nil), def.ParamsSchema...)
+	}
+	if def.Emits != nil {
+		cp.Emits = append([]string(nil), def.Emits...)
+	}
+	if cur, ok := d.s.definitions[cp.ID]; ok && cur.ImportRev == cp.ImportRev {
+		return nil // identical rev → no-op
+	}
+	d.s.definitions[cp.ID] = cp
+	return nil
+}
+
+func (d definitionStore) Get(_ context.Context, id string) (*store.PolicyDefinition, error) {
+	d.s.mu.Lock()
+	defer d.s.mu.Unlock()
+	def, ok := d.s.definitions[id]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return cloneDefinition(def), nil
+}
+
+func (d definitionStore) List(_ context.Context) ([]store.PolicyDefinition, error) {
+	d.s.mu.Lock()
+	defer d.s.mu.Unlock()
+	out := make([]store.PolicyDefinition, 0, len(d.s.definitions))
+	for _, def := range d.s.definitions {
+		out = append(out, *cloneDefinition(def))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (d definitionStore) Search(_ context.Context, q string) ([]store.PolicyDefinition, error) {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return d.List(context.Background())
+	}
+	needle := strings.ToLower(q)
+	d.s.mu.Lock()
+	defer d.s.mu.Unlock()
+	out := make([]store.PolicyDefinition, 0)
+	for _, def := range d.s.definitions {
+		if strings.Contains(strings.ToLower(def.ID), needle) ||
+			strings.Contains(strings.ToLower(def.DisplayName), needle) ||
+			strings.Contains(strings.ToLower(def.Explain), needle) {
+			out = append(out, *cloneDefinition(def))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func cloneDefinition(def store.PolicyDefinition) *store.PolicyDefinition {
+	cp := def
+	if def.ParamsSchema != nil {
+		cp.ParamsSchema = append(json.RawMessage(nil), def.ParamsSchema...)
+	}
+	if def.Emits != nil {
+		cp.Emits = append([]string(nil), def.Emits...)
+	}
+	return &cp
 }
 
 type jobStore struct{ s *Store }

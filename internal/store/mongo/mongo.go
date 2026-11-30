@@ -18,18 +18,19 @@ import (
 const (
 	defaultDB = "dadjoke"
 
-	collTenants        = "tenants"
-	collUsers          = "users"
-	collUserIdentities = "user_identities"
-	collSessions       = "sessions"
-	collTokens         = "tokens"
-	collMachines       = "machines"
-	collPolicies       = "policies"
-	collJobs           = "jobs"
-	collEvents         = "events"
-	collFacts          = "facts"
-	collUsageDaily     = "usage_daily"
-	collAuditLogs      = "audit_logs"
+	collTenants           = "tenants"
+	collUsers             = "users"
+	collUserIdentities    = "user_identities"
+	collSessions          = "sessions"
+	collTokens            = "tokens"
+	collMachines          = "machines"
+	collPolicies          = "policies"
+	collPolicyDefinitions = "policy_definitions"
+	collJobs              = "jobs"
+	collEvents            = "events"
+	collFacts             = "facts"
+	collUsageDaily        = "usage_daily"
+	collAuditLogs         = "audit_logs"
 )
 
 // Config configures a MongoDB-backed Store.
@@ -114,17 +115,18 @@ func (s *Store) Close(ctx context.Context) error {
 	return s.client.Disconnect(ctx)
 }
 
-func (s *Store) Tenants() store.TenantStore   { return tenantStore{s} }
-func (s *Store) Users() store.UserStore       { return userStore{s} }
-func (s *Store) Sessions() store.SessionStore { return sessionStore{s} }
-func (s *Store) Tokens() store.TokenStore     { return tokenStore{s} }
-func (s *Store) Machines() store.MachineStore { return machineStore{s} }
-func (s *Store) Policies() store.PolicyStore  { return policyStore{s} }
-func (s *Store) Jobs() store.JobStore         { return jobStore{s} }
-func (s *Store) Events() store.EventStore     { return eventStore{s} }
-func (s *Store) Facts() store.FactStore       { return factStore{s} }
-func (s *Store) Usage() store.UsageStore      { return usageStore{s} }
-func (s *Store) Audits() store.AuditStore     { return auditStore{s} }
+func (s *Store) Tenants() store.TenantStore                     { return tenantStore{s} }
+func (s *Store) Users() store.UserStore                         { return userStore{s} }
+func (s *Store) Sessions() store.SessionStore                   { return sessionStore{s} }
+func (s *Store) Tokens() store.TokenStore                       { return tokenStore{s} }
+func (s *Store) Machines() store.MachineStore                   { return machineStore{s} }
+func (s *Store) Policies() store.PolicyStore                    { return policyStore{s} }
+func (s *Store) PolicyDefinitions() store.PolicyDefinitionStore { return definitionStore{s} }
+func (s *Store) Jobs() store.JobStore                           { return jobStore{s} }
+func (s *Store) Events() store.EventStore                       { return eventStore{s} }
+func (s *Store) Facts() store.FactStore                         { return factStore{s} }
+func (s *Store) Usage() store.UsageStore                        { return usageStore{s} }
+func (s *Store) Audits() store.AuditStore                       { return auditStore{s} }
 
 func (s *Store) coll(name string) *mongo.Collection {
 	return s.db.Collection(name)

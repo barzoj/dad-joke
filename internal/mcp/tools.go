@@ -26,6 +26,7 @@ func ToolNames() []string {
 		"list_facts",
 		"get_usage",
 		"manage_agent_tokens",
+		"search_policy_catalog",
 	}
 }
 
@@ -74,6 +75,11 @@ func (s *Server) registerTools(srv *mcpsdk.Server) {
 		Name:        "manage_agent_tokens",
 		Description: "Create, list, or revoke agent tokens (action=create|list|revoke)",
 	}, s.manageAgentTokens)
+
+	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+		Name:        "search_policy_catalog",
+		Description: "Search or list the product-global builtin policy definition catalog",
+	}, s.searchPolicyCatalog)
 }
 
 type emptyArgs struct{}
@@ -86,6 +92,10 @@ type setPolicyArgs struct {
 	MachineID       string         `json:"machine_id" jsonschema:"Machine id (UUIDv4)"`
 	ExpectedVersion int32          `json:"expected_version" jsonschema:"Expected current policy version; 0 creates version 1"`
 	Document        map[string]any `json:"document" jsonschema:"PolicyDocument (schema 1, machine[], users map)"`
+}
+
+type searchPolicyCatalogArgs struct {
+	Q string `json:"q,omitempty" jsonschema:"Optional substring filter on id, display_name, or explain"`
 }
 
 type runScriptArgs struct {
@@ -167,6 +177,29 @@ func (s *Server) getMachine(ctx context.Context, req *mcpsdk.CallToolRequest, in
 		return nil, nil, mapResponseStatus(resp.StatusCode(), resp.Body, resp.HTTPResponse, secret)
 	}
 	return jsonToolResult(*resp.JSON200)
+}
+
+func (s *Server) searchPolicyCatalog(ctx context.Context, req *mcpsdk.CallToolRequest, in searchPolicyCatalogArgs) (*mcpsdk.CallToolResult, any, error) {
+	editors, secret, err := s.toolEditors(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	var params *controlapi.ListPolicyDefinitionsParams
+	if q := strings.TrimSpace(in.Q); q != "" {
+		params = &controlapi.ListPolicyDefinitionsParams{Q: &q}
+	}
+	resp, err := s.client.ListPolicyDefinitionsWithResponse(ctx, params, editors...)
+	if err != nil {
+		return nil, nil, mapClientErr(err, secret)
+	}
+	if resp.StatusCode() != http.StatusOK || resp.JSON200 == nil {
+		return nil, nil, mapResponseStatus(resp.StatusCode(), resp.Body, resp.HTTPResponse, secret)
+	}
+	defs := *resp.JSON200
+	if defs == nil {
+		defs = []controlapi.PolicyDefinition{}
+	}
+	return jsonToolResult(map[string]any{"definitions": defs})
 }
 
 func (s *Server) setPolicy(ctx context.Context, req *mcpsdk.CallToolRequest, in setPolicyArgs) (*mcpsdk.CallToolResult, any, error) {

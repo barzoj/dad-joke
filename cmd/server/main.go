@@ -19,6 +19,7 @@ import (
 
 	"github.com/barzoj/dad-joke/internal/bootstrap"
 	"github.com/barzoj/dad-joke/internal/createuser"
+	"github.com/barzoj/dad-joke/internal/policycatalog"
 	"github.com/barzoj/dad-joke/internal/server"
 	"github.com/barzoj/dad-joke/internal/store"
 	mongostore "github.com/barzoj/dad-joke/internal/store/mongo"
@@ -100,6 +101,10 @@ func runServe(args []string) int {
 
 	if err := st.EnsureIndexes(openCtx); err != nil {
 		fmt.Fprintf(os.Stderr, "server: ensure indexes: %v\n", err)
+		return 1
+	}
+	if err := policycatalog.Seed(openCtx, st); err != nil {
+		fmt.Fprintf(os.Stderr, "server: seed policy catalog: %v\n", err)
 		return 1
 	}
 

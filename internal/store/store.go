@@ -69,6 +69,21 @@ type PolicyStore interface {
 	Put(ctx context.Context, p *Policy, expectedVersion int32) error
 }
 
+// PolicyDefinitionStore persists the product-global policy definition catalog.
+// Definitions have no tenant_id; every authenticated caller sees the same set.
+type PolicyDefinitionStore interface {
+	// Upsert inserts or replaces by id. When an existing row has the same
+	// import_rev the write is a no-op (idempotent seed). A higher/different
+	// import_rev replaces the row.
+	Upsert(ctx context.Context, d *PolicyDefinition) error
+	Get(ctx context.Context, id string) (*PolicyDefinition, error)
+	// List returns all definitions ordered by id ascending.
+	List(ctx context.Context) ([]PolicyDefinition, error)
+	// Search returns definitions whose id, display_name, or explain contain q
+	// (case-insensitive). Empty q returns List().
+	Search(ctx context.Context, q string) ([]PolicyDefinition, error)
+}
+
 // JobIOMaxBytes is the hard cap for job payload and result stdout/stderr.
 const JobIOMaxBytes = 64 * 1024
 
@@ -232,6 +247,7 @@ type Store interface {
 	Tokens() TokenStore
 	Machines() MachineStore
 	Policies() PolicyStore
+	PolicyDefinitions() PolicyDefinitionStore
 	Jobs() JobStore
 	Events() EventStore
 	Facts() FactStore

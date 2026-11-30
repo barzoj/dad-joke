@@ -12,9 +12,9 @@
 //     string is indistinguishable from the terminator.
 //   - hours is standard base64 (RFC 4648 §4), not URL-safe, of exactly 21
 //     bytes (168 bits). Validate checks shape only; Decode yields the mask.
-//     Bit layout (agent apply): bit 0 = Sunday 00:00–00:59 local time on a
-//     standalone SAM, LSB-first within each byte through Saturday 23:00.
-//     Wall-clock/DST → mask conversion is ControlAPI's job when writing masks.
+//     Bit layout (agent apply): bit 0 = Sunday 00:00–00:59 local wall-clock
+//     on a standalone SAM, LSB-first within each byte through Saturday 23:00.
+//     Writers set those local hours directly; no timezone/DST conversion.
 //   - Additional properties are forbidden on the document and nested objects.
 //   - PUT bodies over the existing 1 MiB MaxBytesReader limit return 413;
 //     there is no tighter policy-specific size cap.

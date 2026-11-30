@@ -78,9 +78,8 @@ func HoursEqual(a, b []byte) bool {
 // NetUser* USER_INFO_1020: bit 0 = Sunday 00:00–00:59, bit 1 = Sunday 01:00–…,
 // through bit 167 = Saturday 23:00–23:59. Bits are packed LSB-first within each
 // byte (day d hour h → bit index d*24+h at byte index/8, bit index%8).
-//
-// Wall-clock → mask conversion (schedules, DST rules) belongs on the ControlAPI
-// when the upper layer writes masks; the agent applies the stored mask as-is.
+// Writers (including catalog emit) set those local hours directly; the agent
+// applies the stored mask as-is (no timezone or DST conversion).
 func hourBitIndex(t time.Time) int {
 	local := t.In(t.Location())
 	day := int(local.Weekday()) // Sunday=0 … Saturday=6
