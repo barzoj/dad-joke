@@ -70,16 +70,19 @@ func (osHost) SetLogonHours(sid string, hours []byte) error {
 	if err != nil {
 		return err
 	}
-	hexStr := hex.EncodeToString(hours)
+	spec, err := policy.NetUserTimesSpec(hours)
+	if err != nil {
+		return err
+	}
+	// Spike T-24: `net user /times:` is the proven SAM write path on hosted Server.
+	// Empty spec = never; "all" = every hour.
 	script := fmt.Sprintf(`
 $ErrorActionPreference='Stop'
 $u = %s
-$hex = %s
-$bytes = for ($i = 0; $i -lt $hex.Length; $i += 2) { [Convert]::ToByte($hex.Substring($i, 2), 16) }
-$user = [ADSI]('WinNT://./' + $u + ',user')
-$user.LoginHours.Value = [byte[]]$bytes
-$user.SetInfo()
-`, powershellQuote(name), powershellQuote(hexStr))
+$spec = %s
+net user $u /times:$spec
+if ($LASTEXITCODE -ne 0) { throw ("net user /times failed: exit=" + $LASTEXITCODE) }
+`, powershellQuote(name), powershellQuote(spec))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	out, err := runHiddenPowerShell(ctx, script)

@@ -153,3 +153,35 @@ func TestHours_CheckHoursAcceptsAllAllowedEncoding(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHours_NetUserTimesSpec(t *testing.T) {
+	t.Parallel()
+	all, err := NetUserTimesSpec(AllAllowedHours())
+	if err != nil || all != "all" {
+		t.Fatalf("all-allowed: got %q err=%v", all, err)
+	}
+	never, err := NetUserTimesSpec(AllDeniedHours())
+	if err != nil || never != "" {
+		t.Fatalf("all-denied: got %q err=%v", never, err)
+	}
+	mask := AllDeniedHours()
+	SetHourBit(mask, time.Saturday, 5, true)
+	got, err := NetUserTimesSpec(mask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "Sa,5-6" {
+		t.Fatalf("Saturday hour 5: got %q want Sa,5-6", got)
+	}
+	wrap := MidnightWrapMask(time.Saturday, 22, 2)
+	got, err = NetUserTimesSpec(wrap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "Su,0-2;Sa,22-24" {
+		t.Fatalf("midnight wrap: got %q want Su,0-2;Sa,22-24", got)
+	}
+	if _, err := NetUserTimesSpec(nil); err == nil {
+		t.Fatal("nil mask must error")
+	}
+}

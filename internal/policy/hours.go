@@ -3,6 +3,7 @@ package policy
 import (
 	"encoding/base64"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -111,6 +112,57 @@ func SetHourBit(mask []byte, day time.Weekday, hour int, allowed bool) {
 	} else {
 		mask[bit/8] &^= 1 << uint(bit%8)
 	}
+}
+
+// netUserDayNames are the day tokens accepted by `net user … /times:` (spike T-24).
+var netUserDayNames = [7]string{"Su", "M", "T", "W", "Th", "F", "Sa"}
+
+// NetUserTimesSpec converts a 21-byte SAM mask into a `net user /times:` argument.
+// Returns "all" for every hour allowed, "" (never) for every hour denied, or a
+// semicolon-joined list such as "Sa,5-6" / "Sa,22-24;Su,0-2". Hour ranges use
+// exclusive end (hour 23 → "23-24"), matching the T-24 spike.
+func NetUserTimesSpec(mask []byte) (string, error) {
+	if len(mask) != LogonHoursBytes {
+		return "", fmt.Errorf("hours must be exactly 168 bits (21 bytes)")
+	}
+	if HoursEqual(mask, AllAllowedHours()) {
+		return "all", nil
+	}
+	if HoursEqual(mask, AllDeniedHours()) {
+		return "", nil
+	}
+	var parts []string
+	for d := 0; d < 7; d++ {
+		var ranges []string
+		start := -1
+		flush := func(end int) {
+			if start < 0 {
+				return
+			}
+			ranges = append(ranges, fmt.Sprintf("%d-%d", start, end))
+			start = -1
+		}
+		for h := 0; h < 24; h++ {
+			bit := d*24 + h
+			on := mask[bit/8]&(1<<uint(bit%8)) != 0
+			if on {
+				if start < 0 {
+					start = h
+				}
+			} else {
+				flush(h)
+			}
+		}
+		flush(24)
+		if len(ranges) == 0 {
+			continue
+		}
+		parts = append(parts, netUserDayNames[d]+","+strings.Join(ranges, ","))
+	}
+	if len(parts) == 0 {
+		return "", nil
+	}
+	return strings.Join(parts, ";"), nil
 }
 
 // MidnightWrapMask builds a mask that allows only hours from startHour inclusive
