@@ -20,9 +20,7 @@ import (
 // Windows 11 Pro workstation). Run them on Pro after CI is green and record
 // the result in the PR.
 func TestAppLockerPro_AlreadyRunningSurvivesDeny(t *testing.T) {
-	if !win11ProInteractive(t) {
-		return
-	}
+	win11ProInteractive(t)
 	backupLocalGPO(t)
 	backupAppLocker(t)
 	user, pass := createStandardUser(t, "djalp_")
@@ -82,9 +80,7 @@ if ($e) { 'found' } else { 'missing' }
 }
 
 func TestAppLockerPro_TeardownFlushRequired(t *testing.T) {
-	if !win11ProInteractive(t) {
-		return
-	}
+	win11ProInteractive(t)
 	backupLocalGPO(t)
 	backupAppLocker(t)
 	user, pass := createStandardUser(t, "djalp2_")
@@ -153,9 +149,7 @@ func assertProUserMustLaunch(t *testing.T, user, pass, exe, when string) {
 }
 
 func TestAppLockerPro_AdminSessionUnaffected(t *testing.T) {
-	if !win11ProInteractive(t) {
-		return
-	}
+	win11ProInteractive(t)
 	backupLocalGPO(t)
 	backupAppLocker(t)
 	user, _ := createStandardUser(t, "djalp3_")

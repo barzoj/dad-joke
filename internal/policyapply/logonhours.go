@@ -101,8 +101,8 @@ func (l *Loop) refuseHoursSID(sid string) error {
 	}
 	self, err := l.host().CurrentProcessSID()
 	if err != nil {
-		// Fail closed on Windows; fakes may return empty without error.
-		return nil
+		// Fail closed: cannot prove the SID is not the agent service account.
+		return fmt.Errorf("CurrentProcessSID: %w", err)
 	}
 	if self != "" && strings.EqualFold(self, sid) {
 		return fmt.Errorf("refusing agent service account SID")

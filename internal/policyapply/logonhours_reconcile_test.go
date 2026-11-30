@@ -3,6 +3,7 @@ package policyapply
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -212,6 +213,32 @@ func TestLogonHours_AgentServiceAccountRefuse(t *testing.T) {
 	host.mu.Unlock()
 	if sets != 0 {
 		t.Fatalf("sets=%d", sets)
+	}
+}
+
+func TestLogonHours_CurrentProcessSIDErrorFailClosed(t *testing.T) {
+	t.Parallel()
+	host := newFakeHost()
+	host.processSIDErr = errors.New("token lookup failed")
+	doc := hoursDoc(testSID, policy.AllDeniedHours())
+	l, q := testLoop(t, host, &fakeAPI{body: policyBody(1, doc)})
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if l.Applied.Get() != 0 {
+		t.Fatalf("applied=%d want 0 (fail closed on CurrentProcessSID error)", l.Applied.Get())
+	}
+	host.mu.Lock()
+	sets := len(host.setHoursCalls)
+	logoffs := len(host.logoffs)
+	host.mu.Unlock()
+	if sets != 0 || logoffs != 0 {
+		t.Fatalf("sets=%d logoffs=%d want 0", sets, logoffs)
+	}
+	ok, _, title, n := q.lastOK()
+	if n == 0 || ok {
+		t.Fatalf("want failure fact; ok=%v n=%d title=%q", ok, n, title)
 	}
 }
 

@@ -13,14 +13,14 @@ import (
 )
 
 // Windows 11 Pro interactive logon-hours cases. Off by default so hosted CI
-// neither skip-fails nor hangs. Reuses DAD_JOKE_E2E_WIN11_PRO=1 (T-26/T-27 gate).
+// neither fails nor hangs: DAD_JOKE_E2E_WIN11_PRO unset → t.Skip (SKIP, not PASS).
+// Reuses DAD_JOKE_E2E_WIN11_PRO=1 (T-26/T-27 gate).
 //
-// Precondition: an Active console session of a standard test user must already
-// exist. The product and these tests never AutoLogon, never LogonUser to create
-// an interactive session, and never unlock. Name the logged-on standard user
-// with DAD_JOKE_E2E_CONSOLE_USER (samAccount / local username). When the env
-// var is unset or that user has no Active WTS session, the test skips with a
-// clear message.
+// Precondition (when the gate is on): DAD_JOKE_E2E_CONSOLE_USER must name an
+// already Active console standard user. The product and these tests never
+// AutoLogon, never LogonUser to create an interactive session, and never unlock.
+// Missing CONSOLE_USER or no Active session → t.Fatalf (an explicitly requested
+// Pro run must not go green without testing).
 //
 //	$env:DAD_JOKE_E2E_WIN11_PRO='1'
 //	$env:DAD_JOKE_E2E_CONSOLE_USER='child'
@@ -31,17 +31,15 @@ import (
 // Windows 11 Pro workstation). Maintainers run them locally before merge.
 func requireActiveConsoleUser(t *testing.T) (user, sid string, sessionID uint32) {
 	t.Helper()
-	if !win11ProInteractive(t) {
-		return "", "", 0
-	}
+	win11ProInteractive(t)
 	user = strings.TrimSpace(os.Getenv("DAD_JOKE_E2E_CONSOLE_USER"))
 	if user == "" {
-		t.Skip("DAD_JOKE_E2E_CONSOLE_USER unset; need an already Active console standard user (tests never AutoLogon/LogonUser/unlock)")
+		t.Fatal("DAD_JOKE_E2E_CONSOLE_USER is required when DAD_JOKE_E2E_WIN11_PRO=1; name an already Active console standard user (tests never AutoLogon/LogonUser/unlock)")
 	}
 	sid = userSID(t, user)
 	id, state, ok := findUserSession(t, user)
 	if !ok || !strings.EqualFold(state, "Active") {
-		t.Skipf("no Active WTS session for %q (state=%q); log that standard user on at the console first", user, state)
+		t.Fatalf("DAD_JOKE_E2E_CONSOLE_USER=%q has no Active WTS session (state=%q); log that standard user on at the console first", user, state)
 	}
 	return user, sid, id
 }
@@ -138,9 +136,6 @@ if ($p) { 'alive' } else { 'dead' }
 
 func TestLogonHoursPro_ActiveForbiddenLogsOff(t *testing.T) {
 	user, sid, _ := requireActiveConsoleUser(t)
-	if user == "" {
-		return
-	}
 	backupLocalGPO(t)
 	t.Cleanup(func() { restoreUserHoursAll(t, user) })
 
@@ -177,9 +172,6 @@ func TestLogonHoursPro_ActiveForbiddenLogsOff(t *testing.T) {
 
 func TestLogonHoursPro_ActiveAllowedStays(t *testing.T) {
 	user, sid, _ := requireActiveConsoleUser(t)
-	if user == "" {
-		return
-	}
 	backupLocalGPO(t)
 	t.Cleanup(func() { restoreUserHoursAll(t, user) })
 
@@ -196,9 +188,7 @@ func TestLogonHoursPro_ActiveAllowedStays(t *testing.T) {
 }
 
 func TestLogonHoursPro_AlreadyLoggedOffNoop(t *testing.T) {
-	if !win11ProInteractive(t) {
-		return
-	}
+	win11ProInteractive(t)
 	backupLocalGPO(t)
 	user, pass := createStandardUser(t, "djlhpro_")
 	sid := userSID(t, user)
@@ -222,9 +212,6 @@ func TestLogonHoursPro_AlreadyLoggedOffNoop(t *testing.T) {
 
 func TestLogonHoursPro_DisconnectLeavesProcesses_AgentUsesLogoff(t *testing.T) {
 	user, sid, sessID := requireActiveConsoleUser(t)
-	if user == "" {
-		return
-	}
 	backupLocalGPO(t)
 	t.Cleanup(func() { restoreUserHoursAll(t, user) })
 
