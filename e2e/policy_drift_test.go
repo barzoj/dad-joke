@@ -23,13 +23,16 @@ func (m *mockPolicyAPI) waitAppliedOK(t *testing.T, want int32, timeout time.Dur
 		m.mu.Lock()
 		beats := append([]policyHit(nil), m.beats...)
 		m.mu.Unlock()
-		for i := len(beats) - 1; i >= 0; i-- {
-			if beats[i].Applied == want {
-				return true
-			}
+		// Require the latest heartbeat to report want (not any historical beat).
+		if len(beats) > 0 && beats[len(beats)-1].Applied == want {
+			return true
 		}
 		if time.Now().After(deadline) {
-			t.Logf("waitAppliedOK: timed out waiting for applied_policy_version=%d", want)
+			last := int32(-1)
+			if len(beats) > 0 {
+				last = beats[len(beats)-1].Applied
+			}
+			t.Logf("waitAppliedOK: timed out waiting for applied_policy_version=%d (latest=%d)", want, last)
 			return false
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -317,19 +320,48 @@ func TestPolicyDrift_LogonHoursRestored(t *testing.T) {
 	deny := policy.AllDeniedHours()
 	mock.SetDocument(1, hoursDocForSID(sid, deny))
 	installPolicyAgentShortDrift(t, mock)
-	registerDriftPolicyCleanup(t, mock, 2,
-		func(t *testing.T) bool {
-			t.Helper()
-			// Empty extras restores captured previous (/times:all) → LogonUser must succeed.
+	// Hours cleanup is custom: after tamper+/times:all + drift re-apply, ADSI
+	// GetLogonHours can still read the tampered "all" mask while LSA enforces
+	// deny. Empty-doc restore then sees Previous==stale ADSI and skips
+	// SetLogonHours. Bounce to a distinct mask first so the agent actually
+	// writes, then push empty so removal restores captured previous.
+	t.Cleanup(func() {
+		hoursGone := func() bool {
 			tok, err := logonUser(user, ".", pass, logonInteractive)
 			if err != nil {
 				return false
 			}
 			_ = tok.Close()
 			return true
-		},
-		func(t *testing.T) { restoreUserHoursAll(t, user) },
-	)
+		}
+		cleared := false
+		if serviceIsRunning(t) {
+			bounce := policy.AllDeniedHours()
+			policy.SetHourBit(bounce, time.Saturday, 0, true)
+			mock.SetDocument(2, hoursDocForSID(sid, bounce))
+			if mock.waitAppliedOK(t, 2, 120*time.Second) {
+				mock.SetDocument(3, e2eEmptyDoc())
+				if mock.waitAppliedOK(t, 3, 120*time.Second) {
+					deadline := time.Now().Add(90 * time.Second)
+					for {
+						if hoursGone() {
+							cleared = true
+							break
+						}
+						if time.Now().After(deadline) {
+							break
+						}
+						time.Sleep(500 * time.Millisecond)
+					}
+				}
+			}
+		}
+		if cleared {
+			return
+		}
+		restoreUserHoursAll(t, user)
+		t.Errorf("drift cleanup: agent empty-policy path did not clear; fell back to direct delete")
+	})
 	mock.waitApplied(t, 1, 180*time.Second)
 	assertLogonUserHours(t, user, pass, errorInvalidLogonHours, "after deny-all mask")
 
