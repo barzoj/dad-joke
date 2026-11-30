@@ -22,7 +22,10 @@ import (
 //
 // Off by default (t.Skip) unless DAD_JOKE_E2E_WIN11_PRO=1 and DAD_JOKE_BIN is set.
 // Requires DAD_JOKE_E2E_CONSOLE_USER naming an already Active console standard
-// user (tests never AutoLogon/LogonUser/logoff/kill/restart AppIDSvc).
+// user for HKU cases (tests never AutoLogon/logoff/kill/restart AppIDSvc).
+// AppLocker launch uses a throwaway standard user + CreateProcessWithLogonW
+// (same helpers as TestAppLockerPro_*), assigned via vars.CHILD_SID — elevated
+// admin shells lack SeTcbPrivilege for WTSQueryUserToken.
 //
 //	$env:DAD_JOKE_E2E_WIN11_PRO='1'
 //	$env:DAD_JOKE_E2E_CONSOLE_USER='child'
@@ -104,10 +107,15 @@ func TestAssignmentPro_OpenRemovesRestriction(t *testing.T) {
 }
 
 func TestAssignmentPro_AppLockerBlockThenOpen(t *testing.T) {
-	user, sid, sessionID := requireActiveConsoleUser(t)
+	// Gate: CONSOLE_USER must be set when Pro is on (same as sibling suites).
+	// Probe identity is a throwaway standard user so CPWL works from elevated
+	// admin without SeTcbPrivilege (WTSQueryUserToken).
+	_ = requireActiveConsoleUser(t)
 	backupLocalGPO(t)
 	backupAppLocker(t)
 
+	user, pass := createStandardUser(t, "djap_")
+	sid := userSID(t, user)
 	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
 	hash := extractAppLockerHashData(t, denyXML)
 
@@ -120,12 +128,12 @@ func TestAssignmentPro_AppLockerBlockThenOpen(t *testing.T) {
 	installPolicyAgent(t, mock)
 	mock.waitApplied(t, 1, 180*time.Second)
 
-	assertConsoleSessionDeniedByAppLocker(t, sessionID, user, probe)
+	assertProUserDeniedByAppLocker(t, user, pass, probe)
 
 	open := resolveAssignmentDoc(t, []string{}, store.AssignmentVars{})
 	mock.SetDocument(2, open)
 	mock.waitApplied(t, 2, 180*time.Second)
-	assertConsoleSessionMustLaunch(t, sessionID, user, probe, "after open assignment + T-27 AppLocker cache flush")
+	assertProUserMustLaunch(t, user, pass, probe, "after open assignment + T-27 AppLocker cache flush")
 }
 
 var appLockerHashDataRE = regexp.MustCompile(`(?i)Data="(0x)?([0-9a-f]{64})"`)
