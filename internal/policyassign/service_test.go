@@ -268,6 +268,62 @@ func TestPut_PolicyVersionConflictRetried(t *testing.T) {
 	}
 }
 
+func TestReconcileAll_PolicyVersionConflictRetried(t *testing.T) {
+	t.Parallel()
+	base := memory.New()
+	seed(t, base)
+	as := &store.Assignment{
+		TenantID: tenant, MachineID: machine, Version: 1,
+		ProfileIDs: []string{policyprofile.IDSchoolHours},
+		Vars:       store.AssignmentVars{ChildSID: childSID},
+		UpdatedAt:  time.Now().UTC(),
+	}
+	if err := base.Assignments().Put(context.Background(), as, 0); err != nil {
+		t.Fatal(err)
+	}
+	st := &conflictOncePolicyStore{Store: base, remaining: 1}
+	n, err := (&policyassign.Service{Store: st}).ReconcileAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("wrote %d want 1", n)
+	}
+	if st.puts < 2 {
+		t.Fatalf("expected retry puts >=2, got %d", st.puts)
+	}
+	pol, err := base.Policies().Get(context.Background(), tenant, machine)
+	if err != nil || pol.Version != 1 {
+		t.Fatalf("converged: %v %+v", err, pol)
+	}
+}
+
+func TestFanOut_PolicyVersionConflictRetried(t *testing.T) {
+	t.Parallel()
+	base := memory.New()
+	seed(t, base)
+	as := &store.Assignment{
+		TenantID: tenant, MachineID: machine, Version: 1,
+		ProfileIDs: []string{policyprofile.IDSchoolHours},
+		Vars:       store.AssignmentVars{ChildSID: childSID},
+		UpdatedAt:  time.Now().UTC(),
+	}
+	if err := base.Assignments().Put(context.Background(), as, 0); err != nil {
+		t.Fatal(err)
+	}
+	st := &conflictOncePolicyStore{Store: base, remaining: 1}
+	n, err := (&policyassign.Service{Store: st}).FanOut(context.Background(), policyprofile.IDSchoolHours)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("wrote %d want 1", n)
+	}
+	if st.puts < 2 {
+		t.Fatalf("expected retry puts >=2, got %d", st.puts)
+	}
+}
+
 func TestPut_PersistentPolicyFailureGivesErrPolicyWrite_ReconcileConverges(t *testing.T) {
 	t.Parallel()
 	base := memory.New()

@@ -341,24 +341,9 @@ func (s *Service) recompileMany(ctx context.Context, assignments []store.Assignm
 }
 
 func (s *Service) recompileOne(ctx context.Context, a store.Assignment) (bool, error) {
-	profiles, err := s.loadProfiles(ctx, a.ProfileIDs)
-	if err != nil {
-		return false, err
-	}
-	resolved, err := policyresolve.Resolve(policyresolve.Input{
-		ProfileIDs: a.ProfileIDs,
-		Overrides:  a.Overrides,
-		Vars:       a.Vars,
-		Profiles:   profiles,
-	})
-	if err != nil {
-		return false, err
-	}
-	rev := &store.PolicySourceRev{
-		AssignmentVersion: a.Version,
-		ProfileVersions:   resolved.ProfileVersions,
-	}
-	_, written, err := s.writePolicyIfChanged(ctx, a.TenantID, a.MachineID, resolved.Document, rev)
+	// Same bounded policy-version retry as Put (re-read, re-resolve, write).
+	rev := &store.PolicySourceRev{AssignmentVersion: a.Version}
+	_, written, err := s.writePolicyWithRetry(ctx, a.TenantID, a.MachineID, a.ProfileIDs, a.Overrides, a.Vars, rev)
 	return written, err
 }
 
