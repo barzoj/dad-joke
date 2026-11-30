@@ -125,7 +125,7 @@ func (osHost) CurrentProcessSID() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return tokUser.User.Sid.String()
+	return tokUser.User.Sid.String(), nil
 }
 
 func sidToAccountName(sid string) (string, error) {
