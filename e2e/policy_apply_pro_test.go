@@ -10,21 +10,19 @@ import (
 	"time"
 )
 
-// win11ProInteractive is off by default so hosted CI neither skip-fails nor hangs.
-// Local Windows 11 Pro workstation (elevated). DAD_JOKE_BIN must be an absolute
-// path; go test's working directory is e2e, so a relative .\dad-joke.exe misses
-// the binary. A standard user must be at the console for the logged-on cases:
+// win11ProInteractive gates Windows 11 Pro interactive cases. Off by default
+// so hosted CI neither fails nor hangs: when DAD_JOKE_E2E_WIN11_PRO is not "1",
+// it calls t.Skip (SKIP, never vacuous PASS). Local Pro workstation (elevated);
+// DAD_JOKE_BIN must be an absolute path (go test cwd is e2e).
 //
 //	$env:DAD_JOKE_E2E_WIN11_PRO='1'
 //	$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
 //	go test -tags=e2e -timeout 30m ./e2e -run 'TestPolicyApplyPro_'
-func win11ProInteractive(t *testing.T) bool {
+func win11ProInteractive(t *testing.T) {
 	t.Helper()
 	if os.Getenv("DAD_JOKE_E2E_WIN11_PRO") != "1" {
-		t.Log("DAD_JOKE_E2E_WIN11_PRO is not 1; Windows 11 Pro interactive cases not run")
-		return false
+		t.Skip("DAD_JOKE_E2E_WIN11_PRO is not 1; Windows 11 Pro interactive cases not run")
 	}
-	return true
 }
 
 func consoleUserSID(t *testing.T) string {
@@ -57,9 +55,7 @@ Get-ChildItem 'Registry::HKEY_USERS' |
 }
 
 func TestPolicyApplyPro_LoggedOnDisableTaskMgrAndControlPanel(t *testing.T) {
-	if !win11ProInteractive(t) {
-		return
-	}
+	win11ProInteractive(t)
 	backupLocalGPO(t)
 	sid := consoleUserSID(t)
 	t.Cleanup(func() {
@@ -89,9 +85,7 @@ func TestPolicyApplyPro_LoggedOnDisableTaskMgrAndControlPanel(t *testing.T) {
 }
 
 func TestPolicyApplyPro_LoggedOffThenLogonMaterializesHKU(t *testing.T) {
-	if !win11ProInteractive(t) {
-		return
-	}
+	win11ProInteractive(t)
 	backupLocalGPO(t)
 	user, _ := createStandardUser(t, "djpro_")
 	sid := userSID(t, user)
@@ -132,9 +126,7 @@ func TestPolicyApplyPro_LoggedOffThenLogonMaterializesHKU(t *testing.T) {
 }
 
 func TestPolicyApplyPro_RemoveOursKeepsForeign(t *testing.T) {
-	if !win11ProInteractive(t) {
-		return
-	}
+	win11ProInteractive(t)
 	backupLocalGPO(t)
 	seedForeignMachinePol(t)
 	mock := startMockPolicyAPI(t)
@@ -154,9 +146,7 @@ func TestPolicyApplyPro_RemoveOursKeepsForeign(t *testing.T) {
 }
 
 func TestPolicyApplyPro_KeyOutsideAllowlistRefused(t *testing.T) {
-	if !win11ProInteractive(t) {
-		return
-	}
+	win11ProInteractive(t)
 	backupLocalGPO(t)
 	mock := startMockPolicyAPI(t)
 	doc := e2eEmptyDoc()
@@ -176,9 +166,7 @@ func TestPolicyApplyPro_KeyOutsideAllowlistRefused(t *testing.T) {
 }
 
 func TestPolicyApplyPro_AdminSessionRemainsUsable(t *testing.T) {
-	if !win11ProInteractive(t) {
-		return
-	}
+	win11ProInteractive(t)
 	backupLocalGPO(t)
 	mock := startMockPolicyAPI(t)
 	doc := e2eEmptyDoc()

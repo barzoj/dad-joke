@@ -2,6 +2,7 @@ package policyapply
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -500,14 +501,14 @@ func TestNotifyDesiredDoesNotBlock(t *testing.T) {
 	}
 }
 
-func TestIgnoresLogonHoursExtras(t *testing.T) {
+func TestAppliesLogonHoursExtras(t *testing.T) {
 	t.Parallel()
 	host := newFakeHost()
 	doc := emptyPolicyDoc()
 	doc["machine"] = []any{dwordEntry(`Software\Policies\DadJoke`, "Marker", 1)}
 	doc["extras"] = map[string]any{
 		"logon_hours": []any{
-			map[string]any{"sid": testSID, "hours": "AAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+			map[string]any{"sid": testSID, "hours": base64.StdEncoding.EncodeToString(policy.AllDeniedHours())},
 		},
 	}
 	l, _ := testLoop(t, host, &fakeAPI{body: policyBody(1, doc)})
@@ -516,7 +517,13 @@ func TestIgnoresLogonHoursExtras(t *testing.T) {
 		t.Fatal(err)
 	}
 	if l.Applied.Get() != 1 {
-		t.Fatalf("applied=%d (extras.logon_hours must be ignored)", l.Applied.Get())
+		t.Fatalf("applied=%d", l.Applied.Get())
+	}
+	host.mu.Lock()
+	got := host.logonHours[testSID]
+	host.mu.Unlock()
+	if !policy.HoursEqual(got, policy.AllDeniedHours()) {
+		t.Fatalf("logon hours not applied: %x", got)
 	}
 }
 

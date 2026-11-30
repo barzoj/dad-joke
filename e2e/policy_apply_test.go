@@ -134,6 +134,7 @@ func (m *mockPolicyAPI) waitApplied(t *testing.T, want int32, timeout time.Durat
 	for {
 		m.mu.Lock()
 		beats := append([]policyHit(nil), m.beats...)
+		facts := append([]string(nil), m.facts...)
 		m.mu.Unlock()
 		for i := len(beats) - 1; i >= 0; i-- {
 			if beats[i].Applied == want {
@@ -141,7 +142,7 @@ func (m *mockPolicyAPI) waitApplied(t *testing.T, want int32, timeout time.Durat
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for applied_policy_version=%d; last=%v", want, beats)
+			t.Fatalf("timed out waiting for applied_policy_version=%d; last=%v facts=%v", want, beats, facts)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}

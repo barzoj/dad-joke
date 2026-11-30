@@ -7,8 +7,9 @@ import (
 	"github.com/barzoj/dad-joke/internal/gpreg"
 )
 
-// Host is the OS seam: files, ACLs, live registry, policy refresh, and
-// AppLocker / AppIDSvc. Unit tests inject fakes so they run on Linux.
+// Host is the OS seam: files, ACLs, live registry, policy refresh,
+// AppLocker / AppIDSvc, and SAM logon hours / WTS session logoff.
+// Unit tests inject fakes so they run on Linux.
 type Host interface {
 	ReadFile(path string) ([]byte, error)
 	WriteFile(path string, data []byte) error
@@ -22,6 +23,18 @@ type Host interface {
 	GetAppLockerPolicyXML(ctx context.Context) (string, error)
 	SetAppLockerPolicyXML(ctx context.Context, xml string) error
 	FlushAppLockerCache(ctx context.Context) error
+	GetLogonHours(sid string) ([]byte, error)
+	SetLogonHours(sid string, hours []byte) error
+	EnumerateSessions(ctx context.Context) ([]HostSession, error)
+	LogoffSession(ctx context.Context, sessionID uint32) error
+	CurrentProcessSID() (string, error)
+}
+
+// HostSession is one interactive WTS session (Session 0 omitted by EnumerateSessions).
+type HostSession struct {
+	ID      uint32
+	UserSID string
+	State   string // active | locked | disconnected
 }
 
 // LiveScope selects HKLM vs HKU\<SID>.
