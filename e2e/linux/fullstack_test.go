@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/barzoj/dad-joke/internal/policycatalog"
+	"github.com/barzoj/dad-joke/internal/policyprofile"
 	"github.com/barzoj/dad-joke/internal/server"
 	mongostore "github.com/barzoj/dad-joke/internal/store/mongo"
 	"github.com/google/uuid"
@@ -66,6 +67,9 @@ func openStore(t *testing.T) *mongostore.Store {
 	}
 	if err := policycatalog.Seed(ctx, st); err != nil {
 		t.Fatalf("Seed policy catalog: %v", err)
+	}
+	if err := policyprofile.Seed(ctx, st); err != nil {
+		t.Fatalf("Seed policy profiles: %v", err)
 	}
 	return st
 }
@@ -573,6 +577,41 @@ func TestTC16_FullStackAccountTokenAgentMCPScript(t *testing.T) {
 		t.Fatalf("unknown definition want 404, got %d %s", code, raw)
 	}
 
+	// T-31: builtin profiles list/get (ControlAPI + MCP manage_profile).
+	code, raw = postJSON(t, http.MethodGet, base+"/v1/profiles", "", nil)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("unauth profiles want 401, got %d %s", code, raw)
+	}
+	code, raw = postJSON(t, http.MethodGet, base+"/v1/profiles", patA, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET profiles: %d %s", code, raw)
+	}
+	var httpProfiles []map[string]any
+	if err := json.Unmarshal(raw, &httpProfiles); err != nil {
+		t.Fatal(err)
+	}
+	httpProfAny := make([]any, len(httpProfiles))
+	for i := range httpProfiles {
+		httpProfAny[i] = httpProfiles[i]
+	}
+	assertExactProfileIDs(t, httpProfAny)
+	code, raw = postJSON(t, http.MethodGet, base+"/v1/profiles/builtin%3Anope", patA, nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("unknown profile want 404, got %d %s", code, raw)
+	}
+	profilesObj := decodeToolJSON(t, callTool(t, mcpA, "manage_profile", map[string]any{
+		"action": "list",
+	})).(map[string]any)
+	mcpProfiles, _ := profilesObj["profiles"].([]any)
+	assertExactProfileIDs(t, mcpProfiles)
+	gotProf := decodeToolJSON(t, callTool(t, mcpA, "manage_profile", map[string]any{
+		"action": "get",
+		"id":     policyprofile.IDSchoolHours,
+	})).(map[string]any)
+	if gotProf["id"] != policyprofile.IDSchoolHours {
+		t.Fatalf("manage_profile get = %v", gotProf)
+	}
+
 	pol := decodeToolJSON(t, callTool(t, mcpA, "set_policy", map[string]any{
 		"machine_id":       machineID,
 		"expected_version": 0,
@@ -898,6 +937,21 @@ func assertExactCatalogIDs(t *testing.T, defs []any) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("catalog ids=%v want %v", got, want)
+	}
+}
+
+func assertExactProfileIDs(t *testing.T, profiles []any) {
+	t.Helper()
+	got := make([]string, 0, len(profiles))
+	for _, p := range profiles {
+		m, _ := p.(map[string]any)
+		id, _ := m["id"].(string)
+		got = append(got, id)
+	}
+	sort.Strings(got)
+	want := append([]string(nil), policyprofile.ExpectedBuiltinIDs...)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("profile ids=%v want %v", got, want)
 	}
 }
 

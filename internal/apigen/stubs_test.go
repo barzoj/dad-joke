@@ -575,16 +575,52 @@ func (s controlStub) GetPolicyDefinition(_ context.Context, req controlapi.GetPo
 	return controlapi.GetPolicyDefinition200JSONResponse(samplePolicyDefinition()), nil
 }
 
+func (s controlStub) ListProfiles(context.Context, controlapi.ListProfilesRequestObject) (controlapi.ListProfilesResponseObject, error) {
+	if s.mode == "unauthorized" {
+		return controlapi.ListProfiles401JSONResponse{
+			Code: "unauthorized", Message: "missing or invalid token", RequestId: "req-profile-401",
+		}, nil
+	}
+	return controlapi.ListProfiles200JSONResponse{sampleProfile()}, nil
+}
+
+func (s controlStub) GetProfile(_ context.Context, req controlapi.GetProfileRequestObject) (controlapi.GetProfileResponseObject, error) {
+	if s.mode == "not_found" || req.Id == "builtin:nope" {
+		return controlapi.GetProfile404JSONResponse{
+			Code: "not_found", Message: "profile not found", RequestId: "req-profile-404",
+		}, nil
+	}
+	return controlapi.GetProfile200JSONResponse(sampleProfile()), nil
+}
+
 func samplePolicyDefinition() controlapi.PolicyDefinition {
 	return controlapi.PolicyDefinition{
 		Id:           "builtin:disable_taskmgr",
-		Source:       controlapi.Builtin,
+		Source:       controlapi.DadJokeCommonPolicyDefinitionSourceBuiltin,
 		Class:        controlapi.DadJokeCommonPolicyDefinitionClassUser,
 		DisplayName:  "Remove Task Manager",
 		Explain:      "Prevent starting Task Manager",
 		ParamsSchema: map[string]any{"type": "object"},
 		Emits:        []string{"users"},
 		ImportRev:    1,
+	}
+}
+
+func sampleProfile() controlapi.Profile {
+	return controlapi.Profile{
+		Id:          "builtin:lockdown_ui",
+		Source:      controlapi.DadJokeCommonProfileSourceBuiltin,
+		Name:        "Lock down UI",
+		Description: "Remove Task Manager and Control Panel",
+		Version:     1,
+		ImportRev:   1,
+		Settings: []controlapi.ProfileSetting{
+			{
+				DefinitionId: "builtin:disable_taskmgr",
+				State:        controlapi.Enabled,
+				Params:       map[string]any{"sid": "$CHILD_SID"},
+			},
+		},
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 
 	djmcp "github.com/barzoj/dad-joke/internal/mcp"
 	"github.com/barzoj/dad-joke/internal/policycatalog"
+	"github.com/barzoj/dad-joke/internal/policyprofile"
 	"github.com/barzoj/dad-joke/internal/server"
 	"github.com/barzoj/dad-joke/internal/store/memory"
 	"github.com/google/uuid"
@@ -24,6 +25,9 @@ func TestMCP_StructuredContentWireObject(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
 	if err := policycatalog.Seed(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	if err := policyprofile.Seed(context.Background(), st); err != nil {
 		t.Fatal(err)
 	}
 	_, pat := seedPAT(t, st, "mcp-sc-"+uuid.NewString()[:8])
@@ -109,6 +113,12 @@ func TestMCP_StructuredContentWireObject(t *testing.T) {
 	})
 	assertWireObjectResult(t, catalog, false)
 	assertWireListField(t, catalog, "definitions", 1)
+
+	profiles := callToolWire(t, mcpURL, pat, 24, "manage_profile", map[string]any{
+		"action": "list",
+	})
+	assertWireObjectResult(t, profiles, false)
+	assertWireListField(t, profiles, "profiles", 3)
 
 	job := callToolWire(t, mcpURL, pat, 16, "run_script", map[string]any{
 		"machine_id": machineID,

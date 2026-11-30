@@ -103,6 +103,7 @@ async function main() {
       "get_usage",
       "manage_agent_tokens",
       "search_policy_catalog",
+      "manage_profile",
     ];
     if (names.size !== need.length) {
       fail(`tools/list count=${names.size} want ${need.length}`);
@@ -190,6 +191,20 @@ async function main() {
       fail(`search_policy_catalog missing disable_taskmgr: ${JSON.stringify(payload)}`);
     }
     console.log("search_policy_catalog ok");
+
+    res = await callTool(client, "manage_profile", { action: "list" });
+    payload = structuredPayload(res);
+    const profiles = assertArrayField(payload, "profiles", 3);
+    const gotProfileIDs = profiles.map((p) => p.id).sort();
+    const wantProfileIDs = [
+      "builtin:block_exe",
+      "builtin:lockdown_ui",
+      "builtin:school_hours",
+    ];
+    if (JSON.stringify(gotProfileIDs) !== JSON.stringify(wantProfileIDs)) {
+      fail(`manage_profile list ids=${JSON.stringify(gotProfileIDs)} want ${JSON.stringify(wantProfileIDs)}`);
+    }
+    console.log("manage_profile list ok");
 
     res = await callTool(client, "run_script", {
       machine_id: machineID,

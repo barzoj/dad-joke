@@ -148,6 +148,35 @@ type PolicyDefinition struct {
 	ImportRev    int32
 }
 
+// ProfileSource identifies who authored a profile (blueprint).
+const (
+	ProfileSourceBuiltin = "builtin"
+)
+
+// ProfileSettingState is enabled | disabled.
+const (
+	ProfileSettingEnabled  = "enabled"
+	ProfileSettingDisabled = "disabled"
+)
+
+// ProfileSetting references a catalog definition_id only — no registry key.
+type ProfileSetting struct {
+	DefinitionID string         `json:"definition_id"`
+	State        string         `json:"state"` // enabled | disabled
+	Params       map[string]any `json:"params"`
+}
+
+// Profile is a product-global blueprint (no tenant_id for builtins).
+type Profile struct {
+	ID          string
+	Source      string // builtin
+	Name        string
+	Description string
+	Version     int32
+	Settings    []ProfileSetting
+	ImportRev   int32
+}
+
 // JobStatus is the job state machine.
 type JobStatus string
 

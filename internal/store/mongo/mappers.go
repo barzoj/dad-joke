@@ -341,6 +341,76 @@ func definitionFromDoc(d definitionDoc) *store.PolicyDefinition {
 	}
 }
 
+type profileSettingDoc struct {
+	DefinitionID string         `bson:"definition_id"`
+	State        string         `bson:"state"`
+	Params       map[string]any `bson:"params"`
+}
+
+type profileDoc struct {
+	ID          string              `bson:"_id"` // same as id
+	ProfileID   string              `bson:"id"`
+	Source      string              `bson:"source"`
+	Name        string              `bson:"name"`
+	Description string              `bson:"description"`
+	Version     int32               `bson:"version"`
+	Settings    []profileSettingDoc `bson:"settings"`
+	ImportRev   int32               `bson:"import_rev"`
+}
+
+func profileToDoc(p *store.Profile) profileDoc {
+	settings := make([]profileSettingDoc, 0, len(p.Settings))
+	for _, s := range p.Settings {
+		params := map[string]any{}
+		if s.Params != nil {
+			raw, err := json.Marshal(s.Params)
+			if err == nil {
+				_ = json.Unmarshal(raw, &params)
+			} else {
+				params = s.Params
+			}
+		}
+		settings = append(settings, profileSettingDoc{
+			DefinitionID: s.DefinitionID,
+			State:        s.State,
+			Params:       params,
+		})
+	}
+	return profileDoc{
+		ID: p.ID, ProfileID: p.ID, Source: p.Source,
+		Name: p.Name, Description: p.Description,
+		Version: p.Version, Settings: settings, ImportRev: p.ImportRev,
+	}
+}
+
+func profileFromDoc(d profileDoc) *store.Profile {
+	settings := make([]store.ProfileSetting, 0, len(d.Settings))
+	for _, s := range d.Settings {
+		params := map[string]any{}
+		if s.Params != nil {
+			raw, err := json.Marshal(s.Params)
+			if err == nil {
+				_ = json.Unmarshal(raw, &params)
+			} else {
+				params = s.Params
+			}
+		}
+		settings = append(settings, store.ProfileSetting{
+			DefinitionID: s.DefinitionID,
+			State:        s.State,
+			Params:       params,
+		})
+	}
+	id := d.ProfileID
+	if id == "" {
+		id = d.ID
+	}
+	return &store.Profile{
+		ID: id, Source: d.Source, Name: d.Name, Description: d.Description,
+		Version: d.Version, Settings: settings, ImportRev: d.ImportRev,
+	}
+}
+
 type jobDoc struct {
 	ID             string     `bson:"_id"`
 	TenantID       string     `bson:"tenant_id"`

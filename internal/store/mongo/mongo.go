@@ -26,6 +26,7 @@ const (
 	collMachines          = "machines"
 	collPolicies          = "policies"
 	collPolicyDefinitions = "policy_definitions"
+	collProfiles          = "profiles"
 	collJobs              = "jobs"
 	collEvents            = "events"
 	collFacts             = "facts"
@@ -122,6 +123,7 @@ func (s *Store) Tokens() store.TokenStore                       { return tokenSt
 func (s *Store) Machines() store.MachineStore                   { return machineStore{s} }
 func (s *Store) Policies() store.PolicyStore                    { return policyStore{s} }
 func (s *Store) PolicyDefinitions() store.PolicyDefinitionStore { return definitionStore{s} }
+func (s *Store) Profiles() store.ProfileStore                   { return profileStore{s} }
 func (s *Store) Jobs() store.JobStore                           { return jobStore{s} }
 func (s *Store) Events() store.EventStore                       { return eventStore{s} }
 func (s *Store) Facts() store.FactStore                         { return factStore{s} }

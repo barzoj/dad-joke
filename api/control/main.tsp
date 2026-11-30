@@ -6,6 +6,7 @@ import "../common/facts.tsp";
 import "../common/jobs.tsp";
 import "../common/policy.tsp";
 import "../common/policy_catalog.tsp";
+import "../common/profiles.tsp";
 
 using TypeSpec.Http;
 using TypeSpec.OpenAPI;
@@ -674,6 +675,42 @@ interface PolicyDefinitions {
     @statusCode _: 200;
     @header contentType: "application/json";
     @body body: PolicyDefinition;
+  } | StandardErrors;
+}
+
+/**
+ * Product-global policy profiles / blueprints (builtins only today).
+ * Auth required (PAT or session). Profiles have no tenant_id — every
+ * authenticated caller sees the same seeded set. No write/create in this
+ * surface; seed is server-startup upsert only. Tenant CRUD is out of scope.
+ */
+@route("/v1/profiles")
+interface Profiles {
+  /**
+   * List all seeded profiles (builtins). Empty list is `[]`, never null.
+   */
+  @get
+  @operationId("listProfiles")
+  op list(): {
+    @statusCode _: 200;
+    @header contentType: "application/json";
+    @body body: Profile[];
+  } | StandardErrors;
+
+  /**
+   * Get one profile by id (e.g. `builtin:school_hours`).
+   * Unknown id → 404.
+   */
+  @get
+  @route("{id}")
+  @operationId("getProfile")
+  op get(
+    /** Profile id. */
+    @path id: string
+  ): {
+    @statusCode _: 200;
+    @header contentType: "application/json";
+    @body body: Profile;
   } | StandardErrors;
 }
 
