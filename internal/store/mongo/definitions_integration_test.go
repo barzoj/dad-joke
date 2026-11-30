@@ -2,6 +2,8 @@ package mongo
 
 import (
 	"context"
+	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/barzoj/dad-joke/internal/policycatalog"
@@ -17,8 +19,19 @@ func TestPolicyDefinitions_SeedIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(first) != len(policycatalog.BuiltinIDs()) {
-		t.Fatalf("got %d", len(first))
+	gotIDs := make([]string, len(first))
+	for i, d := range first {
+		gotIDs[i] = d.ID
+	}
+	sort.Strings(gotIDs)
+	wantIDs := []string{
+		"builtin:applocker.block_exe",
+		"builtin:disable_taskmgr",
+		"builtin:logon_hours",
+		"builtin:no_control_panel",
+	}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Fatalf("ids=%v want %v", gotIDs, wantIDs)
 	}
 	if err := policycatalog.Seed(ctx, st); err != nil {
 		t.Fatal(err)

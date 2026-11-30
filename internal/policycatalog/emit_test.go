@@ -25,7 +25,7 @@ func TestEmit_ValidEachBuiltin_PassesT25(t *testing.T) {
 			name: "logon_hours",
 			id:   policycatalog.IDLogonHours,
 			params: map[string]any{
-				"sid": childSID, "time_zone": "UTC",
+				"sid": childSID,
 				"allowed": []any{
 					map[string]any{"days": []any{"mo", "tu", "we", "th", "fr"}, "start_hour": 8, "end_hour": 20},
 				},
@@ -93,8 +93,7 @@ func TestEmit_RejectionTable_AC4(t *testing.T) {
 			name: "logon_hours_missing_sid",
 			id:   policycatalog.IDLogonHours,
 			params: map[string]any{
-				"time_zone": "UTC",
-				"allowed":   []any{map[string]any{"days": []any{"mo"}, "start_hour": 8, "end_hour": 9}},
+				"allowed": []any{map[string]any{"days": []any{"mo"}, "start_hour": 8, "end_hour": 9}},
 			},
 			want: "sid",
 		},
@@ -141,7 +140,7 @@ func TestEmit_RejectionTable_AC4(t *testing.T) {
 			name: "privileged_Administrators",
 			id:   policycatalog.IDLogonHours,
 			params: map[string]any{
-				"sid": "S-1-5-32-544", "time_zone": "UTC",
+				"sid":     "S-1-5-32-544",
 				"allowed": []any{map[string]any{"days": []any{"mo"}, "start_hour": 8, "end_hour": 9}},
 			},
 			want: "privileged",
@@ -153,6 +152,12 @@ func TestEmit_RejectionTable_AC4(t *testing.T) {
 				"sid": "S-1-5-21-1-2-3-500", "mode": "enforce", "sha256": validHash,
 			},
 			want: "RID-500",
+		},
+		{
+			name:   "malformed_sid",
+			id:     policycatalog.IDDisableTaskMgr,
+			params: map[string]any{"sid": "not-a-sid"},
+			want:   "invalid",
 		},
 		// invalid hash
 		{
@@ -190,6 +195,33 @@ func TestEmit_RejectionTable_AC4(t *testing.T) {
 			want: "user-writable",
 		},
 		{
+			name: "applocker_appdata_only",
+			id:   policycatalog.IDAppLockerBlockExe,
+			params: map[string]any{
+				"sid": childSID, "mode": "enforce",
+				"path": `%APPDATA%\Games\cheat.exe`,
+			},
+			want: "user-writable",
+		},
+		{
+			name: "applocker_localappdata_mixed_case",
+			id:   policycatalog.IDAppLockerBlockExe,
+			params: map[string]any{
+				"sid": childSID, "mode": "enforce",
+				"path": `%LocalAppData%\Games\cheat.exe`,
+			},
+			want: "user-writable",
+		},
+		{
+			name: "applocker_localappdata_forward_slashes",
+			id:   policycatalog.IDAppLockerBlockExe,
+			params: map[string]any{
+				"sid": childSID, "mode": "enforce",
+				"path": `%LOCALAPPDATA%/Games/cheat.exe`,
+			},
+			want: "user-writable",
+		},
+		{
 			name: "applocker_temp_only",
 			id:   policycatalog.IDAppLockerBlockExe,
 			params: map[string]any{
@@ -212,7 +244,7 @@ func TestEmit_RejectionTable_AC4(t *testing.T) {
 			name: "logon_hours_empty_allowed",
 			id:   policycatalog.IDLogonHours,
 			params: map[string]any{
-				"sid": childSID, "time_zone": "UTC", "allowed": []any{},
+				"sid": childSID, "allowed": []any{},
 			},
 			want: "allowed",
 		},
@@ -220,7 +252,7 @@ func TestEmit_RejectionTable_AC4(t *testing.T) {
 			name: "logon_hours_start_ge_end",
 			id:   policycatalog.IDLogonHours,
 			params: map[string]any{
-				"sid": childSID, "time_zone": "UTC",
+				"sid":     childSID,
 				"allowed": []any{map[string]any{"days": []any{"mo"}, "start_hour": 10, "end_hour": 10}},
 			},
 			want: "168",
@@ -229,26 +261,26 @@ func TestEmit_RejectionTable_AC4(t *testing.T) {
 			name: "logon_hours_invalid_day",
 			id:   policycatalog.IDLogonHours,
 			params: map[string]any{
-				"sid": childSID, "time_zone": "UTC",
+				"sid":     childSID,
 				"allowed": []any{map[string]any{"days": []any{"monday"}, "start_hour": 8, "end_hour": 9}},
 			},
 			want: "day",
 		},
 		{
-			name: "logon_hours_bad_timezone",
+			name: "logon_hours_unknown_time_zone_param",
 			id:   policycatalog.IDLogonHours,
 			params: map[string]any{
-				"sid": childSID, "time_zone": "Not/AZone",
+				"sid": childSID, "time_zone": "America/New_York",
 				"allowed": []any{map[string]any{"days": []any{"mo"}, "start_hour": 8, "end_hour": 9}},
 			},
-			want: "time_zone",
+			want: "unknown param",
 		},
 		// extra unknown params
 		{
 			name: "logon_hours_extra_param",
 			id:   policycatalog.IDLogonHours,
 			params: map[string]any{
-				"sid": childSID, "time_zone": "UTC", "extra": true,
+				"sid": childSID, "extra": true,
 				"allowed": []any{map[string]any{"days": []any{"mo"}, "start_hour": 8, "end_hour": 9}},
 			},
 			want: "unknown param",
@@ -382,10 +414,12 @@ func TestEmit_ADMX_ExactKeys(t *testing.T) {
 	}
 }
 
-func TestEmit_LogonHours_MaskShape(t *testing.T) {
+func TestEmit_LogonHours_MaskShape_LocalWallClock(t *testing.T) {
 	t.Parallel()
+	// Hours are machine-local wall-clock: Saturday 05:00–06:00 sets bit for
+	// Saturday hour 5 exactly as the agent / SAM local-time layout expects.
 	raw, err := policycatalog.Emit(policycatalog.IDLogonHours, map[string]any{
-		"sid": childSID, "time_zone": "America/New_York",
+		"sid": childSID,
 		"allowed": []any{
 			map[string]any{"days": []any{"sa"}, "start_hour": 5, "end_hour": 6},
 		},

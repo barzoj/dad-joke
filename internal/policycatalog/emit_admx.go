@@ -2,6 +2,7 @@ package policycatalog
 
 import (
 	"encoding/json"
+	"errors"
 
 	"github.com/barzoj/dad-joke/internal/policy"
 )
@@ -45,7 +46,11 @@ func emitUserDWORD(params map[string]any, key, value string, data int) (json.Raw
 		return nil, err
 	}
 	if err := policy.CheckSID(sid, "params.sid"); err != nil {
-		return nil, emitFail("params.sid", err.(*policy.Error).Msg)
+		var pe *policy.Error
+		if errors.As(err, &pe) {
+			return nil, emitFail("params.sid", pe.Msg)
+		}
+		return nil, emitFail("params.sid", err.Error())
 	}
 	doc := emptyDoc()
 	doc["users"] = map[string]any{

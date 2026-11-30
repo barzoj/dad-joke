@@ -2,9 +2,12 @@ package policycatalog_test
 
 import (
 	"context"
+	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/barzoj/dad-joke/internal/policycatalog"
+	"github.com/barzoj/dad-joke/internal/store"
 	"github.com/barzoj/dad-joke/internal/store/memory"
 )
 
@@ -19,9 +22,7 @@ func TestSeed_Idempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(first) != len(policycatalog.BuiltinIDs()) {
-		t.Fatalf("got %d defs want %d", len(first), len(policycatalog.BuiltinIDs()))
-	}
+	assertExactBuiltinIDs(t, definitionIDs(first))
 	if err := policycatalog.Seed(ctx, st); err != nil {
 		t.Fatal(err)
 	}
@@ -32,6 +33,7 @@ func TestSeed_Idempotent(t *testing.T) {
 	if len(second) != len(first) {
 		t.Fatalf("seed twice duplicated: %d → %d", len(first), len(second))
 	}
+	assertExactBuiltinIDs(t, definitionIDs(second))
 }
 
 func TestListSearch_UnknownID(t *testing.T) {
@@ -45,9 +47,7 @@ func TestListSearch_UnknownID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(all) != 4 {
-		t.Fatalf("list=%d", len(all))
-	}
+	assertExactBuiltinIDs(t, definitionIDs(all))
 	hits, err := st.PolicyDefinitions().Search(ctx, "Task Manager")
 	if err != nil {
 		t.Fatal(err)
@@ -65,5 +65,28 @@ func TestListSearch_UnknownID(t *testing.T) {
 	_, err = st.PolicyDefinitions().Get(ctx, "builtin:nope")
 	if err == nil {
 		t.Fatal("unknown id should be not found")
+	}
+}
+
+func definitionIDs(defs []store.PolicyDefinition) []string {
+	out := make([]string, len(defs))
+	for i, d := range defs {
+		out[i] = d.ID
+	}
+	return out
+}
+
+func assertExactBuiltinIDs(t *testing.T, got []string) {
+	t.Helper()
+	sorted := append([]string(nil), got...)
+	sort.Strings(sorted)
+	want := []string{
+		"builtin:applocker.block_exe",
+		"builtin:disable_taskmgr",
+		"builtin:logon_hours",
+		"builtin:no_control_panel",
+	}
+	if !reflect.DeepEqual(sorted, want) {
+		t.Fatalf("builtin ids = %v want %v", sorted, want)
 	}
 }

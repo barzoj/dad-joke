@@ -2,6 +2,7 @@ package policycatalog
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -19,8 +20,12 @@ var dayTokens = map[string]time.Weekday{
 	"sa": time.Saturday,
 }
 
+// emitLogonHours builds extras.logon_hours for the target machine's local
+// wall-clock. Standalone SAM (and the agent apply path) interpret the 168 bits
+// as local time: bit 0 = Sunday 00:00–00:59, LSB-first within each byte. The
+// weekly window params map 1:1 onto those bits — no timezone conversion.
 func emitLogonHours(params map[string]any) (json.RawMessage, error) {
-	if err := requireOnlyKeys(params, "sid", "time_zone", "allowed"); err != nil {
+	if err := requireOnlyKeys(params, "sid", "allowed"); err != nil {
 		return nil, err
 	}
 	sid, err := requireString(params, "sid")
@@ -28,14 +33,11 @@ func emitLogonHours(params map[string]any) (json.RawMessage, error) {
 		return nil, err
 	}
 	if err := policy.CheckSID(sid, "params.sid"); err != nil {
-		return nil, emitFail("params.sid", err.(*policy.Error).Msg)
-	}
-	tzName, err := requireString(params, "time_zone")
-	if err != nil {
-		return nil, err
-	}
-	if _, err := time.LoadLocation(tzName); err != nil {
-		return nil, emitFail("params.time_zone", "time_zone must be a loadable IANA zone")
+		var pe *policy.Error
+		if errors.As(err, &pe) {
+			return nil, emitFail("params.sid", pe.Msg)
+		}
+		return nil, emitFail("params.sid", err.Error())
 	}
 
 	rawAllowed, ok := params["allowed"]

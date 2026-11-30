@@ -3,6 +3,7 @@ package policycatalog
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"regexp"
 	"strings"
 
@@ -27,7 +28,11 @@ func emitAppLockerBlockExe(params map[string]any) (json.RawMessage, error) {
 		return nil, err
 	}
 	if err := policy.CheckSID(sid, "params.sid"); err != nil {
-		return nil, emitFail("params.sid", err.(*policy.Error).Msg)
+		var pe *policy.Error
+		if errors.As(err, &pe) {
+			return nil, emitFail("params.sid", pe.Msg)
+		}
+		return nil, emitFail("params.sid", err.Error())
 	}
 	mode, err := requireString(params, "mode")
 	if err != nil {
@@ -74,7 +79,7 @@ func emitAppLockerBlockExe(params map[string]any) (json.RawMessage, error) {
 			hash = "0x" + hash
 		}
 	}
-	if hasPath && isUserWritablePath(path) && !hasHash && !hasPub {
+	if hasPath && policy.IsUserWritablePath(path) && !hasHash && !hasPub {
 		return nil, emitFail("params.path", "user-writable path as the only AppLocker condition is rejected")
 	}
 
@@ -146,32 +151,4 @@ func ruleGUID(kind, sid, material string) string {
 func xmlEscapeAttr(s string) string {
 	r := strings.NewReplacer(`&`, "&amp;", `"`, "&quot;", `<`, "&lt;", `>`, "&gt;")
 	return r.Replace(s)
-}
-
-// isUserWritablePath mirrors T-27 policyapply.isUserWritablePath so catalog
-// emit refuses the same trap the agent refuses.
-func isUserWritablePath(path string) bool {
-	p := strings.TrimSpace(path)
-	p = strings.ReplaceAll(p, "/", `\`)
-	upper := strings.ToUpper(p)
-	writable := []string{
-		`%LOCALAPPDATA%`,
-		`%APPDATA%`,
-		`%USERPROFILE%`,
-		`%TEMP%`,
-		`%TMP%`,
-		`%HOMEPATH%`,
-		`%HOMEDRIVE%%HOMEPATH%`,
-		`\USERS\`,
-		`\APPDATA\LOCAL\`,
-		`\APPDATA\ROAMING\`,
-		`\TEMP\`,
-		`\TMP\`,
-	}
-	for _, w := range writable {
-		if strings.Contains(upper, w) {
-			return true
-		}
-	}
-	return strings.HasPrefix(upper, `C:\USERS\`)
 }

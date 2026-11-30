@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/barzoj/dad-joke/internal/policycatalog"
@@ -35,8 +37,20 @@ func TestPolicyDefinitions_ListGetSearchAuth(t *testing.T) {
 	if err := json.Unmarshal(raw, &defs); err != nil {
 		t.Fatal(err)
 	}
-	if len(defs) != len(policycatalog.BuiltinIDs()) {
-		t.Fatalf("list len=%d want %d", len(defs), len(policycatalog.BuiltinIDs()))
+	gotIDs := make([]string, len(defs))
+	for i, d := range defs {
+		id, _ := d["id"].(string)
+		gotIDs[i] = id
+	}
+	sort.Strings(gotIDs)
+	wantIDs := []string{
+		"builtin:applocker.block_exe",
+		"builtin:disable_taskmgr",
+		"builtin:logon_hours",
+		"builtin:no_control_panel",
+	}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Fatalf("list ids=%v want %v", gotIDs, wantIDs)
 	}
 
 	code, _, raw = doJSON(t, http.MethodGet, base+"/v1/policy-definitions/"+url.PathEscape(policycatalog.IDDisableTaskMgr), pat, nil)

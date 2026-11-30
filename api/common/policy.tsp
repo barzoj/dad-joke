@@ -24,11 +24,11 @@ using TypeSpec.OpenAPI;
  * empty string is indistinguishable from the terminator.
  *
  * hours is standard base64 (RFC 4648 section 4, not URL-safe) of exactly
- * 21 bytes (168 bits). This contract only validates shape. The agent applies
- * the stored mask as-is against standalone SAM local time: bit 0 = Sunday
- * 00:00–00:59, LSB-first within each byte, through Saturday 23:00–23:59.
- * Wall-clock schedule / DST → mask conversion belongs on ControlAPI when the
- * upper layer writes the mask; it is not performed by the agent.
+ * 21 bytes (168 bits). This contract only validates shape. Bits are the
+ * target machine's local wall-clock: bit 0 = Sunday 00:00–00:59, LSB-first
+ * within each byte, through Saturday 23:00–23:59. Writers set those local
+ * hours directly; the agent applies the stored mask as-is (no timezone or
+ * DST conversion).
  *
  * Oversized PUT bodies use the existing global 1 MiB MaxBytesReader and
  * return 413 (payload_too_large); there is no tighter policy-specific

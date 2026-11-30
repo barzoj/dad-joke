@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/barzoj/dad-joke/internal/policy"
 )
 
 // EmitError is a fail-closed param/definition rejection from Emit.
@@ -33,18 +35,29 @@ func Emit(definitionID string, params map[string]any) (json.RawMessage, error) {
 	if params == nil {
 		params = map[string]any{}
 	}
+	var (
+		raw json.RawMessage
+		err error
+	)
 	switch definitionID {
 	case IDLogonHours:
-		return emitLogonHours(params)
+		raw, err = emitLogonHours(params)
 	case IDAppLockerBlockExe:
-		return emitAppLockerBlockExe(params)
+		raw, err = emitAppLockerBlockExe(params)
 	case IDDisableTaskMgr:
-		return emitDisableTaskMgr(params)
+		raw, err = emitDisableTaskMgr(params)
 	case IDNoControlPanel:
-		return emitNoControlPanel(params)
+		raw, err = emitNoControlPanel(params)
 	default:
 		return nil, emitFail("definition_id", "unknown definition_id")
 	}
+	if err != nil {
+		return nil, err
+	}
+	if err := policy.Validate(raw); err != nil {
+		return nil, emitFail("document", err.Error())
+	}
+	return raw, nil
 }
 
 func requireOnlyKeys(params map[string]any, allowed ...string) error {

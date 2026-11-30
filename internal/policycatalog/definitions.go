@@ -14,14 +14,13 @@ func Builtins() []store.PolicyDefinition {
 			Source:      store.PolicyDefinitionSourceBuiltin,
 			Class:       store.PolicyDefinitionClassUser,
 			DisplayName: "Logon hours",
-			Explain:     "Restrict when a standard user may log on. Emits extras.logon_hours as a 168-bit SAM mask (local wall-clock). Privileged SIDs are refused.",
+			Explain:     "Restrict when a standard user may log on. Weekly windows are hours in the target machine's local wall-clock time and map 1:1 onto the 168-bit SAM extras.logon_hours mask the agent applies as local time (bit 0 = Sunday 00:00–00:59, LSB-first). Privileged SIDs are refused.",
 			ParamsSchema: mustJSON(map[string]any{
 				"type":                 "object",
-				"required":             []string{"sid", "time_zone", "allowed"},
+				"required":             []string{"sid", "allowed"},
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"sid":       map[string]any{"type": "string", "description": "Target user SID (non-privileged)"},
-					"time_zone": map[string]any{"type": "string", "description": "IANA zone the weekly windows were authored in"},
+					"sid": map[string]any{"type": "string", "description": "Target user SID (non-privileged)"},
 					"allowed": map[string]any{
 						"type": "array",
 						"items": map[string]any{

@@ -13,6 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -540,8 +542,18 @@ func TestTC16_FullStackAccountTokenAgentMCPScript(t *testing.T) {
 	}
 	allCatalog := decodeToolJSON(t, callTool(t, mcpA, "search_policy_catalog", map[string]any{})).(map[string]any)
 	allDefs, _ := allCatalog["definitions"].([]any)
-	if len(allDefs) != len(policycatalog.BuiltinIDs()) {
-		t.Fatalf("full catalog len=%d want %d", len(allDefs), len(policycatalog.BuiltinIDs()))
+	assertExactCatalogIDs(t, allDefs)
+	// AC7: session token (not only PAT) can search the catalog over MCP.
+	mcpSession := mcpConnect(t, base, sessionA)
+	sessionCatalog := decodeToolJSON(t, callTool(t, mcpSession, "search_policy_catalog", map[string]any{
+		"q": "logon",
+	})).(map[string]any)
+	sessionDefs, _ := sessionCatalog["definitions"].([]any)
+	if len(sessionDefs) != 1 {
+		t.Fatalf("session search_policy_catalog = %v", sessionCatalog)
+	}
+	if sid, _ := sessionDefs[0].(map[string]any)["id"].(string); sid != policycatalog.IDLogonHours {
+		t.Fatalf("session catalog id=%v", sessionDefs[0])
 	}
 	code, raw = postJSON(t, http.MethodGet, base+"/v1/policy-definitions", patA, nil)
 	if code != http.StatusOK {
@@ -551,9 +563,11 @@ func TestTC16_FullStackAccountTokenAgentMCPScript(t *testing.T) {
 	if err := json.Unmarshal(raw, &httpDefs); err != nil {
 		t.Fatal(err)
 	}
-	if len(httpDefs) != len(policycatalog.BuiltinIDs()) {
-		t.Fatalf("HTTP catalog len=%d", len(httpDefs))
+	httpAny := make([]any, len(httpDefs))
+	for i := range httpDefs {
+		httpAny[i] = httpDefs[i]
 	}
+	assertExactCatalogIDs(t, httpAny)
 	code, raw = postJSON(t, http.MethodGet, base+"/v1/policy-definitions/builtin%3Anope", patA, nil)
 	if code != http.StatusNotFound {
 		t.Fatalf("unknown definition want 404, got %d %s", code, raw)
@@ -865,6 +879,26 @@ func repoRoot(t *testing.T) string {
 		t.Fatalf("repo root from %s: %v", wd, err)
 	}
 	return root
+}
+
+func assertExactCatalogIDs(t *testing.T, defs []any) {
+	t.Helper()
+	got := make([]string, 0, len(defs))
+	for _, d := range defs {
+		m, _ := d.(map[string]any)
+		id, _ := m["id"].(string)
+		got = append(got, id)
+	}
+	sort.Strings(got)
+	want := []string{
+		"builtin:applocker.block_exe",
+		"builtin:disable_taskmgr",
+		"builtin:logon_hours",
+		"builtin:no_control_panel",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("catalog ids=%v want %v", got, want)
+	}
 }
 
 func TestTC16_HealthzOK(t *testing.T) {
