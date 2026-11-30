@@ -16,7 +16,6 @@ import (
 	"github.com/barzoj/dad-joke/internal/config"
 	"github.com/barzoj/dad-joke/internal/factsq"
 	"github.com/barzoj/dad-joke/internal/installer"
-	"github.com/barzoj/dad-joke/internal/policy"
 	"github.com/barzoj/dad-joke/internal/tzmap"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
@@ -80,7 +79,8 @@ type BuildEnqueuer interface {
 }
 
 // Loop reconciles desired Administrative Templates when heartbeat reports a
-// newer desired_policy_version. Apply is serialized.
+// newer desired_policy_version, and periodically restores drifted owned state.
+// Apply (desired-version and drift) is serialized on mu.
 type Loop struct {
 	ConfigPath string
 	Config     *config.Config
@@ -93,6 +93,10 @@ type Loop struct {
 	NewClient  ClientFactory
 	Zone       func() (iana string, offsetMinutes int32)
 	Now        func() time.Time
+	// Clock drives drift / logon-hours enforce ticks (tests inject a fake).
+	Clock Clock
+	// DriftInterval overrides the default 5m cadence when > 0 (unit/E2E tests).
+	DriftInterval time.Duration
 
 	mu      sync.Mutex
 	desired atomic.Int32
@@ -138,8 +142,10 @@ func (l *Loop) Run(ctx context.Context) error {
 	l.init()
 	l.loadApplied()
 	l.safeReconcile(ctx)
-	ticker := time.NewTicker(logonHoursEnforceInterval)
-	defer ticker.Stop()
+	// Schedule drift / enforce independently of wake: heartbeat NotifyDesired
+	// fires every few seconds and must not reset these timers (or drift never runs).
+	driftTimer := l.clock().After(l.driftInterval())
+	enforceTimer := l.clock().After(logonHoursEnforceInterval)
 	for {
 		select {
 		case <-ctx.Done():
@@ -147,8 +153,12 @@ func (l *Loop) Run(ctx context.Context) error {
 			return ctx.Err()
 		case <-l.wake:
 			l.safeReconcile(ctx)
-		case <-ticker.C:
+		case <-driftTimer:
+			l.safeDrift(ctx)
+			driftTimer = l.clock().After(l.driftInterval())
+		case <-enforceTimer:
 			l.safeEnforceLogonHours(ctx)
+			enforceTimer = l.clock().After(logonHoursEnforceInterval)
 		}
 	}
 }
@@ -222,60 +232,7 @@ func (l *Loop) safeReconcile(ctx context.Context) {
 func (l *Loop) reconcile(ctx context.Context) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-
-	desired := l.desired.Load()
-	applied := l.Applied.Get()
-	if desired <= applied {
-		return nil
-	}
-
-	cfg, err := l.loadConfig()
-	if err != nil {
-		return err
-	}
-	backend := strings.TrimSpace(cfg.BackendURL)
-	if backend == "" {
-		return nil
-	}
-	client, err := l.NewClient(backend)
-	if err != nil {
-		l.emitResult(cfg, applied, false, "client: "+redactErr(err, cfg.Token))
-		return err
-	}
-
-	raw, version, status, err := fetchPolicy(ctx, client, cfg)
-	if err != nil {
-		l.emitResult(cfg, applied, false, redactErr(err, cfg.Token))
-		return err
-	}
-	if status == http.StatusNotFound {
-		l.emitResult(cfg, applied, false, "GET /v1/policy: 404")
-		return nil
-	}
-	if status != http.StatusOK {
-		l.emitResult(cfg, applied, false, fmt.Sprintf("GET /v1/policy: HTTP %d", status))
-		return nil
-	}
-
-	doc, err := policy.Decode(raw)
-	if err != nil {
-		l.emitResult(cfg, applied, false, err.Error())
-		return nil
-	}
-	if version <= 0 {
-		version = desired
-	}
-
-	errs := l.applyDocument(ctx, version, doc)
-	if len(errs) > 0 {
-		msg := formatElementErrors(errs)
-		l.emitResult(cfg, applied, false, msg)
-		return nil
-	}
-	l.Applied.Set(version)
-	l.emitResult(cfg, version, true, "")
-	l.logf("policyapply: applied version %d", version)
-	return nil
+	return l.applyDesiredLocked(ctx)
 }
 
 func (l *Loop) loadConfig() (config.Config, error) {

@@ -3,6 +3,7 @@ package policyapply
 import (
 	"context"
 	"os"
+	"strings"
 
 	"github.com/barzoj/dad-joke/internal/gpreg"
 )
@@ -17,6 +18,10 @@ type Host interface {
 	ApplyACL(path string) error
 	HiveLoaded(sid string) bool
 	ApplyLive(scope LiveScope, sid string, desired []gpreg.Entry, previous []gpreg.Owned) error
+	// ReadLive returns the live registry value at key\value under HKLM or HKU\<SID>.
+	// present is false when the value (or key) does not exist; err is non-nil only on
+	// unexpected failures (permissions, bad hive, …).
+	ReadLive(scope LiveScope, sid, key, value string) (typ uint32, data []byte, present bool, err error)
 	RefreshMachine(ctx context.Context) error
 	RefreshUser(ctx context.Context, sid string) error
 	EnsureAppIDRunning(ctx context.Context) error
@@ -44,6 +49,12 @@ const (
 	LiveMachine LiveScope = iota
 	LiveUser
 )
+
+type gpregIdent struct{ key, value string }
+
+func liveID(e gpreg.Entry) gpregIdent {
+	return gpregIdent{key: strings.ToLower(e.Key), value: strings.ToLower(e.Value)}
+}
 
 type osHost struct{}
 

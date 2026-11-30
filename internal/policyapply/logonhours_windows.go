@@ -28,7 +28,8 @@ func (osHost) GetLogonHours(sid string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// ADSI LoginHours is the same 21-byte SAM bitfield (spike T-24).
+	// ADSI LoginHours is the same 21-byte SAM bitfield (spike T-24). Removal does
+	// not gate on this read (always writes); apply still uses it for equal-skip.
 	script := fmt.Sprintf(`
 $ErrorActionPreference='Stop'
 $u = %s
@@ -74,8 +75,10 @@ func (osHost) SetLogonHours(sid string, hours []byte) error {
 	if err != nil {
 		return err
 	}
-	// Spike T-24: `net user /times:` is the proven SAM write path on hosted Server.
-	// Empty spec = never; "all" = every hour.
+	// Spike T-24: `net user /times:` is the SAM write path LSA enforces on hosted
+	// Server. Do not follow with ADSI Put — after an outside /times: tamper that
+	// left ADSI/LSA divergent, Put could leave LogonUser denied while net user
+	// alone restores. Removal always calls Set (no equal-skip on Get).
 	script := fmt.Sprintf(`
 $ErrorActionPreference='Stop'
 $u = %s
