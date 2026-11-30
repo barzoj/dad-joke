@@ -160,9 +160,8 @@ func TestRunAssignmentReconcile_OwnDeadlineNotOpenCtx(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	openCtx, openCancel := context.WithTimeout(context.Background(), time.Nanosecond)
-	defer openCancel()
-	time.Sleep(2 * time.Millisecond)
+	openCtx, openCancel := context.WithCancel(context.Background())
+	openCancel() // cancelled open/seed ctx — reconcile must not inherit it
 	if openCtx.Err() == nil {
 		t.Fatal("openCtx should already be cancelled")
 	}
