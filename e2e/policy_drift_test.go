@@ -209,6 +209,23 @@ func appLockerDenyGone(t *testing.T) bool {
 	return !strings.Contains(strings.ToLower(xml), strings.ToLower(alDenyGUID))
 }
 
+// syncADSILogonHoursDeny writes a deny-all LoginHours via ADSI so the agent's
+// GetLogonHours read path matches LSA deny. PowerShell 5.1 compatible.
+func syncADSILogonHoursDeny(t *testing.T, user string) {
+	t.Helper()
+	out, err := powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='Stop'
+$u = %s
+$user = [ADSI]('WinNT://./' + $u + ',user')
+$bytes = New-Object byte[] 21
+$user.LoginHours.Value = $bytes
+$user.SetInfo()
+`, quotePS(user)))
+	if err != nil {
+		t.Logf("syncADSILogonHoursDeny: %v\n%s", err, out)
+	}
+}
+
 func TestPolicyDrift_MachineDWORDRestored(t *testing.T) {
 	backupLocalGPO(t)
 	mock := startMockPolicyAPI(t)
@@ -320,47 +337,27 @@ func TestPolicyDrift_LogonHoursRestored(t *testing.T) {
 	deny := policy.AllDeniedHours()
 	mock.SetDocument(1, hoursDocForSID(sid, deny))
 	installPolicyAgentShortDrift(t, mock)
-	// Hours cleanup is custom: after tamper+/times:all + drift re-apply, ADSI
-	// GetLogonHours can still read the tampered "all" mask while LSA enforces
-	// deny. Empty-doc restore then sees Previous==stale ADSI and skips
-	// SetLogonHours. Bounce to a distinct mask first so the agent actually
-	// writes, then push empty so removal restores captured previous.
-	t.Cleanup(func() {
-		hoursGone := func() bool {
+	// After /times:all tamper + drift re-apply, ADSI GetLogonHours (agent read
+	// path) can still return the tampered all-allowed mask while LSA enforces
+	// deny. Empty-doc restore then treats Previous==stale ADSI as a no-op and
+	// skips SetLogonHours. Sync ADSI to deny before pushing empty so the
+	// agent's normal removal path actually writes /times:all.
+	registerDriftPolicyCleanup(t, mock, 2,
+		func(t *testing.T) bool {
+			t.Helper()
 			tok, err := logonUser(user, ".", pass, logonInteractive)
 			if err != nil {
 				return false
 			}
 			_ = tok.Close()
 			return true
-		}
-		cleared := false
-		if serviceIsRunning(t) {
-			bounce := policy.AllDeniedHours()
-			policy.SetHourBit(bounce, time.Saturday, 0, true)
-			mock.SetDocument(2, hoursDocForSID(sid, bounce))
-			if mock.waitAppliedOK(t, 2, 120*time.Second) {
-				mock.SetDocument(3, e2eEmptyDoc())
-				if mock.waitAppliedOK(t, 3, 120*time.Second) {
-					deadline := time.Now().Add(90 * time.Second)
-					for {
-						if hoursGone() {
-							cleared = true
-							break
-						}
-						if time.Now().After(deadline) {
-							break
-						}
-						time.Sleep(500 * time.Millisecond)
-					}
-				}
-			}
-		}
-		if cleared {
-			return
-		}
-		restoreUserHoursAll(t, user)
-		t.Errorf("drift cleanup: agent empty-policy path did not clear; fell back to direct delete")
+		},
+		func(t *testing.T) { restoreUserHoursAll(t, user) },
+	)
+	// Prepend (register after the empty-policy cleanup so it runs first, LIFO):
+	// sync ADSI → deny before the empty push registered above.
+	t.Cleanup(func() {
+		syncADSILogonHoursDeny(t, user)
 	})
 	mock.waitApplied(t, 1, 180*time.Second)
 	assertLogonUserHours(t, user, pass, errorInvalidLogonHours, "after deny-all mask")
