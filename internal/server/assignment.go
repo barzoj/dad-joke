@@ -14,7 +14,6 @@ import (
 	"github.com/barzoj/dad-joke/internal/policyresolve"
 	"github.com/barzoj/dad-joke/internal/store"
 	"github.com/google/uuid"
-	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
 func (c *ControlAPI) assignService() *policyassign.Service {
@@ -216,7 +215,7 @@ func toAPIAssignment(as *store.Assignment) (controlapi.Assignment, error) {
 		ids = []string{}
 	}
 	return controlapi.Assignment{
-		MachineId:  openapi_types.UUID(mid),
+		MachineId:  mid,
 		Version:    as.Version,
 		ProfileIds: ids,
 		Overrides:  overrides,
