@@ -4,6 +4,7 @@ import "../common/errors.tsp";
 import "../common/events.tsp";
 import "../common/facts.tsp";
 import "../common/jobs.tsp";
+import "../common/assignment.tsp";
 import "../common/policy.tsp";
 import "../common/policy_catalog.tsp";
 import "../common/profiles.tsp";
@@ -462,8 +463,8 @@ interface Machines {
   } | StandardErrors;
 
   /**
-   * Get the versioned low-level desired policy for a machine.
-   * Missing policy (unknown machine_id or never written) → 404.
+   * Get the compiled low-level desired policy for a machine (read-only).
+   * Written only by assignment resolve. Missing → 404.
    */
   @get
   @route("{machine_id}/policy")
@@ -478,23 +479,56 @@ interface Machines {
   } | StandardErrors;
 
   /**
-   * Create or replace the versioned low-level desired policy for a machine.
-   * `expected_version` 0 creates version 1; otherwise the stored version must
-   * match or the server returns 409 Conflict (lost-update protection).
-   * Successful writes append an audit_logs entry and are visible immediately
-   * via AgentAPI `POST /v1/heartbeat` (`desired_policy_version`).
+   * Get or create/replace the machine's blueprint assignment.
+   * PUT compiles via the pure resolver and writes `policies` (unless preview).
    */
-  @put
-  @route("{machine_id}/policy")
-  @operationId("putMachinePolicy")
-  op putPolicy(
+  @get
+  @route("{machine_id}/assignment")
+  @operationId("getMachineAssignment")
+  op getAssignment(
     /** Machine id (UUIDv4). */
-    @path @format("uuid") machine_id: string,
-    @body body: PutMachinePolicyRequest
+    @path @format("uuid") machine_id: string
   ): {
     @statusCode _: 200;
     @header contentType: "application/json";
-    @body body: MachinePolicy;
+    @body body: Assignment;
+  } | StandardErrors;
+
+  /**
+   * Assign blueprints (+ overrides) to a machine. Compiles to a T-25
+   * PolicyDocument. `expected_version` 0 creates assignment version 1;
+   * mismatch → 409. `preview=true` returns the would-be document and writes
+   * nothing. Unknown definition / unbound placeholder / conflict → 400.
+   * `policies.version` bumps only when the compiled document's semantic
+   * content changes; the assignment version always bumps on write.
+   */
+  @put
+  @route("{machine_id}/assignment")
+  @operationId("putMachineAssignment")
+  op putAssignment(
+    /** Machine id (UUIDv4). */
+    @path @format("uuid") machine_id: string,
+    @body body: PutAssignmentRequest
+  ): {
+    @statusCode _: 200;
+    @header contentType: "application/json";
+    @body body: AssignPolicyResult;
+  } | StandardErrors;
+
+  /**
+   * Desired vs applied policy status (heartbeat applied version, last
+   * policy.result / policy.drift when present). Cross-tenant → 404.
+   */
+  @get
+  @route("{machine_id}/policy-status")
+  @operationId("getMachinePolicyStatus")
+  op getPolicyStatus(
+    /** Machine id (UUIDv4). */
+    @path @format("uuid") machine_id: string
+  ): {
+    @statusCode _: 200;
+    @header contentType: "application/json";
+    @body body: PolicyStatus;
   } | StandardErrors;
 
   /**

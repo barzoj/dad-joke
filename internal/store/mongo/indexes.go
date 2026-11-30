@@ -99,6 +99,22 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 			}},
 		},
 		{
+			coll: collAssignments,
+			models: []mongo.IndexModel{
+				{
+					Keys: bson.D{
+						{Key: "tenant_id", Value: 1},
+						{Key: "machine_id", Value: 1},
+					},
+					Options: options.Index().SetUnique(true).SetName("uniq_assignment_tenant_machine"),
+				},
+				{
+					Keys:    bson.D{{Key: "profile_ids", Value: 1}},
+					Options: options.Index().SetName("idx_assignment_profile_ids"),
+				},
+			},
+		},
+		{
 			coll: collPolicyDefinitions,
 			models: []mongo.IndexModel{{
 				Keys:    bson.D{{Key: "id", Value: 1}},

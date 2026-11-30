@@ -118,6 +118,37 @@ func emitLogonHours(params map[string]any) (json.RawMessage, error) {
 	return marshalDoc(doc)
 }
 
+// emitLogonHoursDisabled emits all-allowed hours for the SID (restriction off).
+// Params still require sid (+ optional allowed ignored keys are rejected).
+func emitLogonHoursDisabled(params map[string]any) (json.RawMessage, error) {
+	// Accept the same keys as enabled so profile params validate; allowed is optional when disabling.
+	if err := requireOnlyKeys(params, "sid", "allowed"); err != nil {
+		return nil, err
+	}
+	sid, err := requireString(params, "sid")
+	if err != nil {
+		return nil, err
+	}
+	if err := policy.CheckSID(sid, "params.sid"); err != nil {
+		var pe *policy.Error
+		if errors.As(err, &pe) {
+			return nil, emitFail("params.sid", pe.Msg)
+		}
+		return nil, emitFail("params.sid", err.Error())
+	}
+	b64, err := policy.EncodeHoursMask(policy.AllAllowedHours())
+	if err != nil {
+		return nil, emitFail("hours", err.Error())
+	}
+	doc := emptyDoc()
+	doc["extras"] = map[string]any{
+		"logon_hours": []any{
+			map[string]any{"sid": sid, "hours": b64},
+		},
+	}
+	return marshalDoc(doc)
+}
+
 func asHour(v any, field string, min, max int) (int, error) {
 	if v == nil {
 		return 0, emitFail(field, "is required")

@@ -121,6 +121,39 @@ func emitAppLockerBlockExe(params map[string]any) (json.RawMessage, error) {
 	return marshalDoc(doc)
 }
 
+// emitAppLockerDisabled emits EnforcementMode=0 with the allow baseline only
+// (no deny rule). Params still require sid so privileged SIDs fail closed;
+// condition keys are accepted but ignored for the disabled form.
+func emitAppLockerDisabled(params map[string]any) (json.RawMessage, error) {
+	if err := requireOnlyKeys(params, "sid", "mode", "sha256", "publisher", "path", "source_file_name"); err != nil {
+		return nil, err
+	}
+	sid, err := requireString(params, "sid")
+	if err != nil {
+		return nil, err
+	}
+	if err := policy.CheckSID(sid, "params.sid"); err != nil {
+		var pe *policy.Error
+		if errors.As(err, &pe) {
+			return nil, emitFail("params.sid", pe.Msg)
+		}
+		return nil, emitFail("params.sid", err.Error())
+	}
+	machine := []any{
+		map[string]any{
+			"key": srpExeKey, "value": "EnforcementMode", "type": "REG_DWORD",
+			"data": 0, "op": "set",
+		},
+		map[string]any{
+			"key": srpExeKey + `\` + allowBaselineGUID, "value": "Value", "type": "REG_SZ",
+			"data": allowAllXML(allowBaselineGUID), "op": "set",
+		},
+	}
+	doc := emptyDoc()
+	doc["machine"] = machine
+	return marshalDoc(doc)
+}
+
 func allowAllXML(id string) string {
 	return `<FilePathRule Id="` + id + `" Name="Allow All" Description="" UserOrGroupSid="` + sidEveryone + `" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>`
 }

@@ -18,7 +18,7 @@ import (
 func TestProfiles_ListGetAuth(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
-	if err := policyprofile.Seed(context.Background(), st); err != nil {
+	if _, err := policyprofile.Seed(context.Background(), st); err != nil {
 		t.Fatal(err)
 	}
 	_, pat := seedTenantPAT(t, st, "profiles-"+uuid.NewString()[:8])

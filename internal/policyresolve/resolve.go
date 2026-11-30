@@ -1,0 +1,462 @@
+package policyresolve
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/barzoj/dad-joke/internal/policy"
+	"github.com/barzoj/dad-joke/internal/policycatalog"
+	"github.com/barzoj/dad-joke/internal/policyprofile"
+	"github.com/barzoj/dad-joke/internal/store"
+)
+
+// Error is a fail-closed resolve rejection (maps to HTTP 400).
+type Error struct {
+	Field string
+	Msg   string
+}
+
+func (e *Error) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Field == "" {
+		return e.Msg
+	}
+	return e.Field + ": " + e.Msg
+}
+
+func fail(field, msg string) *Error {
+	return &Error{Field: field, Msg: msg}
+}
+
+// Input is everything the pure resolver needs (no store, no clock).
+type Input struct {
+	ProfileIDs []string
+	Overrides  []store.ProfileSetting
+	Vars       store.AssignmentVars
+	// Profiles is keyed by profile id. Missing ids → error.
+	Profiles map[string]store.Profile
+}
+
+// Result is a compiled T-25 document plus provenance.
+type Result struct {
+	Document        json.RawMessage
+	ProfileVersions map[string]int32
+}
+
+// Resolve compiles assignment + profiles into a PolicyDocument.
+// Order: settings from profile_ids (in order), then overrides.
+// Later overrides always win. A conflict is the same (side, sid, key, value)
+// slot with a different payload; identical payloads (e.g. the shared
+// AppLocker allow baseline) merge. Unbound placeholders, unknown
+// definitions, privileged SIDs → error.
+func Resolve(in Input) (*Result, error) {
+	vars, err := validateVars(in.Vars)
+	if err != nil {
+		return nil, err
+	}
+
+	type workItem struct {
+		setting  store.ProfileSetting
+		override bool
+		src      string
+	}
+	var items []workItem
+	profileVersions := map[string]int32{}
+
+	for i, id := range in.ProfileIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return nil, fail(fmt.Sprintf("profile_ids[%d]", i), "profile id is required")
+		}
+		p, ok := in.Profiles[id]
+		if !ok {
+			return nil, fail(fmt.Sprintf("profile_ids[%d]", i), "unknown profile_id")
+		}
+		profileVersions[id] = p.Version
+		for j, s := range p.Settings {
+			items = append(items, workItem{
+				setting:  s,
+				override: false,
+				src:      fmt.Sprintf("profile_ids[%d].settings[%d]", i, j),
+			})
+		}
+	}
+	for j, s := range in.Overrides {
+		items = append(items, workItem{
+			setting:  s,
+			override: true,
+			src:      fmt.Sprintf("overrides[%d]", j),
+		})
+	}
+
+	slots := map[string]slotEntry{}
+	for _, it := range items {
+		if err := rejectRawKey(it.setting, it.src); err != nil {
+			return nil, err
+		}
+		params, err := bindParams(it.setting.Params, vars, it.src)
+		if err != nil {
+			return nil, err
+		}
+		raw, err := emitSetting(it.setting.DefinitionID, it.setting.State, params)
+		if err != nil {
+			return nil, mapEmit(err, it.src)
+		}
+		frag, err := parseFragment(raw)
+		if err != nil {
+			return nil, fail(it.src, err.Error())
+		}
+		if err := mergeFragment(slots, frag, it.override, it.src); err != nil {
+			return nil, err
+		}
+	}
+
+	doc := buildDocument(slots)
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return nil, fail("document", "marshal failed")
+	}
+	if err := policy.Validate(raw); err != nil {
+		return nil, fail("document", err.Error())
+	}
+	return &Result{Document: raw, ProfileVersions: profileVersions}, nil
+}
+
+// DocumentsEqual reports whether two PolicyDocuments are semantically equal
+// (used so policies.version bumps only when content changes).
+func DocumentsEqual(a, b json.RawMessage) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	ca, err := canonicalize(a)
+	if err != nil {
+		return false
+	}
+	cb, err := canonicalize(b)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(ca, cb)
+}
+
+func canonicalize(raw json.RawMessage) (json.RawMessage, error) {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, err
+	}
+	norm := normalizeJSON(v)
+	return json.Marshal(norm)
+}
+
+func normalizeJSON(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		out := make(map[string]any, len(t))
+		for _, k := range keys {
+			out[k] = normalizeJSON(t[k])
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, e := range t {
+			out[i] = normalizeJSON(e)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func validateVars(v store.AssignmentVars) (store.AssignmentVars, error) {
+	out := store.AssignmentVars{
+		ChildSID:  strings.TrimSpace(v.ChildSID),
+		ExeSHA256: strings.TrimSpace(v.ExeSHA256),
+	}
+	if out.ChildSID != "" {
+		if err := policy.CheckSID(out.ChildSID, "vars.CHILD_SID"); err != nil {
+			var pe *policy.Error
+			if asPolicyErr(err, &pe) {
+				return store.AssignmentVars{}, fail("vars.CHILD_SID", pe.Msg)
+			}
+			return store.AssignmentVars{}, fail("vars.CHILD_SID", err.Error())
+		}
+	}
+	if out.ExeSHA256 != "" {
+		if err := policycatalog.ValidateSHA256(out.ExeSHA256); err != nil {
+			return store.AssignmentVars{}, fail("vars.EXE_SHA256", err.Error())
+		}
+	}
+	return out, nil
+}
+
+func asPolicyErr(err error, target **policy.Error) bool {
+	if err == nil {
+		return false
+	}
+	if pe, ok := err.(*policy.Error); ok {
+		*target = pe
+		return true
+	}
+	return false
+}
+
+// rejectRawKey rejects a registry key smuggled via params.key. The typed
+// ProfileSetting has no key field, so only params are checked.
+func rejectRawKey(s store.ProfileSetting, src string) error {
+	if s.Params == nil {
+		return nil
+	}
+	if _, ok := s.Params["key"]; ok {
+		return fail(src+".params.key", "raw registry key is not allowed")
+	}
+	return nil
+}
+
+func bindParams(params map[string]any, vars store.AssignmentVars, src string) (map[string]any, error) {
+	// Detect placeholders that need bindings before substitution (empty
+	// ResolveParams values would otherwise erase the placeholder token).
+	if err := checkUnboundPlaceholders(params, vars, src); err != nil {
+		return nil, err
+	}
+	return policyprofile.ResolveParams(params, vars.ChildSID, vars.ExeSHA256), nil
+}
+
+func checkUnboundPlaceholders(v any, vars store.AssignmentVars, src string) error {
+	switch t := v.(type) {
+	case string:
+		switch t {
+		case policyprofile.PlaceholderChildSID:
+			if vars.ChildSID == "" {
+				return fail(src, "unbound placeholder $CHILD_SID (set vars.CHILD_SID)")
+			}
+		case policyprofile.PlaceholderExeSHA256:
+			if vars.ExeSHA256 == "" {
+				return fail(src, "unbound placeholder $EXE_SHA256 (set vars.EXE_SHA256)")
+			}
+		}
+	case []any:
+		for i, e := range t {
+			if err := checkUnboundPlaceholders(e, vars, fmt.Sprintf("%s[%d]", src, i)); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		for k, e := range t {
+			if err := checkUnboundPlaceholders(e, vars, src+"."+k); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func emitSetting(definitionID, state string, params map[string]any) (json.RawMessage, error) {
+	switch state {
+	case store.ProfileSettingEnabled:
+		return policycatalog.Emit(definitionID, params)
+	case store.ProfileSettingDisabled:
+		return policycatalog.EmitDisabled(definitionID, params)
+	default:
+		return nil, fail("state", "state must be enabled or disabled")
+	}
+}
+
+func mapEmit(err error, src string) error {
+	if err == nil {
+		return nil
+	}
+	if ee, ok := err.(*policycatalog.EmitError); ok {
+		field := ee.Field
+		if field == "" {
+			return fail(src, ee.Msg)
+		}
+		return fail(src+"."+field, ee.Msg)
+	}
+	return fail(src, err.Error())
+}
+
+type slotEntry struct {
+	side    string // machine | user | logon_hours
+	sid     string
+	key     string
+	value   string
+	payload any // registry entry map or hours string
+	from    string
+}
+
+type fragment struct {
+	machine []map[string]any
+	users   map[string][]map[string]any
+	hours   map[string]string // sid → hours b64
+}
+
+func parseFragment(raw json.RawMessage) (fragment, error) {
+	var doc struct {
+		Machine []map[string]any            `json:"machine"`
+		Users   map[string][]map[string]any `json:"users"`
+		Extras  *struct {
+			LogonHours []struct {
+				SID   string `json:"sid"`
+				Hours string `json:"hours"`
+			} `json:"logon_hours"`
+		} `json:"extras"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return fragment{}, fmt.Errorf("invalid emit fragment")
+	}
+	out := fragment{
+		machine: doc.Machine,
+		users:   doc.Users,
+		hours:   map[string]string{},
+	}
+	if out.machine == nil {
+		out.machine = []map[string]any{}
+	}
+	if out.users == nil {
+		out.users = map[string][]map[string]any{}
+	}
+	if doc.Extras != nil {
+		for _, e := range doc.Extras.LogonHours {
+			out.hours[e.SID] = e.Hours
+		}
+	}
+	return out, nil
+}
+
+func mergeFragment(slots map[string]slotEntry, frag fragment, override bool, src string) error {
+	for _, e := range frag.machine {
+		if err := claimSlot(slots, slotEntry{
+			side: "machine", key: str(e["key"]), value: str(e["value"]),
+			payload: e, from: src,
+		}, override); err != nil {
+			return err
+		}
+	}
+	sids := make([]string, 0, len(frag.users))
+	for sid := range frag.users {
+		sids = append(sids, sid)
+	}
+	sort.Strings(sids)
+	for _, sid := range sids {
+		for _, e := range frag.users[sid] {
+			if err := claimSlot(slots, slotEntry{
+				side: "user", sid: sid, key: str(e["key"]), value: str(e["value"]),
+				payload: e, from: src,
+			}, override); err != nil {
+				return err
+			}
+		}
+	}
+	hs := make([]string, 0, len(frag.hours))
+	for sid := range frag.hours {
+		hs = append(hs, sid)
+	}
+	sort.Strings(hs)
+	for _, sid := range hs {
+		if err := claimSlot(slots, slotEntry{
+			side: "logon_hours", sid: sid, payload: frag.hours[sid], from: src,
+		}, override); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func claimSlot(slots map[string]slotEntry, next slotEntry, override bool) error {
+	id := slotID(next)
+	cur, ok := slots[id]
+	if !ok {
+		slots[id] = next
+		return nil
+	}
+	same, err := payloadEqual(cur.payload, next.payload)
+	if err != nil {
+		return fail(next.from, "compare failed")
+	}
+	if same {
+		return nil
+	}
+	if override {
+		slots[id] = next
+		return nil
+	}
+	return fail(next.from, fmt.Sprintf("conflict with %s on %s", cur.from, id))
+}
+
+func slotID(e slotEntry) string {
+	switch e.side {
+	case "logon_hours":
+		return "logon_hours|" + e.sid
+	case "user":
+		return "user|" + e.sid + "|" + strings.ToLower(e.key) + "|" + e.value
+	default:
+		return "machine|" + strings.ToLower(e.key) + "|" + e.value
+	}
+}
+
+func payloadEqual(a, b any) (bool, error) {
+	ra, err := json.Marshal(normalizeJSON(a))
+	if err != nil {
+		return false, err
+	}
+	rb, err := json.Marshal(normalizeJSON(b))
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(ra, rb), nil
+}
+
+func buildDocument(slots map[string]slotEntry) map[string]any {
+	doc := map[string]any{
+		"schema":  1,
+		"machine": []any{},
+		"users":   map[string]any{},
+	}
+	machine := []any{}
+	users := map[string][]any{}
+	var hours []any
+
+	ids := make([]string, 0, len(slots))
+	for id := range slots {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		e := slots[id]
+		switch e.side {
+		case "machine":
+			machine = append(machine, e.payload)
+		case "user":
+			users[e.sid] = append(users[e.sid], e.payload)
+		case "logon_hours":
+			hours = append(hours, map[string]any{
+				"sid": e.sid, "hours": e.payload,
+			})
+		}
+	}
+	doc["machine"] = machine
+	u := map[string]any{}
+	for sid, entries := range users {
+		u[sid] = entries
+	}
+	doc["users"] = u
+	if len(hours) > 0 {
+		doc["extras"] = map[string]any{"logon_hours": hours}
+	}
+	return doc
+}
+
+func str(v any) string {
+	s, _ := v.(string)
+	return s
+}

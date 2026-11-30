@@ -13,7 +13,7 @@ import (
 func TestProfiles_SeedIdempotentAndImmutable(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()
-	if err := policyprofile.Seed(ctx, st); err != nil {
+	if _, err := policyprofile.Seed(ctx, st); err != nil {
 		t.Fatal(err)
 	}
 	first, err := st.Profiles().List(ctx)
@@ -29,7 +29,7 @@ func TestProfiles_SeedIdempotentAndImmutable(t *testing.T) {
 	if !reflect.DeepEqual(gotIDs, wantIDs) {
 		t.Fatalf("ids=%v want %v", gotIDs, wantIDs)
 	}
-	if err := policyprofile.Seed(ctx, st); err != nil {
+	if _, err := policyprofile.Seed(ctx, st); err != nil {
 		t.Fatal(err)
 	}
 	second, err := st.Profiles().List(ctx)

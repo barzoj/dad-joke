@@ -11,7 +11,7 @@ Guidance for coding and review agents working in this repository. Canonical arch
    - Agent binaries and config: ACLs allow `SYSTEM` and `Administrators` only.
 
 2. **Two-layer separation**
-   - **Lower (Policy Enforcement Engine):** dumb, stateless desired-state reconciler. Applies native Windows primitives (`HKLM`, `HKU\<SID>`, Firewall, Logon Hours) and Home-compatible enforcement for formats Home ignores (e.g. AppLocker `SrpV2`).
+   - **Lower (Policy Enforcement Engine):** dumb, stateless desired-state reconciler. Applies native Windows primitives (`HKLM`, `HKU\<SID>`, Firewall, Logon Hours, AppLocker Exe/`SrpV2` on Pro/Server). Home-edition AppLocker emulation is out of scope.
    - **Upper (Control Plane / Product Logic):** owns schedules, quotas, interactive flows; pushes desired state via explicit contracts. Never applies OS policy primitives directly.
 
 3. **API-first:** every boundary (control-plane ↔ agent, CLI, internal services, policy formats) has an explicit, versioned contract before implementation.

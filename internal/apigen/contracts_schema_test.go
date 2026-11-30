@@ -79,8 +79,17 @@ func TestOpenAPI_SeparateSecuritySchemes(t *testing.T) {
 	if !strings.Contains(controlText, "/v1/machines/{machine_id}/policy:") {
 		t.Fatal("control OpenAPI missing /v1/machines/{machine_id}/policy")
 	}
-	if !strings.Contains(controlText, "MachinePolicy:") || !strings.Contains(controlText, "PutMachinePolicyRequest:") {
-		t.Fatal("control OpenAPI missing MachinePolicy / PutMachinePolicyRequest schemas")
+	if !strings.Contains(controlText, "/v1/machines/{machine_id}/assignment:") {
+		t.Fatal("control OpenAPI missing /v1/machines/{machine_id}/assignment")
+	}
+	if !strings.Contains(controlText, "/v1/machines/{machine_id}/policy-status:") {
+		t.Fatal("control OpenAPI missing /v1/machines/{machine_id}/policy-status")
+	}
+	if !strings.Contains(controlText, "MachinePolicy:") || !strings.Contains(controlText, "PutAssignmentRequest:") {
+		t.Fatal("control OpenAPI missing MachinePolicy / PutAssignmentRequest schemas")
+	}
+	if !strings.Contains(controlText, "AssignPolicyResult:") || !strings.Contains(controlText, "PolicyStatus:") {
+		t.Fatal("control OpenAPI missing AssignPolicyResult / PolicyStatus schemas")
 	}
 	if !strings.Contains(controlText, "PolicyDocument:") || !strings.Contains(agentText, "PolicyDocument:") {
 		t.Fatal("OpenAPI missing PolicyDocument schema")

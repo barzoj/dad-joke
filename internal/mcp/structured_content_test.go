@@ -27,7 +27,7 @@ func TestMCP_StructuredContentWireObject(t *testing.T) {
 	if err := policycatalog.Seed(context.Background(), st); err != nil {
 		t.Fatal(err)
 	}
-	if err := policyprofile.Seed(context.Background(), st); err != nil {
+	if _, err := policyprofile.Seed(context.Background(), st); err != nil {
 		t.Fatal(err)
 	}
 	_, pat := seedPAT(t, st, "mcp-sc-"+uuid.NewString()[:8])
@@ -101,12 +101,17 @@ func TestMCP_StructuredContentWireObject(t *testing.T) {
 		t.Fatalf("get_machine: %v", gotMachine)
 	}
 
-	policy := callToolWire(t, mcpURL, pat, 15, "set_policy", map[string]any{
+	policy := callToolWire(t, mcpURL, pat, 15, "assign_policy", map[string]any{
 		"machine_id":       machineID,
 		"expected_version": 0,
-		"document":         map[string]any{"schema": 1, "machine": []any{}, "users": map[string]any{}},
+		"profile_ids":      []string{},
 	})
 	assertWireObjectResult(t, policy, false)
+
+	polStatus := callToolWire(t, mcpURL, pat, 25, "get_policy_status", map[string]any{
+		"machine_id": machineID,
+	})
+	assertWireObjectResult(t, polStatus, false)
 
 	catalog := callToolWire(t, mcpURL, pat, 23, "search_policy_catalog", map[string]any{
 		"q": "Task Manager",
@@ -188,10 +193,10 @@ func TestMCP_StructuredContentWireObject(t *testing.T) {
 	})
 	assertWireObjectResult(t, errJob, true)
 
-	errPolicy := callToolWire(t, mcpURL, pat, 33, "set_policy", map[string]any{
+	errPolicy := callToolWire(t, mcpURL, pat, 33, "assign_policy", map[string]any{
 		"machine_id":       "not-a-uuid",
 		"expected_version": 0,
-		"document":         map[string]any{"block": []string{"x"}},
+		"profile_ids":      []string{},
 	})
 	assertWireObjectResult(t, errPolicy, true)
 

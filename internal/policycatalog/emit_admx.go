@@ -62,3 +62,30 @@ func emitUserDWORD(params map[string]any, key, value string, data int) (json.Raw
 	}
 	return marshalDoc(doc)
 }
+
+// emitUserDWORDDisabled emits a delete of the ADMX value (GPO Disabled).
+func emitUserDWORDDisabled(params map[string]any, key, value string) (json.RawMessage, error) {
+	if err := requireOnlyKeys(params, "sid"); err != nil {
+		return nil, err
+	}
+	sid, err := requireString(params, "sid")
+	if err != nil {
+		return nil, err
+	}
+	if err := policy.CheckSID(sid, "params.sid"); err != nil {
+		var pe *policy.Error
+		if errors.As(err, &pe) {
+			return nil, emitFail("params.sid", pe.Msg)
+		}
+		return nil, emitFail("params.sid", err.Error())
+	}
+	doc := emptyDoc()
+	doc["users"] = map[string]any{
+		sid: []any{
+			map[string]any{
+				"key": key, "value": value, "type": "REG_DWORD", "op": "delete",
+			},
+		},
+	}
+	return marshalDoc(doc)
+}

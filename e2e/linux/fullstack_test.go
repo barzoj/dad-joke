@@ -68,7 +68,7 @@ func openStore(t *testing.T) *mongostore.Store {
 	if err := policycatalog.Seed(ctx, st); err != nil {
 		t.Fatalf("Seed policy catalog: %v", err)
 	}
-	if err := policyprofile.Seed(ctx, st); err != nil {
+	if _, err := policyprofile.Seed(ctx, st); err != nil {
 		t.Fatalf("Seed policy profiles: %v", err)
 	}
 	return st
@@ -612,17 +612,15 @@ func TestTC16_FullStackAccountTokenAgentMCPScript(t *testing.T) {
 		t.Fatalf("manage_profile get = %v", gotProf)
 	}
 
-	pol := decodeToolJSON(t, callTool(t, mcpA, "set_policy", map[string]any{
+	pol := decodeToolJSON(t, callTool(t, mcpA, "assign_policy", map[string]any{
 		"machine_id":       machineID,
 		"expected_version": 0,
-		"document": map[string]any{
-			"schema":  1,
-			"machine": []any{},
-			"users":   map[string]any{},
-		},
+		"profile_ids":      []string{},
 	})).(map[string]any)
-	if int(pol["version"].(float64)) != 1 {
-		t.Fatalf("policy version = %v", pol["version"])
+	assign, _ := pol["assignment"].(map[string]any)
+	policy, _ := pol["policy"].(map[string]any)
+	if int(assign["version"].(float64)) != 1 || int(policy["version"].(float64)) != 1 {
+		t.Fatalf("assign_policy versions = %v", pol)
 	}
 
 	gotMachine := decodeToolJSON(t, callTool(t, mcpA, "get_machine", map[string]any{
@@ -632,13 +630,13 @@ func TestTC16_FullStackAccountTokenAgentMCPScript(t *testing.T) {
 		t.Fatalf("get_machine desired_policy_version=%v", gotMachine)
 	}
 
-	badPol := callTool(t, mcpA, "set_policy", map[string]any{
+	badPol := callTool(t, mcpA, "assign_policy", map[string]any{
 		"machine_id":       machineID,
 		"expected_version": 1,
-		"document":         map[string]any{"schema": 2, "machine": []any{}, "users": map[string]any{}},
+		"profile_ids":      []string{"builtin:does_not_exist"},
 	})
 	if !badPol.IsError {
-		t.Fatal("invalid set_policy should error")
+		t.Fatal("invalid assign_policy should error")
 	}
 
 	code, raw = postJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/policy", patA, nil)
@@ -650,7 +648,14 @@ func TestTC16_FullStackAccountTokenAgentMCPScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	if int(gotPol["version"].(float64)) != 1 {
-		t.Fatalf("invalid set_policy changed version: %v", gotPol)
+		t.Fatalf("invalid assign_policy changed version: %v", gotPol)
+	}
+
+	status := decodeToolJSON(t, callTool(t, mcpA, "get_policy_status", map[string]any{
+		"machine_id": machineID,
+	})).(map[string]any)
+	if int(status["desired_version"].(float64)) != 1 {
+		t.Fatalf("get_policy_status desired=%v", status)
 	}
 
 	policyFacts := map[string]any{

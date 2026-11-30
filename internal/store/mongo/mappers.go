@@ -257,13 +257,19 @@ func usageFromDoc(d usageDailyDoc) store.UsageDaily {
 	}
 }
 
+type policySourceRevDoc struct {
+	AssignmentVersion int32            `bson:"assignment_version"`
+	ProfileVersions   map[string]int32 `bson:"profile_versions"`
+}
+
 type policyDoc struct {
-	ID        string          `bson:"_id"` // tenant_id|machine_id
-	TenantID  string          `bson:"tenant_id"`
-	MachineID string          `bson:"machine_id"`
-	Version   int32           `bson:"version"`
-	Document  json.RawMessage `bson:"document"`
-	UpdatedAt time.Time       `bson:"updated_at"`
+	ID        string              `bson:"_id"` // tenant_id|machine_id
+	TenantID  string              `bson:"tenant_id"`
+	MachineID string              `bson:"machine_id"`
+	Version   int32               `bson:"version"`
+	Document  json.RawMessage     `bson:"document"`
+	SourceRev *policySourceRevDoc `bson:"source_rev,omitempty"`
+	UpdatedAt time.Time           `bson:"updated_at"`
 }
 
 func policyKey(tenantID, machineID string) string {
@@ -275,10 +281,21 @@ func policyToDoc(p *store.Policy) policyDoc {
 	if p.Document != nil {
 		doc = append(json.RawMessage(nil), p.Document...)
 	}
+	var rev *policySourceRevDoc
+	if p.SourceRev != nil {
+		pv := map[string]int32{}
+		for k, v := range p.SourceRev.ProfileVersions {
+			pv[k] = v
+		}
+		rev = &policySourceRevDoc{
+			AssignmentVersion: p.SourceRev.AssignmentVersion,
+			ProfileVersions:   pv,
+		}
+	}
 	return policyDoc{
 		ID:       policyKey(p.TenantID, p.MachineID),
 		TenantID: p.TenantID, MachineID: p.MachineID,
-		Version: p.Version, Document: doc, UpdatedAt: p.UpdatedAt.UTC(),
+		Version: p.Version, Document: doc, SourceRev: rev, UpdatedAt: p.UpdatedAt.UTC(),
 	}
 }
 
@@ -287,9 +304,97 @@ func policyFromDoc(d policyDoc) *store.Policy {
 	if d.Document != nil {
 		doc = append(json.RawMessage(nil), d.Document...)
 	}
+	var rev *store.PolicySourceRev
+	if d.SourceRev != nil {
+		pv := map[string]int32{}
+		for k, v := range d.SourceRev.ProfileVersions {
+			pv[k] = v
+		}
+		rev = &store.PolicySourceRev{
+			AssignmentVersion: d.SourceRev.AssignmentVersion,
+			ProfileVersions:   pv,
+		}
+	}
 	return &store.Policy{
 		TenantID: d.TenantID, MachineID: d.MachineID,
-		Version: d.Version, Document: doc, UpdatedAt: d.UpdatedAt.UTC(),
+		Version: d.Version, Document: doc, SourceRev: rev, UpdatedAt: d.UpdatedAt.UTC(),
+	}
+}
+
+type assignmentVarsDoc struct {
+	ChildSID  string `bson:"CHILD_SID,omitempty"`
+	ExeSHA256 string `bson:"EXE_SHA256,omitempty"`
+}
+
+type assignmentDoc struct {
+	ID         string              `bson:"_id"` // tenant_id|machine_id
+	TenantID   string              `bson:"tenant_id"`
+	MachineID  string              `bson:"machine_id"`
+	Version    int32               `bson:"version"`
+	ProfileIDs []string            `bson:"profile_ids"`
+	Overrides  []profileSettingDoc `bson:"overrides"`
+	Vars       assignmentVarsDoc   `bson:"vars"`
+	UpdatedAt  time.Time           `bson:"updated_at"`
+}
+
+func assignmentToDoc(a *store.Assignment) assignmentDoc {
+	overrides := make([]profileSettingDoc, 0, len(a.Overrides))
+	for _, s := range a.Overrides {
+		params := map[string]any{}
+		if s.Params != nil {
+			raw, err := json.Marshal(s.Params)
+			if err == nil {
+				_ = json.Unmarshal(raw, &params)
+			} else {
+				params = s.Params
+			}
+		}
+		overrides = append(overrides, profileSettingDoc{
+			DefinitionID: s.DefinitionID,
+			State:        s.State,
+			Params:       params,
+		})
+	}
+	ids := a.ProfileIDs
+	if ids == nil {
+		ids = []string{}
+	}
+	return assignmentDoc{
+		ID: policyKey(a.TenantID, a.MachineID),
+		TenantID: a.TenantID, MachineID: a.MachineID,
+		Version: a.Version, ProfileIDs: ids, Overrides: overrides,
+		Vars: assignmentVarsDoc{ChildSID: a.Vars.ChildSID, ExeSHA256: a.Vars.ExeSHA256},
+		UpdatedAt: a.UpdatedAt.UTC(),
+	}
+}
+
+func assignmentFromDoc(d assignmentDoc) *store.Assignment {
+	overrides := make([]store.ProfileSetting, 0, len(d.Overrides))
+	for _, s := range d.Overrides {
+		params := map[string]any{}
+		if s.Params != nil {
+			raw, err := json.Marshal(s.Params)
+			if err == nil {
+				_ = json.Unmarshal(raw, &params)
+			} else {
+				params = s.Params
+			}
+		}
+		overrides = append(overrides, store.ProfileSetting{
+			DefinitionID: s.DefinitionID,
+			State:        s.State,
+			Params:       params,
+		})
+	}
+	ids := d.ProfileIDs
+	if ids == nil {
+		ids = []string{}
+	}
+	return &store.Assignment{
+		TenantID: d.TenantID, MachineID: d.MachineID,
+		Version: d.Version, ProfileIDs: ids, Overrides: overrides,
+		Vars: store.AssignmentVars{ChildSID: d.Vars.ChildSID, ExeSHA256: d.Vars.ExeSHA256},
+		UpdatedAt: d.UpdatedAt.UTC(),
 	}
 }
 

@@ -70,3 +70,40 @@ func (p policyStore) Put(ctx context.Context, pol *store.Policy, expectedVersion
 	*pol = cp
 	return nil
 }
+
+func (p policyStore) UpdateSourceRev(ctx context.Context, tenantID, machineID string, rev *store.PolicySourceRev, at time.Time) error {
+	if tenantID == "" || machineID == "" {
+		return store.ErrInvalid
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	var revDoc *policySourceRevDoc
+	if rev != nil {
+		pv := map[string]int32{}
+		for k, v := range rev.ProfileVersions {
+			pv[k] = v
+		}
+		revDoc = &policySourceRevDoc{
+			AssignmentVersion: rev.AssignmentVersion,
+			ProfileVersions:   pv,
+		}
+	}
+	res, err := p.s.coll(collPolicies).UpdateOne(ctx,
+		bson.D{
+			{Key: "tenant_id", Value: tenantID},
+			{Key: "machine_id", Value: machineID},
+		},
+		bson.D{{Key: "$set", Value: bson.D{
+			{Key: "source_rev", Value: revDoc},
+			{Key: "updated_at", Value: at.UTC()},
+		}}},
+	)
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}

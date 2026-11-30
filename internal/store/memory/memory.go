@@ -29,6 +29,7 @@ type Store struct {
 	tokenHash   map[string]string // kind+"|"+hash -> id
 	machines    map[string]store.Machine
 	policies    map[string]store.Policy
+	assignments map[string]store.Assignment // tenant|machine → assignment
 	definitions map[string]store.PolicyDefinition // id → definition (global)
 	profiles    map[string]store.Profile          // id → profile (global)
 	jobs        map[string]store.Job
@@ -61,6 +62,7 @@ func New() *Store {
 		tokenHash:   make(map[string]string),
 		machines:    make(map[string]store.Machine),
 		policies:    make(map[string]store.Policy),
+		assignments: make(map[string]store.Assignment),
 		definitions: make(map[string]store.PolicyDefinition),
 		profiles:    make(map[string]store.Profile),
 		jobs:        make(map[string]store.Job),
@@ -93,6 +95,7 @@ func (s *Store) Sessions() store.SessionStore                   { return session
 func (s *Store) Tokens() store.TokenStore                       { return tokenStore{s} }
 func (s *Store) Machines() store.MachineStore                   { return machineStore{s} }
 func (s *Store) Policies() store.PolicyStore                    { return policyStore{s} }
+func (s *Store) Assignments() store.AssignmentStore             { return assignmentStore{s} }
 func (s *Store) PolicyDefinitions() store.PolicyDefinitionStore { return definitionStore{s} }
 func (s *Store) Profiles() store.ProfileStore                   { return profileStore{s} }
 func (s *Store) Jobs() store.JobStore                           { return jobStore{s} }
@@ -443,10 +446,7 @@ func (p policyStore) Get(_ context.Context, tenantID, machineID string) (*store.
 	if !ok {
 		return nil, store.ErrNotFound
 	}
-	cp := pol
-	if pol.Document != nil {
-		cp.Document = append(json.RawMessage(nil), pol.Document...)
-	}
+	cp := clonePolicyValue(pol)
 	return &cp, nil
 }
 
@@ -462,7 +462,7 @@ func (p policyStore) Put(_ context.Context, pol *store.Policy, expectedVersion i
 		if expectedVersion != 0 {
 			return store.ErrConflict
 		}
-		cp := *pol
+		cp := clonePolicyValue(*pol)
 		cp.Version = 1
 		if cp.UpdatedAt.IsZero() {
 			cp.UpdatedAt = time.Now().UTC()
@@ -474,7 +474,7 @@ func (p policyStore) Put(_ context.Context, pol *store.Policy, expectedVersion i
 	if cur.Version != expectedVersion {
 		return store.ErrConflict
 	}
-	cp := *pol
+	cp := clonePolicyValue(*pol)
 	cp.Version = cur.Version + 1
 	if cp.UpdatedAt.IsZero() {
 		cp.UpdatedAt = time.Now().UTC()
@@ -482,6 +482,159 @@ func (p policyStore) Put(_ context.Context, pol *store.Policy, expectedVersion i
 	p.s.policies[key] = cp
 	*pol = cp
 	return nil
+}
+
+func (p policyStore) UpdateSourceRev(_ context.Context, tenantID, machineID string, rev *store.PolicySourceRev, at time.Time) error {
+	p.s.mu.Lock()
+	defer p.s.mu.Unlock()
+	key := machineKey(tenantID, machineID)
+	cur, ok := p.s.policies[key]
+	if !ok {
+		return store.ErrNotFound
+	}
+	cp := clonePolicyValue(cur)
+	if rev != nil {
+		r := *rev
+		if rev.ProfileVersions != nil {
+			r.ProfileVersions = make(map[string]int32, len(rev.ProfileVersions))
+			for k, v := range rev.ProfileVersions {
+				r.ProfileVersions[k] = v
+			}
+		}
+		cp.SourceRev = &r
+	} else {
+		cp.SourceRev = nil
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	cp.UpdatedAt = at.UTC()
+	p.s.policies[key] = cp
+	return nil
+}
+
+func clonePolicyValue(pol store.Policy) store.Policy {
+	cp := pol
+	if pol.Document != nil {
+		cp.Document = append(json.RawMessage(nil), pol.Document...)
+	}
+	if pol.SourceRev != nil {
+		rev := *pol.SourceRev
+		if pol.SourceRev.ProfileVersions != nil {
+			rev.ProfileVersions = make(map[string]int32, len(pol.SourceRev.ProfileVersions))
+			for k, v := range pol.SourceRev.ProfileVersions {
+				rev.ProfileVersions[k] = v
+			}
+		}
+		cp.SourceRev = &rev
+	}
+	return cp
+}
+
+type assignmentStore struct{ s *Store }
+
+func (a assignmentStore) Get(_ context.Context, tenantID, machineID string) (*store.Assignment, error) {
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
+	as, ok := a.s.assignments[machineKey(tenantID, machineID)]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return cloneAssignment(as), nil
+}
+
+func (a assignmentStore) Put(_ context.Context, as *store.Assignment, expectedVersion int32) error {
+	if as == nil || as.TenantID == "" || as.MachineID == "" {
+		return store.ErrInvalid
+	}
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
+	key := machineKey(as.TenantID, as.MachineID)
+	cur, ok := a.s.assignments[key]
+	if !ok {
+		if expectedVersion != 0 {
+			return store.ErrConflict
+		}
+		cp := cloneAssignmentValue(*as)
+		cp.Version = 1
+		if cp.UpdatedAt.IsZero() {
+			cp.UpdatedAt = time.Now().UTC()
+		}
+		a.s.assignments[key] = cp
+		*as = cp
+		return nil
+	}
+	if cur.Version != expectedVersion {
+		return store.ErrConflict
+	}
+	cp := cloneAssignmentValue(*as)
+	cp.Version = cur.Version + 1
+	if cp.UpdatedAt.IsZero() {
+		cp.UpdatedAt = time.Now().UTC()
+	}
+	a.s.assignments[key] = cp
+	*as = cp
+	return nil
+}
+
+func (a assignmentStore) ListAll(_ context.Context) ([]store.Assignment, error) {
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
+	out := make([]store.Assignment, 0, len(a.s.assignments))
+	for _, as := range a.s.assignments {
+		out = append(out, *cloneAssignment(as))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TenantID != out[j].TenantID {
+			return out[i].TenantID < out[j].TenantID
+		}
+		return out[i].MachineID < out[j].MachineID
+	})
+	return out, nil
+}
+
+func (a assignmentStore) ListByProfile(_ context.Context, profileID string) ([]store.Assignment, error) {
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
+	var out []store.Assignment
+	for _, as := range a.s.assignments {
+		for _, id := range as.ProfileIDs {
+			if id == profileID {
+				out = append(out, *cloneAssignment(as))
+				break
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TenantID != out[j].TenantID {
+			return out[i].TenantID < out[j].TenantID
+		}
+		return out[i].MachineID < out[j].MachineID
+	})
+	return out, nil
+}
+
+func cloneAssignment(as store.Assignment) *store.Assignment {
+	cp := cloneAssignmentValue(as)
+	return &cp
+}
+
+func cloneAssignmentValue(as store.Assignment) store.Assignment {
+	cp := as
+	if as.ProfileIDs != nil {
+		cp.ProfileIDs = append([]string(nil), as.ProfileIDs...)
+	}
+	if as.Overrides != nil {
+		cp.Overrides = make([]store.ProfileSetting, len(as.Overrides))
+		for i, s := range as.Overrides {
+			cp.Overrides[i] = store.ProfileSetting{
+				DefinitionID: s.DefinitionID,
+				State:        s.State,
+				Params:       cloneParams(s.Params),
+			}
+		}
+	}
+	return cp
 }
 
 type definitionStore struct{ s *Store }

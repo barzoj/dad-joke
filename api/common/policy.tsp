@@ -152,16 +152,7 @@ model MachinePolicy {
 }
 
 /**
- * Control-plane request to create or replace a machine's desired policy.
- * `expected_version` must be 0 for the first write, or equal the current
- * stored version for an update (otherwise 409 Conflict).
+ * Raw ControlAPI PUT of a PolicyDocument is removed: the sole writer is the
+ * assignment resolver (see assignment.tsp). MachinePolicy remains the read
+ * shape for ControlAPI GET and AgentAPI GET.
  */
-@friendlyName("PutMachinePolicyRequest")
-model PutMachinePolicyRequest {
-  /** Expected current version; 0 creates version 1. */
-  @minValue(0)
-  expected_version: int32;
-
-  /** Typed low-level desired-state document. */
-  document: PolicyDocument;
-}

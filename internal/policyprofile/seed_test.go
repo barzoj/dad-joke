@@ -21,7 +21,7 @@ func TestSeed_Idempotent(t *testing.T) {
 	t.Parallel()
 	st := memoryStore(t)
 	ctx := context.Background()
-	if err := policyprofile.Seed(ctx, st); err != nil {
+	if _, err := policyprofile.Seed(ctx, st); err != nil {
 		t.Fatal(err)
 	}
 	first, err := st.Profiles().List(ctx)
@@ -29,7 +29,7 @@ func TestSeed_Idempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertExactBuiltinIDs(t, profileIDs(first))
-	if err := policyprofile.Seed(ctx, st); err != nil {
+	if _, err := policyprofile.Seed(ctx, st); err != nil {
 		t.Fatal(err)
 	}
 	second, err := st.Profiles().List(ctx)

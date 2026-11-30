@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/barzoj/dad-joke/internal/bootstrap"
 	"github.com/barzoj/dad-joke/internal/createuser"
+	"github.com/barzoj/dad-joke/internal/policyassign"
 	"github.com/barzoj/dad-joke/internal/policycatalog"
 	"github.com/barzoj/dad-joke/internal/policyprofile"
 	"github.com/barzoj/dad-joke/internal/server"
@@ -27,6 +29,10 @@ import (
 
 	_ "time/tzdata" // embed IANA zones for distroless / minimal images
 )
+
+// startupReconcileTimeout bounds the one-shot background reconcile started
+// after the HTTP listener is up. Independent of the 15s open/seed timeout.
+const startupReconcileTimeout = 2 * time.Minute
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -108,10 +114,12 @@ func runServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "server: seed policy catalog: %v\n", err)
 		return 1
 	}
-	if err := policyprofile.Seed(openCtx, st); err != nil {
+	if _, err := policyprofile.Seed(openCtx, st); err != nil {
 		fmt.Fprintf(os.Stderr, "server: seed policy profiles: %v\n", err)
 		return 1
 	}
+	// openCtx ends here: reconcile must not share that 15s budget.
+	cancel()
 
 	allowSignup := envBool("ALLOW_SIGNUP", true)
 	cookieSecure := envBool("COOKIE_SECURE", true)
@@ -128,12 +136,38 @@ func runServe(args []string) int {
 		return 1
 	}
 
-	log.Printf("listening on %s", *addr)
-	if err := srv.ListenAndServe(ctx); err != nil {
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "server: listen: %v\n", err)
+		return 1
+	}
+	log.Printf("listening on %s", ln.Addr().String())
+
+	// policies is derived: one-shot reconcile of ALL assignments after the
+	// listener is up. Own deadline from the shutdown context; errors are
+	// logged without secrets and never fail startup or block readiness.
+	startAssignmentReconcile(ctx, st)
+
+	if err := srv.Serve(ctx, ln); err != nil {
 		fmt.Fprintf(os.Stderr, "server: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+// startAssignmentReconcile runs ReconcileAll once in a goroutine with its own
+// timeout derived from shutdownCtx. Per-machine / aggregated errors are logged
+// only — they never stop the process from serving.
+func startAssignmentReconcile(shutdownCtx context.Context, st store.Store) {
+	go runAssignmentReconcile(shutdownCtx, &policyassign.Service{Store: st}, log.Printf)
+}
+
+func runAssignmentReconcile(shutdownCtx context.Context, svc *policyassign.Service, logf func(string, ...any)) {
+	rctx, cancel := context.WithTimeout(shutdownCtx, startupReconcileTimeout)
+	defer cancel()
+	if _, err := svc.ReconcileAll(rctx); err != nil {
+		logf("server: reconcile assignments: %v", err)
+	}
 }
 
 func runBootstrap(args []string) int {
