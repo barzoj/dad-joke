@@ -33,7 +33,7 @@ func TestAgentAPI_GetPolicy_RoundTrip(t *testing.T) {
 	}
 }
 
-func TestControlAPI_PutMachinePolicy_RoundTrip(t *testing.T) {
+func TestControlAPI_PutMachineAssignment_RoundTrip(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(controlapi.Handler(controlapi.NewStrictHandler(controlStub{}, nil)))
 	t.Cleanup(srv.Close)
@@ -43,9 +43,9 @@ func TestControlAPI_PutMachinePolicy_RoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	machineID := mustUUID("33333333-3333-4333-8333-333333333333")
-	resp, err := client.PutMachinePolicyWithResponse(context.Background(), machineID, controlapi.PutMachinePolicyJSONRequestBody{
+	resp, err := client.PutMachineAssignmentWithResponse(context.Background(), machineID, controlapi.PutMachineAssignmentJSONRequestBody{
 		ExpectedVersion: 0,
-		Document:        sampleControlPolicyDocument(),
+		ProfileIds:      []string{},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +53,7 @@ func TestControlAPI_PutMachinePolicy_RoundTrip(t *testing.T) {
 	if resp.StatusCode() != http.StatusOK || resp.JSON200 == nil {
 		t.Fatalf("status=%d body=%s", resp.StatusCode(), resp.Body)
 	}
-	if resp.JSON200.Version != 1 || resp.JSON200.Document.Schema != controlapi.N1 {
+	if resp.JSON200.Assignment.Version != 1 || resp.JSON200.Policy.Document.Schema != controlapi.N1 {
 		t.Fatalf("unexpected: %+v", resp.JSON200)
 	}
 
@@ -63,5 +63,13 @@ func TestControlAPI_PutMachinePolicy_RoundTrip(t *testing.T) {
 	}
 	if get.StatusCode() != http.StatusOK || get.JSON200 == nil {
 		t.Fatalf("get status=%d body=%s", get.StatusCode(), get.Body)
+	}
+
+	status, err := client.GetMachinePolicyStatusWithResponse(context.Background(), machineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.StatusCode() != http.StatusOK || status.JSON200 == nil {
+		t.Fatalf("status status=%d body=%s", status.StatusCode(), status.Body)
 	}
 }

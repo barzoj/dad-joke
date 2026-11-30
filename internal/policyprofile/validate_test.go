@@ -93,7 +93,7 @@ func TestValidate_BuiltinImmutable_Delete(t *testing.T) {
 	t.Parallel()
 	st := memoryStore(t)
 	ctx := context.Background()
-	if err := policyprofile.Seed(ctx, st); err != nil {
+	if _, err := policyprofile.Seed(ctx, st); err != nil {
 		t.Fatal(err)
 	}
 	err := st.Profiles().Delete(ctx, policyprofile.IDSchoolHours)

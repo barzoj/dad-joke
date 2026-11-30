@@ -60,6 +60,51 @@ func Emit(definitionID string, params map[string]any) (json.RawMessage, error) {
 	return raw, nil
 }
 
+// EmitDisabled turns definition params into the disabled / not-restricting
+// form of a T-25 fragment (ADMX delete, logon hours all-allowed, AppLocker
+// audit-off baseline only). Params are validated the same as Emit so
+// privileged SIDs still fail closed. Successful output passes policy.Validate.
+func EmitDisabled(definitionID string, params map[string]any) (json.RawMessage, error) {
+	if params == nil {
+		params = map[string]any{}
+	}
+	var (
+		raw json.RawMessage
+		err error
+	)
+	switch definitionID {
+	case IDLogonHours:
+		raw, err = emitLogonHoursDisabled(params)
+	case IDAppLockerBlockExe:
+		raw, err = emitAppLockerDisabled(params)
+	case IDDisableTaskMgr:
+		raw, err = emitUserDWORDDisabled(params, disableTaskMgrKey, disableTaskMgrValue)
+	case IDNoControlPanel:
+		raw, err = emitUserDWORDDisabled(params, noControlPanelKey, noControlPanelValue)
+	default:
+		return nil, emitFail("definition_id", "unknown definition_id")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := policy.Validate(raw); err != nil {
+		return nil, emitFail("document", err.Error())
+	}
+	return raw, nil
+}
+
+// ValidateSHA256 checks an AppLocker-style SHA-256 file hash (optional 0x + 64 hex).
+func ValidateSHA256(hash string) error {
+	hash = strings.TrimSpace(hash)
+	if hash == "" {
+		return fmt.Errorf("sha256 is required")
+	}
+	if !sha256FileHashRE.MatchString(hash) {
+		return fmt.Errorf("invalid hash")
+	}
+	return nil
+}
+
 func requireOnlyKeys(params map[string]any, allowed ...string) error {
 	allow := make(map[string]struct{}, len(allowed))
 	for _, k := range allowed {

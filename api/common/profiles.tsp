@@ -7,12 +7,13 @@ using TypeSpec.OpenAPI;
 /**
  * Product-global policy profiles (blueprints): named compositions of
  * catalog definition settings. Builtins are data (`source=builtin`), not
- * code. Compiling/assigning a profile to a machine is out of scope.
+ * code. Assignment compiles profiles (+ overrides) into a T-25 document
+ * via the pure resolver (see assignment.tsp).
  *
  * Child-specific params (SID, exe hash) use assignment-time placeholders
  * (`$CHILD_SID`, `$EXE_SHA256`) validated by substituting fixtures and
  * calling catalog Emit (which calls policy.Validate). Tenant CRUD is not
- * part of the current design.
+ * part of the current design — builtins only.
  */
 namespace DadJoke.Common;
 

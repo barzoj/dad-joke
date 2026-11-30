@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/barzoj/dad-joke/gen/go/controlapi"
-	"github.com/barzoj/dad-joke/internal/policy"
 	"github.com/google/uuid"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	openapi_types "github.com/oapi-codegen/runtime/types"
@@ -19,7 +18,7 @@ func ToolNames() []string {
 	return []string{
 		"list_machines",
 		"get_machine",
-		"set_policy",
+		"assign_policy",
 		"run_script",
 		"get_job",
 		"list_events",
@@ -28,6 +27,7 @@ func ToolNames() []string {
 		"manage_agent_tokens",
 		"search_policy_catalog",
 		"manage_profile",
+		"get_policy_status",
 	}
 }
 
@@ -43,9 +43,9 @@ func (s *Server) registerTools(srv *mcpsdk.Server) {
 	}, s.getMachine)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
-		Name:        "set_policy",
-		Description: "Create or update the versioned desired policy for a machine",
-	}, s.setPolicy)
+		Name:        "assign_policy",
+		Description: "Assign blueprint profiles (+ overrides) to a machine; preview=true writes nothing",
+	}, s.assignPolicy)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "run_script",
@@ -86,6 +86,11 @@ func (s *Server) registerTools(srv *mcpsdk.Server) {
 		Name:        "manage_profile",
 		Description: "List or get product-global builtin policy profiles/blueprints (action=list|get)",
 	}, s.manageProfile)
+
+	mcpsdk.AddTool(srv, &mcpsdk.Tool{
+		Name:        "get_policy_status",
+		Description: "Get desired vs applied policy status for a machine",
+	}, s.getPolicyStatus)
 }
 
 type emptyArgs struct{}
@@ -94,10 +99,17 @@ type getMachineArgs struct {
 	MachineID string `json:"machine_id" jsonschema:"Machine id (UUIDv4)"`
 }
 
-type setPolicyArgs struct {
-	MachineID       string         `json:"machine_id" jsonschema:"Machine id (UUIDv4)"`
-	ExpectedVersion int32          `json:"expected_version" jsonschema:"Expected current policy version; 0 creates version 1"`
-	Document        map[string]any `json:"document" jsonschema:"PolicyDocument (schema 1, machine[], users map)"`
+type assignPolicyArgs struct {
+	MachineID       string           `json:"machine_id" jsonschema:"Machine id (UUIDv4)"`
+	ExpectedVersion int32            `json:"expected_version" jsonschema:"Expected current assignment version; 0 creates version 1"`
+	ProfileIDs      []string         `json:"profile_ids" jsonschema:"Ordered builtin profile ids"`
+	Overrides       []map[string]any `json:"overrides,omitempty" jsonschema:"Definition-level overrides (definition_id, state, params)"`
+	Vars            map[string]any   `json:"vars,omitempty" jsonschema:"Placeholder bindings CHILD_SID / EXE_SHA256"`
+	Preview         bool             `json:"preview,omitempty" jsonschema:"When true, return compiled document and write nothing"`
+}
+
+type getPolicyStatusArgs struct {
+	MachineID string `json:"machine_id" jsonschema:"Machine id (UUIDv4)"`
 }
 
 type searchPolicyCatalogArgs struct {
@@ -251,7 +263,7 @@ func (s *Server) manageProfile(ctx context.Context, req *mcpsdk.CallToolRequest,
 	}
 }
 
-func (s *Server) setPolicy(ctx context.Context, req *mcpsdk.CallToolRequest, in setPolicyArgs) (*mcpsdk.CallToolResult, any, error) {
+func (s *Server) assignPolicy(ctx context.Context, req *mcpsdk.CallToolRequest, in assignPolicyArgs) (*mcpsdk.CallToolResult, any, error) {
 	editors, secret, err := s.toolEditors(req)
 	if err != nil {
 		return nil, nil, err
@@ -260,25 +272,61 @@ func (s *Server) setPolicy(ctx context.Context, req *mcpsdk.CallToolRequest, in 
 	if err != nil {
 		return nil, nil, err
 	}
-	if in.Document == nil {
-		return nil, nil, validationError("document is required")
+	profileIDs := in.ProfileIDs
+	if profileIDs == nil {
+		profileIDs = []string{}
 	}
-	raw, err := json.Marshal(in.Document)
-	if err != nil {
-		return nil, nil, validationError("invalid document")
-	}
-	if err := policy.Validate(raw); err != nil {
-		return nil, nil, &ToolError{Code: policy.Code, Message: err.Error(), Status: http.StatusBadRequest}
-	}
-	var doc controlapi.PolicyDocument
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, nil, validationError("invalid document")
-	}
-	body := controlapi.PutMachinePolicyJSONRequestBody{
+	body := controlapi.PutMachineAssignmentJSONRequestBody{
 		ExpectedVersion: in.ExpectedVersion,
-		Document:        doc,
+		ProfileIds:      profileIDs,
 	}
-	resp, err := s.client.PutMachinePolicyWithResponse(ctx, id, body, editors...)
+	if in.Preview {
+		preview := true
+		body.Preview = &preview
+	}
+	if len(in.Overrides) > 0 {
+		raw, err := json.Marshal(in.Overrides)
+		if err != nil {
+			return nil, nil, validationError("invalid overrides")
+		}
+		var overrides []controlapi.ProfileSetting
+		if err := json.Unmarshal(raw, &overrides); err != nil {
+			return nil, nil, validationError("invalid overrides")
+		}
+		body.Overrides = &overrides
+	}
+	if len(in.Vars) > 0 {
+		vars := controlapi.AssignmentVars{}
+		if v, ok := in.Vars["CHILD_SID"].(string); ok && strings.TrimSpace(v) != "" {
+			s := strings.TrimSpace(v)
+			vars.CHILDSID = &s
+		}
+		if v, ok := in.Vars["EXE_SHA256"].(string); ok && strings.TrimSpace(v) != "" {
+			s := strings.TrimSpace(v)
+			vars.EXESHA256 = &s
+		}
+		body.Vars = &vars
+	}
+	resp, err := s.client.PutMachineAssignmentWithResponse(ctx, id, body, editors...)
+	if err != nil {
+		return nil, nil, mapClientErr(err, secret)
+	}
+	if resp.StatusCode() != http.StatusOK || resp.JSON200 == nil {
+		return nil, nil, mapResponseStatus(resp.StatusCode(), resp.Body, resp.HTTPResponse, secret)
+	}
+	return jsonToolResult(*resp.JSON200)
+}
+
+func (s *Server) getPolicyStatus(ctx context.Context, req *mcpsdk.CallToolRequest, in getPolicyStatusArgs) (*mcpsdk.CallToolResult, any, error) {
+	editors, secret, err := s.toolEditors(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	id, err := parseUUID("machine_id", in.MachineID)
+	if err != nil {
+		return nil, nil, err
+	}
+	resp, err := s.client.GetMachinePolicyStatusWithResponse(ctx, id, editors...)
 	if err != nil {
 		return nil, nil, mapClientErr(err, secret)
 	}

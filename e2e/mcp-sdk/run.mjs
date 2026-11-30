@@ -95,7 +95,7 @@ async function main() {
     const need = [
       "list_machines",
       "get_machine",
-      "set_policy",
+      "assign_policy",
       "run_script",
       "get_job",
       "list_events",
@@ -104,6 +104,7 @@ async function main() {
       "manage_agent_tokens",
       "search_policy_catalog",
       "manage_profile",
+      "get_policy_status",
     ];
     if (names.size !== need.length) {
       fail(`tools/list count=${names.size} want ${need.length}`);
@@ -127,7 +128,7 @@ async function main() {
     if (payload.tokens.length !== 0) fail("manage_agent_tokens list empty: expected []");
     console.log("manage_agent_tokens list empty ok");
 
-    // create → list → enroll → get_machine → set_policy → run_script → get_job → list_events → revoke
+    // create → list → enroll → get_machine → assign_policy → run_script → get_job → list_events → revoke
     res = await callTool(client, "manage_agent_tokens", {
       action: "create",
       name: `sdk-e2e-${randomUUID().slice(0, 8)}`,
@@ -175,14 +176,26 @@ async function main() {
     if (payload.machine_id !== machineID) fail(`get_machine mismatch: ${JSON.stringify(payload)}`);
     console.log("get_machine ok");
 
-    res = await callTool(client, "set_policy", {
+    res = await callTool(client, "assign_policy", {
       machine_id: machineID,
       expected_version: 0,
-      document: { schema: 1, machine: [], users: {} },
+      profile_ids: [],
     });
     payload = structuredPayload(res);
-    if (payload.version !== 1) fail(`set_policy version: ${JSON.stringify(payload)}`);
-    console.log("set_policy ok");
+    if (!payload.assignment || payload.assignment.version !== 1) {
+      fail(`assign_policy assignment version: ${JSON.stringify(payload)}`);
+    }
+    if (!payload.policy || payload.policy.version !== 1) {
+      fail(`assign_policy policy version: ${JSON.stringify(payload)}`);
+    }
+    console.log("assign_policy ok");
+
+    res = await callTool(client, "get_policy_status", { machine_id: machineID });
+    payload = structuredPayload(res);
+    if (payload.desired_version !== 1) {
+      fail(`get_policy_status desired_version: ${JSON.stringify(payload)}`);
+    }
+    console.log("get_policy_status ok");
 
     res = await callTool(client, "search_policy_catalog", { q: "Task Manager" });
     payload = structuredPayload(res);

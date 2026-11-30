@@ -19,6 +19,7 @@ import (
 
 	"github.com/barzoj/dad-joke/internal/bootstrap"
 	"github.com/barzoj/dad-joke/internal/createuser"
+	"github.com/barzoj/dad-joke/internal/policyassign"
 	"github.com/barzoj/dad-joke/internal/policycatalog"
 	"github.com/barzoj/dad-joke/internal/policyprofile"
 	"github.com/barzoj/dad-joke/internal/server"
@@ -108,9 +109,19 @@ func runServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "server: seed policy catalog: %v\n", err)
 		return 1
 	}
-	if err := policyprofile.Seed(openCtx, st); err != nil {
+	changedProfiles, err := policyprofile.Seed(openCtx, st)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "server: seed policy profiles: %v\n", err)
 		return 1
+	}
+	if len(changedProfiles) > 0 {
+		assignSvc := &policyassign.Service{Store: st}
+		for _, id := range changedProfiles {
+			if _, err := assignSvc.FanOut(openCtx, id); err != nil {
+				fmt.Fprintf(os.Stderr, "server: fan-out profile %s: %v\n", id, err)
+				return 1
+			}
+		}
 	}
 
 	allowSignup := envBool("ALLOW_SIGNUP", true)

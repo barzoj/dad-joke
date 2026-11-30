@@ -465,33 +465,78 @@ func (s controlStub) CancelJob(context.Context, controlapi.CancelJobRequestObjec
 	return controlapi.CancelJob204Response{}, nil
 }
 
-func (s controlStub) PutMachinePolicy(_ context.Context, req controlapi.PutMachinePolicyRequestObject) (controlapi.PutMachinePolicyResponseObject, error) {
+func (s controlStub) GetMachineAssignment(_ context.Context, req controlapi.GetMachineAssignmentRequestObject) (controlapi.GetMachineAssignmentResponseObject, error) {
+	if s.mode == "not_found" {
+		return controlapi.GetMachineAssignment404JSONResponse{
+			Code: "not_found", Message: "assignment not found", RequestId: "req-asg-404",
+		}, nil
+	}
+	return controlapi.GetMachineAssignment200JSONResponse{
+		MachineId:  req.MachineId,
+		Version:    1,
+		ProfileIds: []string{},
+		Overrides:  []controlapi.ProfileSetting{},
+		Vars:       controlapi.AssignmentVars{},
+		UpdatedAt:  time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC),
+	}, nil
+}
+
+func (s controlStub) PutMachineAssignment(_ context.Context, req controlapi.PutMachineAssignmentRequestObject) (controlapi.PutMachineAssignmentResponseObject, error) {
 	switch s.mode {
 	case "conflict":
-		return controlapi.PutMachinePolicy409JSONResponse{
+		return controlapi.PutMachineAssignment409JSONResponse{
 			Code:      "conflict",
 			Message:   "expected_version mismatch",
-			RequestId: "req-policy-409",
+			RequestId: "req-asg-409",
 		}, nil
 	case "unauthorized":
-		return controlapi.PutMachinePolicy401JSONResponse{
+		return controlapi.PutMachineAssignment401JSONResponse{
 			Code:      "unauthorized",
 			Message:   "missing or invalid control token",
-			RequestId: "req-policy-401",
+			RequestId: "req-asg-401",
 		}, nil
 	}
-	doc := sampleControlPolicyDocument()
-	if req.Body != nil {
-		doc = req.Body.Document
-	}
 	ver := int32(1)
-	if req.Body != nil && req.Body.ExpectedVersion > 0 {
-		ver = req.Body.ExpectedVersion + 1
+	profileIDs := []string{}
+	if req.Body != nil {
+		if req.Body.ExpectedVersion > 0 {
+			ver = req.Body.ExpectedVersion + 1
+		}
+		if req.Body.ProfileIds != nil {
+			profileIDs = req.Body.ProfileIds
+		}
 	}
-	return controlapi.PutMachinePolicy200JSONResponse{
-		Version:   ver,
-		Document:  doc,
-		UpdatedAt: time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC),
+	preview := req.Body != nil && req.Body.Preview != nil && *req.Body.Preview
+	return controlapi.PutMachineAssignment200JSONResponse{
+		Assignment: controlapi.Assignment{
+			MachineId:  req.MachineId,
+			Version:    ver,
+			ProfileIds: profileIDs,
+			Overrides:  []controlapi.ProfileSetting{},
+			Vars:       controlapi.AssignmentVars{},
+			UpdatedAt:  time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC),
+		},
+		Policy: controlapi.MachinePolicy{
+			Version:   ver,
+			Document:  sampleControlPolicyDocument(),
+			UpdatedAt: time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC),
+		},
+		Preview: preview,
+	}, nil
+}
+
+func (s controlStub) GetMachinePolicyStatus(_ context.Context, req controlapi.GetMachinePolicyStatusRequestObject) (controlapi.GetMachinePolicyStatusResponseObject, error) {
+	if s.mode == "not_found" {
+		return controlapi.GetMachinePolicyStatus404JSONResponse{
+			Code: "not_found", Message: "machine not found", RequestId: "req-status-404",
+		}, nil
+	}
+	asg := int32(1)
+	return controlapi.GetMachinePolicyStatus200JSONResponse{
+		MachineId:         req.MachineId,
+		DesiredVersion:    1,
+		AppliedVersion:    1,
+		AssignmentVersion: &asg,
 	}, nil
 }
 

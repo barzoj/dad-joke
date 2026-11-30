@@ -11,20 +11,27 @@ import (
 	"testing"
 	"time"
 
-	"github.com/barzoj/dad-joke/internal/audit"
 	"github.com/barzoj/dad-joke/internal/bootstrap"
+	"github.com/barzoj/dad-joke/internal/policycatalog"
+	"github.com/barzoj/dad-joke/internal/policyprofile"
 	"github.com/barzoj/dad-joke/internal/server"
 	"github.com/google/uuid"
 )
 
-// Mongo-backed coverage for all T-11 acceptance criteria (HTTP + DAL).
-func TestIntegration_PolicyCRUD_AllAcceptanceCriteria(t *testing.T) {
+// Mongo-backed coverage for assignment → compiled policy acceptance criteria.
+func TestIntegration_Assignment_AllAcceptanceCriteria(t *testing.T) {
 	st := openMongoStore(t)
-	a, err := bootstrap.Run(context.Background(), st, "mongo-pol-a-"+uuid.NewString()[:8])
+	if err := policycatalog.Seed(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policyprofile.Seed(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	a, err := bootstrap.Run(context.Background(), st, "mongo-asg-a-"+uuid.NewString()[:8])
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := bootstrap.Run(context.Background(), st, "mongo-pol-b-"+uuid.NewString()[:8])
+	b, err := bootstrap.Run(context.Background(), st, "mongo-asg-b-"+uuid.NewString()[:8])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,60 +42,67 @@ func TestIntegration_PolicyCRUD_AllAcceptanceCriteria(t *testing.T) {
 	machineID := uuid.NewString()
 	otherMachine := uuid.NewString()
 
-	// AC5: GET unknown → 404
+	// GET unknown → 404
 	code, body := getControlPolicy(t, base, a.RawKey, machineID)
 	if code != http.StatusNotFound {
-		t.Fatalf("AC5 control get missing: %d %s", code, body)
+		t.Fatalf("control get missing: %d %s", code, body)
 	}
 
-	// AC1: first write → version 1
-	code, body = putPolicy(t, base, a.RawKey, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         emptyPolicyDoc(),
-	})
+	// first write → version 1
+	code, body = putAssignment(t, base, a.RawKey, machineID, emptyAssign(0))
 	if code != http.StatusOK {
-		t.Fatalf("AC1 first put: %d %s", code, body)
+		t.Fatalf("first put: %d %s", code, body)
 	}
-	ver, _ := decodePolicyBody(t, body)
-	if ver != 1 {
-		t.Fatalf("AC1 version = %d, want 1", ver)
+	aVer, pVer, _, _ := decodeAssignBody(t, body)
+	if aVer != 1 || pVer != 1 {
+		t.Fatalf("versions assign=%d policy=%d, want 1/1", aVer, pVer)
 	}
 
-	// AC1: update increments
-	code, body = putPolicy(t, base, a.RawKey, machineID, map[string]any{
-		"expected_version": 1,
-		"document":         dwordPolicyDoc(2),
-	})
+	// content change increments policy version
+	code, body = putAssignment(t, base, a.RawKey, machineID, lockdownAssign(1))
 	if code != http.StatusOK {
-		t.Fatalf("AC1 second put: %d %s", code, body)
+		t.Fatalf("second put: %d %s", code, body)
 	}
-	ver, _ = decodePolicyBody(t, body)
-	if ver != 2 {
-		t.Fatalf("AC1 version = %d, want 2", ver)
+	aVer, pVer, _, _ = decodeAssignBody(t, body)
+	if aVer != 2 || pVer != 2 {
+		t.Fatalf("versions assign=%d policy=%d, want 2/2", aVer, pVer)
 	}
 
-	// AC2: stale → 409, no overwrite
-	code, body = putPolicy(t, base, a.RawKey, machineID, map[string]any{
-		"expected_version": 1,
-		"document":         dwordPolicyDoc(9),
-	})
+	// stale → 409, no overwrite
+	code, body = putAssignment(t, base, a.RawKey, machineID, blockExeAssign(1))
 	if code != http.StatusConflict {
-		t.Fatalf("AC2 stale: %d %s", code, body)
+		t.Fatalf("stale: %d %s", code, body)
 	}
 	got, err := st.Policies().Get(context.Background(), a.TenantID, machineID)
 	if err != nil || got.Version != 2 {
-		t.Fatalf("AC2 overwritten: %v %+v", err, got)
+		t.Fatalf("overwritten: %v %+v", err, got)
 	}
 
-	// AC3: heartbeat reflects desired_policy_version immediately
+	// preview writes nothing
+	previewBody := lockdownAssign(2)
+	previewBody["preview"] = true
+	code, body = putAssignment(t, base, a.RawKey, machineID, previewBody)
+	if code != http.StatusOK {
+		t.Fatalf("preview: %d %s", code, body)
+	}
+	_, _, _, preview := decodeAssignBody(t, body)
+	if !preview {
+		t.Fatal("preview flag")
+	}
+	got, err = st.Policies().Get(context.Background(), a.TenantID, machineID)
+	if err != nil || got.Version != 2 {
+		t.Fatalf("preview wrote policy: %v %+v", err, got)
+	}
+
+	// heartbeat reflects desired_policy_version immediately
 	code, body = postHeartbeat(t, base, agentA, map[string]any{
 		"machine_id": machineID, "agent_version": "0.0.1", "hostname": "kid",
-		"os_version": "Win", "applied_policy_version": 0,
+		"os_version": "Win", "applied_policy_version": 2,
 		"time_zone":          "UTC",
 		"utc_offset_minutes": 0,
 	})
 	if code != http.StatusOK {
-		t.Fatalf("AC3 heartbeat: %d %s", code, body)
+		t.Fatalf("heartbeat: %d %s", code, body)
 	}
 	var hb struct {
 		DesiredPolicyVersion int32 `json:"desired_policy_version"`
@@ -97,45 +111,50 @@ func TestIntegration_PolicyCRUD_AllAcceptanceCriteria(t *testing.T) {
 		t.Fatal(err)
 	}
 	if hb.DesiredPolicyVersion != 2 {
-		t.Fatalf("AC3 desired_policy_version = %d, want 2", hb.DesiredPolicyVersion)
+		t.Fatalf("desired_policy_version = %d, want 2", hb.DesiredPolicyVersion)
 	}
 
-	// AC4 / AC7: agent own policy OK; cross-tenant / other machine 404; PAT/session 401
+	// status desired/applied
+	code, body = getPolicyStatus(t, base, a.RawKey, machineID)
+	if code != http.StatusOK {
+		t.Fatalf("status: %d %s", code, body)
+	}
+	var status struct {
+		DesiredVersion int32 `json:"desired_version"`
+		AppliedVersion int32 `json:"applied_version"`
+	}
+	if err := json.Unmarshal(body, &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.DesiredVersion != 2 || status.AppliedVersion != 2 {
+		t.Fatalf("status desired=%d applied=%d, want 2/2", status.DesiredVersion, status.AppliedVersion)
+	}
+
+	// agent own policy OK; cross-tenant / other machine 404; PAT 401
 	code, body = getAgentPolicy(t, base, agentA, machineID)
 	if code != http.StatusOK {
-		t.Fatalf("AC4 agent get: %d %s", code, body)
+		t.Fatalf("agent get: %d %s", code, body)
 	}
 	code, body = getAgentPolicy(t, base, agentB, machineID)
 	if code != http.StatusNotFound {
-		t.Fatalf("AC4 cross-tenant: %d %s", code, body)
+		t.Fatalf("cross-tenant: %d %s", code, body)
 	}
 	code, body = getAgentPolicy(t, base, agentA, otherMachine)
 	if code != http.StatusNotFound {
-		t.Fatalf("AC7 other machine: %d %s", code, body)
+		t.Fatalf("other machine: %d %s", code, body)
 	}
 	code, body = getAgentPolicy(t, base, a.RawKey, machineID)
 	if code != http.StatusUnauthorized {
-		t.Fatalf("AC7 PAT: %d %s", code, body)
+		t.Fatalf("PAT: %d %s", code, body)
+	}
+	code, body = getPolicyStatus(t, base, b.RawKey, machineID)
+	if code != http.StatusNotFound {
+		t.Fatalf("cross-tenant status: %d %s", code, body)
 	}
 
-	// AC8: audit entries for successful puts (2), not for conflict
-	entries, err := st.Audits().ListByTenant(context.Background(), a.TenantID, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var policyAudits int
-	for _, e := range entries {
-		if e.Action == audit.ActionPolicyCreate && e.Resource == "policy:"+machineID {
-			policyAudits++
-		}
-	}
-	if policyAudits < 2 {
-		t.Fatalf("AC8 policy audits = %d, want >= 2", policyAudits)
-	}
-
-	// AC9: invalid JSON 400; oversized 413
-	req, err := http.NewRequest(http.MethodPut, base+"/v1/machines/"+machineID+"/policy",
-		strings.NewReader(`{"expected_version":2,"document":`))
+	// invalid JSON 400; oversized 413
+	req, err := http.NewRequest(http.MethodPut, base+"/v1/machines/"+machineID+"/assignment",
+		strings.NewReader(`{"expected_version":2,"profile_ids":`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,10 +167,10 @@ func TestIntegration_PolicyCRUD_AllAcceptanceCriteria(t *testing.T) {
 	raw, _ := io.ReadAll(res.Body)
 	_ = res.Body.Close()
 	if res.StatusCode != http.StatusBadRequest {
-		t.Fatalf("AC9 invalid json: %d %s", res.StatusCode, raw)
+		t.Fatalf("invalid json: %d %s", res.StatusCode, raw)
 	}
-	huge := `{"expected_version":2,"document":{"pad":"` + strings.Repeat("y", 2<<20) + `"}}`
-	req, err = http.NewRequest(http.MethodPut, base+"/v1/machines/"+machineID+"/policy", strings.NewReader(huge))
+	huge := `{"expected_version":2,"profile_ids":[],"pad":"` + strings.Repeat("y", 2<<20) + `"}`
+	req, err = http.NewRequest(http.MethodPut, base+"/v1/machines/"+machineID+"/assignment", strings.NewReader(huge))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,23 +183,26 @@ func TestIntegration_PolicyCRUD_AllAcceptanceCriteria(t *testing.T) {
 	raw, _ = io.ReadAll(res.Body)
 	_ = res.Body.Close()
 	if res.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Fatalf("AC9 oversized: %d %s", res.StatusCode, raw)
+		t.Fatalf("oversized: %d %s", res.StatusCode, raw)
 	}
 }
 
-func TestIntegration_PolicyConcurrentPutRace(t *testing.T) {
+func TestIntegration_AssignmentConcurrentPutRace(t *testing.T) {
 	st := openMongoStore(t)
-	boot, err := bootstrap.Run(context.Background(), st, "mongo-pol-race-"+uuid.NewString()[:8])
+	if err := policycatalog.Seed(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policyprofile.Seed(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	boot, err := bootstrap.Run(context.Background(), st, "mongo-asg-race-"+uuid.NewString()[:8])
 	if err != nil {
 		t.Fatal(err)
 	}
 	base := startTestServer(t, st, server.Config{})
 	machineID := uuid.NewString()
 
-	code, body := putPolicy(t, base, boot.RawKey, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         emptyPolicyDoc(),
-	})
+	code, body := putAssignment(t, base, boot.RawKey, machineID, emptyAssign(0))
 	if code != http.StatusOK {
 		t.Fatalf("seed: %d %s", code, body)
 	}
@@ -193,20 +215,18 @@ func TestIntegration_PolicyConcurrentPutRace(t *testing.T) {
 		start    = make(chan struct{})
 		errs     = make(chan string, n)
 	)
+	bodies := []map[string]any{lockdownAssign(1), blockExeAssign(1)}
 	wg.Add(n)
 	for i := 0; i < n; i++ {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			raw, err := json.Marshal(map[string]any{
-				"expected_version": 1,
-				"document":         dwordPolicyDoc(i + 1),
-			})
+			raw, err := json.Marshal(bodies[i])
 			if err != nil {
 				errs <- err.Error()
 				return
 			}
-			req, err := http.NewRequest(http.MethodPut, base+"/v1/machines/"+machineID+"/policy", strings.NewReader(string(raw)))
+			req, err := http.NewRequest(http.MethodPut, base+"/v1/machines/"+machineID+"/assignment", strings.NewReader(string(raw)))
 			if err != nil {
 				errs <- err.Error()
 				return
@@ -237,13 +257,19 @@ func TestIntegration_PolicyConcurrentPutRace(t *testing.T) {
 		t.Fatal(e)
 	}
 	if okCount.Load() != 1 || conflict.Load() != 1 {
-		t.Fatalf("AC6 ok=%d conflict=%d, want 1/1", okCount.Load(), conflict.Load())
+		t.Fatalf("ok=%d conflict=%d, want 1/1", okCount.Load(), conflict.Load())
 	}
 }
 
-func TestIntegration_PolicyDocumentRoundTripAnd400(t *testing.T) {
+func TestIntegration_AssignmentRoundTripAnd400(t *testing.T) {
 	st := openMongoStore(t)
-	boot, err := bootstrap.Run(context.Background(), st, "mongo-pol-doc-"+uuid.NewString()[:8])
+	if err := policycatalog.Seed(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policyprofile.Seed(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	boot, err := bootstrap.Run(context.Background(), st, "mongo-asg-doc-"+uuid.NewString()[:8])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,35 +277,14 @@ func TestIntegration_PolicyDocumentRoundTripAnd400(t *testing.T) {
 	base := startTestServer(t, st, server.Config{Clock: func() time.Time { return now }})
 	agent := createAgentToken(t, base, boot.RawKey)
 	machineID := uuid.NewString()
-	sid := "S-1-5-21-1-2-3-1001"
 
-	doc := map[string]any{
-		"schema": 1,
-		"machine": []any{
-			map[string]any{
-				"key": `Software\Policies\Microsoft\Windows\System`, "value": "DisableCMD",
-				"type": "REG_DWORD", "data": 1, "op": "set",
-			},
-		},
-		"users": map[string]any{
-			sid: []any{
-				map[string]any{
-					"key": `Software\Microsoft\Windows\CurrentVersion\Policies\System`, "value": "DisableTaskMgr",
-					"type": "REG_DWORD", "data": 1, "op": "set",
-				},
-			},
-		},
-	}
-	code, body := putPolicy(t, base, boot.RawKey, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         doc,
-	})
+	code, body := putAssignment(t, base, boot.RawKey, machineID, lockdownAssign(0))
 	if code != http.StatusOK {
 		t.Fatalf("put: %d %s", code, body)
 	}
-	ver, got := decodePolicyBody(t, body)
-	if ver != 1 {
-		t.Fatalf("version = %d", ver)
+	_, pVer, got, _ := decodeAssignBody(t, body)
+	if pVer != 1 {
+		t.Fatalf("version = %d", pVer)
 	}
 
 	code, body = getControlPolicy(t, base, boot.RawKey, machineID)
@@ -325,18 +330,13 @@ func TestIntegration_PolicyDocumentRoundTripAnd400(t *testing.T) {
 	}
 
 	bad := []map[string]any{
-		{"schema": 2, "machine": []any{}, "users": map[string]any{}},
-		{"schema": 1, "machine": []any{map[string]any{
-			"key": `HKLM\Software\Policies\Microsoft`, "value": "X", "type": "REG_DWORD", "data": 1, "op": "set",
-		}}, "users": map[string]any{}},
-		{"schema": 1, "machine": []any{}, "users": map[string]any{"S-1-5-18": []any{}}},
-		{"schema": 1, "machine": []any{}, "users": map[string]any{}, "extra": true},
+		{"expected_version": 1, "profile_ids": []string{"builtin:nope"}},
+		{"expected_version": 1, "profile_ids": []string{policyprofile.IDLockdownUI}},
+		{"expected_version": 1, "profile_ids": []string{policyprofile.IDBlockExe}, "vars": map[string]any{"CHILD_SID": testChildSID}},
+		{"expected_version": 1, "profile_ids": []string{policyprofile.IDLockdownUI}, "vars": map[string]any{"CHILD_SID": "S-1-5-18"}},
 	}
 	for i, d := range bad {
-		code, body = putPolicy(t, base, boot.RawKey, machineID, map[string]any{
-			"expected_version": 1,
-			"document":         d,
-		})
+		code, body = putAssignment(t, base, boot.RawKey, machineID, d)
 		if code != http.StatusBadRequest {
 			t.Fatalf("case %d: %d %s", i, code, body)
 		}

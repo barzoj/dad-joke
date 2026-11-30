@@ -115,13 +115,40 @@ type UsageDaily struct {
 	Seconds   int64
 }
 
+// PolicySourceRev records which assignment and profile versions compiled
+// the stored document.
+type PolicySourceRev struct {
+	AssignmentVersion int32
+	ProfileVersions   map[string]int32 // profile_id → version
+}
+
 // Policy is the versioned desired-state document for one machine.
+// The sole writer is the assignment resolver (not a raw document PUT).
 type Policy struct {
 	TenantID  string
 	MachineID string
 	Version   int32
 	Document  json.RawMessage
+	SourceRev *PolicySourceRev
 	UpdatedAt time.Time
+}
+
+// AssignmentVars holds placeholder bindings for profile params.
+// Keys use CHILD_SID / EXE_SHA256 (no $ prefix).
+type AssignmentVars struct {
+	ChildSID   string // CHILD_SID
+	ExeSHA256  string // EXE_SHA256
+}
+
+// Assignment is the blueprint assignment for one machine.
+type Assignment struct {
+	TenantID   string
+	MachineID  string
+	Version    int32
+	ProfileIDs []string
+	Overrides  []ProfileSetting
+	Vars       AssignmentVars
+	UpdatedAt  time.Time
 }
 
 // PolicyDefinitionSource identifies who authored a catalog definition.

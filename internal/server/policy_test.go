@@ -13,22 +13,44 @@ import (
 	"testing"
 	"time"
 
-	"github.com/barzoj/dad-joke/internal/audit"
+	"github.com/barzoj/dad-joke/internal/policycatalog"
+	"github.com/barzoj/dad-joke/internal/policyprofile"
 	"github.com/barzoj/dad-joke/internal/server"
 	"github.com/barzoj/dad-joke/internal/store"
 	"github.com/barzoj/dad-joke/internal/store/memory"
 	"github.com/google/uuid"
 )
 
-func putPolicy(t *testing.T, base, bearer, machineID string, body any) (int, []byte) {
+const (
+	testChildSID = "S-1-5-21-1-2-3-1001"
+	testExeSHA   = "abababababababababababababababababababababababababababababababab"
+)
+
+func seedCatalogAndProfiles(t *testing.T, st store.Store) {
 	t.Helper()
-	code, _, raw := doJSON(t, http.MethodPut, base+"/v1/machines/"+machineID+"/policy", bearer, body)
+	if err := policycatalog.Seed(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policyprofile.Seed(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func putAssignment(t *testing.T, base, bearer, machineID string, body any) (int, []byte) {
+	t.Helper()
+	code, _, raw := doJSON(t, http.MethodPut, base+"/v1/machines/"+machineID+"/assignment", bearer, body)
 	return code, raw
 }
 
 func getControlPolicy(t *testing.T, base, bearer, machineID string) (int, []byte) {
 	t.Helper()
 	code, _, raw := doJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/policy", bearer, nil)
+	return code, raw
+}
+
+func getPolicyStatus(t *testing.T, base, bearer, machineID string) (int, []byte) {
+	t.Helper()
+	code, _, raw := doJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/policy-status", bearer, nil)
 	return code, raw
 }
 
@@ -63,125 +85,151 @@ func decodePolicyBody(t *testing.T, raw []byte) (version int32, doc map[string]a
 	return out.Version, out.Document
 }
 
-func emptyPolicyDoc() map[string]any {
-	return map[string]any{"schema": 1, "machine": []any{}, "users": map[string]any{}}
+func decodeAssignBody(t *testing.T, raw []byte) (assignVer, policyVer int32, doc map[string]any, preview bool) {
+	t.Helper()
+	var out struct {
+		Assignment struct {
+			Version int32 `json:"version"`
+		} `json:"assignment"`
+		Policy struct {
+			Version  int32          `json:"version"`
+			Document map[string]any `json:"document"`
+		} `json:"policy"`
+		Preview bool `json:"preview"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("decode assign: %v body=%s", err, raw)
+	}
+	return out.Assignment.Version, out.Policy.Version, out.Policy.Document, out.Preview
 }
 
-func dwordPolicyDoc(data int) map[string]any {
-	d := emptyPolicyDoc()
-	d["machine"] = []any{
-		map[string]any{
-			"key":   `Software\Policies\Microsoft\Windows\System`,
-			"value": "DisableCMD",
-			"type":  "REG_DWORD",
-			"data":  data,
-			"op":    "set",
+func emptyAssign(expected int32) map[string]any {
+	return map[string]any{
+		"expected_version": expected,
+		"profile_ids":      []string{},
+	}
+}
+
+func lockdownAssign(expected int32) map[string]any {
+	return map[string]any{
+		"expected_version": expected,
+		"profile_ids":      []string{policyprofile.IDLockdownUI},
+		"vars":             map[string]any{"CHILD_SID": testChildSID},
+	}
+}
+
+func blockExeAssign(expected int32) map[string]any {
+	return map[string]any{
+		"expected_version": expected,
+		"profile_ids":      []string{policyprofile.IDBlockExe},
+		"vars": map[string]any{
+			"CHILD_SID":  testChildSID,
+			"EXE_SHA256": testExeSHA,
 		},
 	}
-	return d
 }
 
-// AC1: first write → version 1; subsequent updates increment atomically.
-func TestPolicyCRUD_VersionIncrement(t *testing.T) {
+// First write → assignment+policy version 1; content change bumps both.
+func TestAssignment_VersionIncrement(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
-	_, pat := seedTenantPAT(t, st, "pol-ver-"+uuid.NewString()[:8])
+	seedCatalogAndProfiles(t, st)
+	_, pat := seedTenantPAT(t, st, "asg-ver-"+uuid.NewString()[:8])
 	base := startTestServer(t, st, server.Config{})
 	machineID := uuid.NewString()
 
-	code, body := putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         emptyPolicyDoc(),
-	})
+	code, body := putAssignment(t, base, pat, machineID, emptyAssign(0))
 	if code != http.StatusOK {
 		t.Fatalf("first put: %d %s", code, body)
 	}
-	ver, _ := decodePolicyBody(t, body)
-	if ver != 1 {
-		t.Fatalf("version = %d, want 1", ver)
+	aVer, pVer, doc, preview := decodeAssignBody(t, body)
+	if preview {
+		t.Fatal("preview must be false")
+	}
+	if aVer != 1 || pVer != 1 {
+		t.Fatalf("versions assign=%d policy=%d, want 1/1", aVer, pVer)
+	}
+	if len(asSlice(doc["machine"])) != 0 || len(asMap(doc["users"])) != 0 {
+		t.Fatalf("empty assign document = %#v", doc)
 	}
 
-	code, body = putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 1,
-		"document":         dwordPolicyDoc(2),
-	})
+	code, body = putAssignment(t, base, pat, machineID, lockdownAssign(1))
 	if code != http.StatusOK {
 		t.Fatalf("second put: %d %s", code, body)
 	}
-	ver, doc := decodePolicyBody(t, body)
-	if ver != 2 {
-		t.Fatalf("version = %d, want 2", ver)
+	aVer, pVer, doc, _ = decodeAssignBody(t, body)
+	if aVer != 2 || pVer != 2 {
+		t.Fatalf("versions assign=%d policy=%d, want 2/2", aVer, pVer)
 	}
-	machine, _ := doc["machine"].([]any)
-	if len(machine) != 1 {
-		t.Fatalf("document = %#v", doc)
+	users := asMap(doc["users"])
+	if _, ok := users[testChildSID]; !ok {
+		t.Fatalf("lockdown users missing child SID: %#v", doc)
 	}
 
 	code, body = getControlPolicy(t, base, pat, machineID)
 	if code != http.StatusOK {
 		t.Fatalf("get: %d %s", code, body)
 	}
-	ver, _ = decodePolicyBody(t, body)
-	if ver != 2 {
-		t.Fatalf("get version = %d, want 2", ver)
+	pVer, _ = decodePolicyBody(t, body)
+	if pVer != 2 {
+		t.Fatalf("get policy version = %d, want 2", pVer)
 	}
 }
 
-// AC2: stale expected_version → 409 and no overwrite.
-func TestPolicyCRUD_StaleExpectedVersion(t *testing.T) {
+// Stale expected_version → 409 and no overwrite.
+func TestAssignment_StaleExpectedVersion(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
-	tenantID, pat := seedTenantPAT(t, st, "pol-stale-"+uuid.NewString()[:8])
+	seedCatalogAndProfiles(t, st)
+	tenantID, pat := seedTenantPAT(t, st, "asg-stale-"+uuid.NewString()[:8])
 	base := startTestServer(t, st, server.Config{})
 	machineID := uuid.NewString()
 
-	code, body := putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         emptyPolicyDoc(),
-	})
+	code, body := putAssignment(t, base, pat, machineID, emptyAssign(0))
 	if code != http.StatusOK {
 		t.Fatalf("create: %d %s", code, body)
 	}
 
-	code, body = putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 99,
-		"document":         dwordPolicyDoc(0),
-	})
+	code, body = putAssignment(t, base, pat, machineID, lockdownAssign(99))
 	if code != http.StatusConflict {
 		t.Fatalf("stale put: %d %s", code, body)
 	}
 
-	got, err := st.Policies().Get(context.Background(), tenantID, machineID)
+	got, err := st.Assignments().Get(context.Background(), tenantID, machineID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.Version != 1 {
-		t.Fatalf("version overwritten to %d", got.Version)
+		t.Fatalf("assignment version overwritten to %d", got.Version)
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(got.Document, &doc); err != nil {
+	pol, err := st.Policies().Get(context.Background(), tenantID, machineID)
+	if err != nil {
 		t.Fatal(err)
 	}
-	machine, _ := doc["machine"].([]any)
-	if len(machine) != 0 {
+	if pol.Version != 1 {
+		t.Fatalf("policy version overwritten to %d", pol.Version)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(pol.Document, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(asSlice(doc["machine"])) != 0 || len(asMap(doc["users"])) != 0 {
 		t.Fatalf("document overwritten: %#v", doc)
 	}
 }
 
-// AC3: heartbeat immediately reflects desired_policy_version after PUT.
-func TestPolicyCRUD_HeartbeatReflectsVersion(t *testing.T) {
+// Heartbeat immediately reflects desired_policy_version after assignment.
+func TestAssignment_HeartbeatReflectsVersion(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
-	_, pat := seedTenantPAT(t, st, "pol-hb-"+uuid.NewString()[:8])
+	seedCatalogAndProfiles(t, st)
+	_, pat := seedTenantPAT(t, st, "asg-hb-"+uuid.NewString()[:8])
 	now := time.Date(2026, 11, 27, 15, 0, 0, 0, time.UTC)
 	base := startTestServer(t, st, server.Config{Clock: func() time.Time { return now }})
 	agentTok := createAgentToken(t, base, pat)
 	machineID := uuid.NewString()
 
-	code, body := putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         emptyPolicyDoc(),
-	})
+	code, body := putAssignment(t, base, pat, machineID, emptyAssign(0))
 	if code != http.StatusOK {
 		t.Fatalf("put: %d %s", code, body)
 	}
@@ -208,10 +256,7 @@ func TestPolicyCRUD_HeartbeatReflectsVersion(t *testing.T) {
 		t.Fatalf("desired_policy_version = %d, want 1", hb.DesiredPolicyVersion)
 	}
 
-	code, _ = putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 1,
-		"document":         dwordPolicyDoc(2),
-	})
+	code, _ = putAssignment(t, base, pat, machineID, lockdownAssign(1))
 	if code != http.StatusOK {
 		t.Fatalf("update: %d", code)
 	}
@@ -235,12 +280,13 @@ func TestPolicyCRUD_HeartbeatReflectsVersion(t *testing.T) {
 	}
 }
 
-// AC4 + AC7: agent gets only own tenant policy; PAT/session → 401; missing/other → 404.
-func TestPolicyCRUD_AgentTenantIsolationAndAuth(t *testing.T) {
+// Agent gets only own tenant policy; PAT/session → 401; missing/other → 404.
+func TestAssignment_AgentTenantIsolationAndAuth(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
-	_, patA := seedTenantPAT(t, st, "polA-"+uuid.NewString()[:8])
-	_, patB := seedTenantPAT(t, st, "polB-"+uuid.NewString()[:8])
+	seedCatalogAndProfiles(t, st)
+	_, patA := seedTenantPAT(t, st, "asgA-"+uuid.NewString()[:8])
+	_, patB := seedTenantPAT(t, st, "asgB-"+uuid.NewString()[:8])
 	secure := false
 	base := startTestServer(t, st, server.Config{CookieSecure: &secure})
 	agentA := createAgentToken(t, base, patA)
@@ -248,10 +294,7 @@ func TestPolicyCRUD_AgentTenantIsolationAndAuth(t *testing.T) {
 	machineID := uuid.NewString()
 	otherMachine := uuid.NewString()
 
-	code, body := putPolicy(t, base, patA, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         emptyPolicyDoc(),
-	})
+	code, body := putAssignment(t, base, patA, machineID, emptyAssign(0))
 	if code != http.StatusOK {
 		t.Fatalf("put A: %d %s", code, body)
 	}
@@ -265,27 +308,23 @@ func TestPolicyCRUD_AgentTenantIsolationAndAuth(t *testing.T) {
 		t.Fatalf("document = %#v", doc)
 	}
 
-	// Cross-tenant: tenant B agent cannot see A's policy (404, not leak).
 	code, body = getAgentPolicy(t, base, agentB, machineID)
 	if code != http.StatusNotFound {
 		t.Fatalf("cross-tenant agent get: %d %s", code, body)
 	}
 
-	// Another machine id with no policy → 404.
 	code, body = getAgentPolicy(t, base, agentA, otherMachine)
 	if code != http.StatusNotFound {
 		t.Fatalf("missing machine: %d %s", code, body)
 	}
 
-	// PAT on AgentAPI → 401.
 	code, body = getAgentPolicy(t, base, patA, machineID)
 	if code != http.StatusUnauthorized {
 		t.Fatalf("pat on agent: %d %s", code, body)
 	}
 
-	// Session on AgentAPI → 401.
 	code, _, regBody := doJSON(t, http.MethodPost, base+"/v1/auth/register", "", map[string]any{
-		"email":    "pol-" + uuid.NewString()[:8] + "@example.com",
+		"email":    "asg-" + uuid.NewString()[:8] + "@example.com",
 		"password": "password123",
 	})
 	if code != http.StatusCreated {
@@ -303,11 +342,12 @@ func TestPolicyCRUD_AgentTenantIsolationAndAuth(t *testing.T) {
 	}
 }
 
-// AC5: GET unknown machine_id → 404 (never empty policy).
-func TestPolicyCRUD_GetUnknown404(t *testing.T) {
+// GET unknown machine_id → 404 (never empty policy).
+func TestAssignment_GetUnknown404(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
-	_, pat := seedTenantPAT(t, st, "pol-404-"+uuid.NewString()[:8])
+	seedCatalogAndProfiles(t, st)
+	_, pat := seedTenantPAT(t, st, "asg-404-"+uuid.NewString()[:8])
 	base := startTestServer(t, st, server.Config{})
 	machineID := uuid.NewString()
 
@@ -329,18 +369,16 @@ func TestPolicyCRUD_GetUnknown404(t *testing.T) {
 	}
 }
 
-// AC6: concurrent PUT with same expected_version → exactly one 200, one 409.
-func TestPolicyCRUD_ConcurrentPutRace(t *testing.T) {
+// Concurrent PUT with same expected_version → exactly one 200, one 409.
+func TestAssignment_ConcurrentPutRace(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
-	_, pat := seedTenantPAT(t, st, "pol-race-"+uuid.NewString()[:8])
+	seedCatalogAndProfiles(t, st)
+	_, pat := seedTenantPAT(t, st, "asg-race-"+uuid.NewString()[:8])
 	base := startTestServer(t, st, server.Config{})
 	machineID := uuid.NewString()
 
-	code, body := putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         emptyPolicyDoc(),
-	})
+	code, body := putAssignment(t, base, pat, machineID, emptyAssign(0))
 	if code != http.StatusOK {
 		t.Fatalf("seed: %d %s", code, body)
 	}
@@ -353,20 +391,18 @@ func TestPolicyCRUD_ConcurrentPutRace(t *testing.T) {
 		start    = make(chan struct{})
 		errs     = make(chan string, n)
 	)
+	bodies := []map[string]any{lockdownAssign(1), blockExeAssign(1)}
 	wg.Add(n)
 	for i := 0; i < n; i++ {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			raw, err := json.Marshal(map[string]any{
-				"expected_version": 1,
-				"document":         dwordPolicyDoc(i + 1),
-			})
+			raw, err := json.Marshal(bodies[i])
 			if err != nil {
 				errs <- err.Error()
 				return
 			}
-			req, err := http.NewRequest(http.MethodPut, base+"/v1/machines/"+machineID+"/policy", bytes.NewReader(raw))
+			req, err := http.NewRequest(http.MethodPut, base+"/v1/machines/"+machineID+"/assignment", bytes.NewReader(raw))
 			if err != nil {
 				errs <- err.Error()
 				return
@@ -386,8 +422,7 @@ func TestPolicyCRUD_ConcurrentPutRace(t *testing.T) {
 			case http.StatusConflict:
 				conflict.Add(1)
 			default:
-				errs <- "unexpected status"
-				_ = out
+				errs <- "unexpected status: " + string(out)
 			}
 		}(i)
 	}
@@ -407,75 +442,54 @@ func TestPolicyCRUD_ConcurrentPutRace(t *testing.T) {
 	}
 	ver, _ := decodePolicyBody(t, body)
 	if ver != 2 {
-		t.Fatalf("final version = %d, want 2", ver)
+		t.Fatalf("final policy version = %d, want 2", ver)
 	}
 }
 
-// AC8: every successful PUT writes an audit log entry.
-func TestPolicyCRUD_AuditOnSuccess(t *testing.T) {
+// preview=true returns compiled document and writes nothing.
+func TestAssignment_PreviewNoWrite(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
-	tenantID, pat := seedTenantPAT(t, st, "pol-aud-"+uuid.NewString()[:8])
+	seedCatalogAndProfiles(t, st)
+	tenantID, pat := seedTenantPAT(t, st, "asg-prev-"+uuid.NewString()[:8])
 	base := startTestServer(t, st, server.Config{})
 	machineID := uuid.NewString()
 
-	before, err := st.Audits().ListByTenant(context.Background(), tenantID, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	code, body := putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         emptyPolicyDoc(),
-	})
+	body := lockdownAssign(0)
+	body["preview"] = true
+	code, raw := putAssignment(t, base, pat, machineID, body)
 	if code != http.StatusOK {
-		t.Fatalf("put1: %d %s", code, body)
+		t.Fatalf("preview: %d %s", code, raw)
 	}
-	code, body = putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 1,
-		"document":         dwordPolicyDoc(2),
-	})
-	if code != http.StatusOK {
-		t.Fatalf("put2: %d %s", code, body)
+	aVer, pVer, doc, preview := decodeAssignBody(t, raw)
+	if !preview {
+		t.Fatal("preview flag")
 	}
-
-	// Stale put must not audit.
-	code, _ = putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 1,
-		"document":         dwordPolicyDoc(3),
-	})
-	if code != http.StatusConflict {
-		t.Fatalf("stale: %d", code)
+	if aVer != 1 || pVer != 1 {
+		t.Fatalf("preview versions assign=%d policy=%d", aVer, pVer)
 	}
-
-	after, err := st.Audits().ListByTenant(context.Background(), tenantID, 100)
-	if err != nil {
-		t.Fatal(err)
+	if _, ok := asMap(doc["users"])[testChildSID]; !ok {
+		t.Fatalf("preview document missing lockdown: %#v", doc)
 	}
-	var policyAudits int
-	for _, e := range after[len(before):] {
-		if e.Action == audit.ActionPolicyCreate {
-			policyAudits++
-			if e.Resource != "policy:"+machineID {
-				t.Fatalf("resource = %q", e.Resource)
-			}
-		}
+	if _, err := st.Assignments().Get(context.Background(), tenantID, machineID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("assignment stored on preview: %v", err)
 	}
-	if policyAudits != 2 {
-		t.Fatalf("policy audits = %d, want 2 (failed put must not audit)", policyAudits)
+	if _, err := st.Policies().Get(context.Background(), tenantID, machineID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("policy stored on preview: %v", err)
 	}
 }
 
-// AC9: invalid JSON → 400; oversized body → 413.
-func TestPolicyCRUD_InvalidAndOversized(t *testing.T) {
+// Invalid JSON → 400; oversized body → 413.
+func TestAssignment_InvalidAndOversized(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
-	_, pat := seedTenantPAT(t, st, "pol-bad-"+uuid.NewString()[:8])
+	seedCatalogAndProfiles(t, st)
+	_, pat := seedTenantPAT(t, st, "asg-bad-"+uuid.NewString()[:8])
 	base := startTestServer(t, st, server.Config{})
 	machineID := uuid.NewString()
 
-	req, err := http.NewRequest(http.MethodPut, base+"/v1/machines/"+machineID+"/policy",
-		strings.NewReader(`{"expected_version":0,"document":`))
+	req, err := http.NewRequest(http.MethodPut, base+"/v1/machines/"+machineID+"/assignment",
+		strings.NewReader(`{"expected_version":0,"profile_ids":`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -491,8 +505,8 @@ func TestPolicyCRUD_InvalidAndOversized(t *testing.T) {
 		t.Fatalf("invalid json: %d %s", res.StatusCode, raw)
 	}
 
-	huge := `{"expected_version":0,"document":{"pad":"` + strings.Repeat("x", 2<<20) + `"}}`
-	req, err = http.NewRequest(http.MethodPut, base+"/v1/machines/"+machineID+"/policy", strings.NewReader(huge))
+	huge := `{"expected_version":0,"profile_ids":[],"pad":"` + strings.Repeat("x", 2<<20) + `"}`
+	req, err = http.NewRequest(http.MethodPut, base+"/v1/machines/"+machineID+"/assignment", strings.NewReader(huge))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -518,17 +532,15 @@ func TestPolicyCRUD_InvalidAndOversized(t *testing.T) {
 	}
 }
 
-func TestPolicyCRUD_ControlRequiresAuth(t *testing.T) {
+func TestAssignment_ControlRequiresAuth(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
-	_, pat := seedTenantPAT(t, st, "pol-auth-"+uuid.NewString()[:8])
+	seedCatalogAndProfiles(t, st)
+	_, pat := seedTenantPAT(t, st, "asg-auth-"+uuid.NewString()[:8])
 	base := startTestServer(t, st, server.Config{})
 	machineID := uuid.NewString()
 
-	code, body := putPolicy(t, base, "", machineID, map[string]any{
-		"expected_version": 0,
-		"document":         emptyPolicyDoc(),
-	})
+	code, body := putAssignment(t, base, "", machineID, emptyAssign(0))
 	if code != http.StatusUnauthorized {
 		t.Fatalf("unauth put: %d %s", code, body)
 	}
@@ -537,27 +549,22 @@ func TestPolicyCRUD_ControlRequiresAuth(t *testing.T) {
 		t.Fatalf("unauth get: %d %s", code, body)
 	}
 
-	code, body = putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         emptyPolicyDoc(),
-	})
+	code, body = putAssignment(t, base, pat, machineID, emptyAssign(0))
 	if code != http.StatusOK {
 		t.Fatalf("auth put: %d %s", code, body)
 	}
 }
 
-func TestPolicyCRUD_ControlCrossTenant404(t *testing.T) {
+func TestAssignment_ControlCrossTenant404(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
-	_, patA := seedTenantPAT(t, st, "polCtlA-"+uuid.NewString()[:8])
-	_, patB := seedTenantPAT(t, st, "polCtlB-"+uuid.NewString()[:8])
+	seedCatalogAndProfiles(t, st)
+	_, patA := seedTenantPAT(t, st, "asgCtlA-"+uuid.NewString()[:8])
+	_, patB := seedTenantPAT(t, st, "asgCtlB-"+uuid.NewString()[:8])
 	base := startTestServer(t, st, server.Config{})
 	machineID := uuid.NewString()
 
-	code, body := putPolicy(t, base, patA, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         emptyPolicyDoc(),
-	})
+	code, body := putAssignment(t, base, patA, machineID, emptyAssign(0))
 	if code != http.StatusOK {
 		t.Fatalf("put: %d %s", code, body)
 	}
@@ -565,15 +572,20 @@ func TestPolicyCRUD_ControlCrossTenant404(t *testing.T) {
 	if code != http.StatusNotFound {
 		t.Fatalf("cross-tenant get: %d %s", code, body)
 	}
+	code, body = getPolicyStatus(t, base, patB, machineID)
+	if code != http.StatusNotFound {
+		t.Fatalf("cross-tenant status: %d %s", code, body)
+	}
 }
 
-func TestPolicyCRUD_SessionCanPut(t *testing.T) {
+func TestAssignment_SessionCanPut(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
+	seedCatalogAndProfiles(t, st)
 	secure := false
 	base := startTestServer(t, st, server.Config{CookieSecure: &secure})
 	code, _, body := doJSON(t, http.MethodPost, base+"/v1/auth/register", "", map[string]any{
-		"email":    "sess-pol-" + uuid.NewString()[:8] + "@example.com",
+		"email":    "sess-asg-" + uuid.NewString()[:8] + "@example.com",
 		"password": "password123",
 	})
 	if code != http.StatusCreated {
@@ -586,16 +598,13 @@ func TestPolicyCRUD_SessionCanPut(t *testing.T) {
 		t.Fatal(err)
 	}
 	machineID := uuid.NewString()
-	code, body = putPolicy(t, base, sess.AccessToken, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         emptyPolicyDoc(),
-	})
+	code, body = putAssignment(t, base, sess.AccessToken, machineID, emptyAssign(0))
 	if code != http.StatusOK {
 		t.Fatalf("session put: %d %s", code, body)
 	}
 }
 
-// Ensure store.Policy remains tenant-scoped at the DAL for memory (AC4 unit).
+// Ensure store.Policy remains tenant-scoped at the DAL for memory.
 func TestPolicyStore_CrossTenantIsolation(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
@@ -612,11 +621,34 @@ func TestPolicyStore_CrossTenantIsolation(t *testing.T) {
 
 type putCountStore struct {
 	store.Store
-	puts atomic.Int32
+	assignPuts atomic.Int32
+	policyPuts atomic.Int32
+}
+
+func (s *putCountStore) Assignments() store.AssignmentStore {
+	return putCountAssignments{inner: s.Store.Assignments(), puts: &s.assignPuts}
 }
 
 func (s *putCountStore) Policies() store.PolicyStore {
-	return putCountPolicies{inner: s.Store.Policies(), puts: &s.puts}
+	return putCountPolicies{inner: s.Store.Policies(), puts: &s.policyPuts}
+}
+
+type putCountAssignments struct {
+	inner store.AssignmentStore
+	puts  *atomic.Int32
+}
+
+func (p putCountAssignments) Get(ctx context.Context, tenantID, machineID string) (*store.Assignment, error) {
+	return p.inner.Get(ctx, tenantID, machineID)
+}
+
+func (p putCountAssignments) Put(ctx context.Context, as *store.Assignment, expectedVersion int32) error {
+	p.puts.Add(1)
+	return p.inner.Put(ctx, as, expectedVersion)
+}
+
+func (p putCountAssignments) ListByProfile(ctx context.Context, profileID string) ([]store.Assignment, error) {
+	return p.inner.ListByProfile(ctx, profileID)
 }
 
 type putCountPolicies struct {
@@ -633,165 +665,129 @@ func (p putCountPolicies) Put(ctx context.Context, pol *store.Policy, expectedVe
 	return p.inner.Put(ctx, pol, expectedVersion)
 }
 
-func TestPolicyPUT_ZeroCreatesVersion1(t *testing.T) {
+func TestAssignment_ZeroCreatesVersion1(t *testing.T) {
 	t.Parallel()
 	inner := memory.New()
+	seedCatalogAndProfiles(t, inner)
 	st := &putCountStore{Store: inner}
-	_, pat := seedTenantPAT(t, inner, "pol-zero-"+uuid.NewString()[:8])
+	_, pat := seedTenantPAT(t, inner, "asg-zero-"+uuid.NewString()[:8])
 	base := startTestServer(t, st, server.Config{})
 	machineID := uuid.NewString()
 
-	code, body := putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         emptyPolicyDoc(),
-	})
+	code, body := putAssignment(t, base, pat, machineID, emptyAssign(0))
 	if code != http.StatusOK {
 		t.Fatalf("put: %d %s", code, body)
 	}
-	ver, doc := decodePolicyBody(t, body)
-	if ver != 1 {
-		t.Fatalf("version = %d, want 1", ver)
+	aVer, pVer, doc, _ := decodeAssignBody(t, body)
+	if aVer != 1 || pVer != 1 {
+		t.Fatalf("versions assign=%d policy=%d, want 1/1", aVer, pVer)
 	}
 	if doc["schema"].(float64) != 1 {
 		t.Fatalf("schema = %#v", doc["schema"])
 	}
-	if st.puts.Load() != 1 {
-		t.Fatalf("puts = %d, want 1", st.puts.Load())
+	if st.assignPuts.Load() != 1 || st.policyPuts.Load() != 1 {
+		t.Fatalf("puts assign=%d policy=%d, want 1/1", st.assignPuts.Load(), st.policyPuts.Load())
 	}
 }
 
-func TestPolicyPUT_400DoesNotCallStoreWrite(t *testing.T) {
+func TestAssignment_400DoesNotCallStoreWrite(t *testing.T) {
 	t.Parallel()
 	inner := memory.New()
+	seedCatalogAndProfiles(t, inner)
 	st := &putCountStore{Store: inner}
-	_, pat := seedTenantPAT(t, inner, "pol-nowrite-"+uuid.NewString()[:8])
+	_, pat := seedTenantPAT(t, inner, "asg-nowrite-"+uuid.NewString()[:8])
 	base := startTestServer(t, st, server.Config{})
 	machineID := uuid.NewString()
 
-	code, body := putPolicy(t, base, pat, machineID, map[string]any{
+	code, body := putAssignment(t, base, pat, machineID, map[string]any{
 		"expected_version": 0,
-		"document":         map[string]any{"block": []any{"game.exe"}},
+		"profile_ids":      []string{"builtin:does_not_exist"},
 	})
 	if code != http.StatusBadRequest {
 		t.Fatalf("invalid put: %d %s", code, body)
 	}
-	var errBody struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal(body, &errBody); err != nil {
-		t.Fatal(err)
-	}
-	if errBody.Code != "invalid_policy" {
-		t.Fatalf("code = %q", errBody.Code)
-	}
-	if st.puts.Load() != 0 {
-		t.Fatalf("puts = %d, want 0", st.puts.Load())
+	if st.assignPuts.Load() != 0 || st.policyPuts.Load() != 0 {
+		t.Fatalf("puts assign=%d policy=%d, want 0/0", st.assignPuts.Load(), st.policyPuts.Load())
 	}
 }
 
-func TestPolicyPUT_409PathUnchanged(t *testing.T) {
+func TestAssignment_409PathUnchanged(t *testing.T) {
 	t.Parallel()
 	inner := memory.New()
+	seedCatalogAndProfiles(t, inner)
 	st := &putCountStore{Store: inner}
-	_, pat := seedTenantPAT(t, inner, "pol-409-"+uuid.NewString()[:8])
+	_, pat := seedTenantPAT(t, inner, "asg-409-"+uuid.NewString()[:8])
 	base := startTestServer(t, st, server.Config{})
 	machineID := uuid.NewString()
 
-	code, body := putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         emptyPolicyDoc(),
-	})
+	code, body := putAssignment(t, base, pat, machineID, emptyAssign(0))
 	if code != http.StatusOK {
 		t.Fatalf("create: %d %s", code, body)
 	}
-	code, body = putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 99,
-		"document":         emptyPolicyDoc(),
-	})
+	code, body = putAssignment(t, base, pat, machineID, emptyAssign(99))
 	if code != http.StatusConflict {
 		t.Fatalf("stale: %d %s", code, body)
 	}
-	if st.puts.Load() != 2 {
-		t.Fatalf("puts = %d, want 2 (create + conflict attempt)", st.puts.Load())
+	if st.assignPuts.Load() != 2 {
+		t.Fatalf("assign puts = %d, want 2 (create + conflict attempt)", st.assignPuts.Load())
+	}
+	if st.policyPuts.Load() != 1 {
+		t.Fatalf("policy puts = %d, want 1 (conflict must not rewrite policy)", st.policyPuts.Load())
 	}
 }
 
-func TestPolicyPUT_Representative400LeaveVersionUnchanged(t *testing.T) {
+func TestAssignment_BadInputsLeaveVersionUnchanged(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
-	tenantID, pat := seedTenantPAT(t, st, "pol-400v-"+uuid.NewString()[:8])
+	seedCatalogAndProfiles(t, st)
+	tenantID, pat := seedTenantPAT(t, st, "asg-400v-"+uuid.NewString()[:8])
 	base := startTestServer(t, st, server.Config{})
 	machineID := uuid.NewString()
 
-	code, body := putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         emptyPolicyDoc(),
-	})
+	code, body := putAssignment(t, base, pat, machineID, emptyAssign(0))
 	if code != http.StatusOK {
 		t.Fatalf("seed: %d %s", code, body)
 	}
 
 	bad := []map[string]any{
-		{"schema": 2, "machine": []any{}, "users": map[string]any{}},
-		{"schema": 1, "machine": []any{map[string]any{
-			"key": `HKLM\Software\Policies\Microsoft`, "value": "X", "type": "REG_DWORD", "data": 1, "op": "set",
-		}}, "users": map[string]any{}},
-		{"schema": 1, "machine": []any{}, "users": map[string]any{"S-1-5-18": []any{}}},
-		{"schema": 1, "machine": []any{}, "users": map[string]any{}, "extra": true},
+		{"expected_version": 1, "profile_ids": []string{"builtin:nope"}},
+		{"expected_version": 1, "profile_ids": []string{policyprofile.IDLockdownUI}},                                                  // missing CHILD_SID
+		{"expected_version": 1, "profile_ids": []string{policyprofile.IDBlockExe}, "vars": map[string]any{"CHILD_SID": testChildSID}}, // missing EXE_SHA256
+		{"expected_version": 1, "profile_ids": []string{policyprofile.IDLockdownUI}, "vars": map[string]any{"CHILD_SID": "S-1-5-18"}},
 	}
-	for i, doc := range bad {
-		code, body = putPolicy(t, base, pat, machineID, map[string]any{
-			"expected_version": 1,
-			"document":         doc,
-		})
+	for i, req := range bad {
+		code, body = putAssignment(t, base, pat, machineID, req)
 		if code != http.StatusBadRequest {
 			t.Fatalf("case %d: %d %s", i, code, body)
 		}
-		got, err := st.Policies().Get(context.Background(), tenantID, machineID)
-		if err != nil || got.Version != 1 {
-			t.Fatalf("case %d version changed: %v %+v", i, err, got)
+		gotA, err := st.Assignments().Get(context.Background(), tenantID, machineID)
+		if err != nil || gotA.Version != 1 {
+			t.Fatalf("case %d assignment version changed: %v %+v", i, err, gotA)
+		}
+		gotP, err := st.Policies().Get(context.Background(), tenantID, machineID)
+		if err != nil || gotP.Version != 1 {
+			t.Fatalf("case %d policy version changed: %v %+v", i, err, gotP)
 		}
 	}
 }
 
-func TestPolicyPUT_RoundTripMachineAndUserDWORD(t *testing.T) {
+func TestAssignment_RoundTripLockdownAgentGet(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
-	_, pat := seedTenantPAT(t, st, "pol-rt-"+uuid.NewString()[:8])
+	seedCatalogAndProfiles(t, st)
+	_, pat := seedTenantPAT(t, st, "asg-rt-"+uuid.NewString()[:8])
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	base := startTestServer(t, st, server.Config{Clock: func() time.Time { return now }})
 	agentTok := createAgentToken(t, base, pat)
 	machineID := uuid.NewString()
-	sid := "S-1-5-21-1-2-3-1001"
 
-	doc := map[string]any{
-		"schema": 1,
-		"machine": []any{
-			map[string]any{
-				"key": `Software\Policies\Microsoft\Windows\System`, "value": "DisableCMD",
-				"type": "REG_DWORD", "data": 1, "op": "set",
-			},
-		},
-		"users": map[string]any{
-			sid: []any{
-				map[string]any{
-					"key": `Software\Microsoft\Windows\CurrentVersion\Policies\System`, "value": "DisableTaskMgr",
-					"type": "REG_DWORD", "data": 1, "op": "set",
-				},
-			},
-		},
-	}
-	code, body := putPolicy(t, base, pat, machineID, map[string]any{
-		"expected_version": 0,
-		"document":         doc,
-	})
+	code, body := putAssignment(t, base, pat, machineID, lockdownAssign(0))
 	if code != http.StatusOK {
 		t.Fatalf("put: %d %s", code, body)
 	}
-	ver, got := decodePolicyBody(t, body)
-	if ver != 1 {
-		t.Fatalf("version = %d", ver)
+	_, pVer, got, _ := decodeAssignBody(t, body)
+	if pVer != 1 {
+		t.Fatalf("version = %d", pVer)
 	}
 	if got["schema"].(float64) != 1 {
 		t.Fatalf("schema = %#v", got["schema"])
@@ -831,4 +827,59 @@ func TestPolicyPUT_RoundTripMachineAndUserDWORD(t *testing.T) {
 	if hb.DesiredPolicyVersion != 1 {
 		t.Fatalf("desired_policy_version = %d", hb.DesiredPolicyVersion)
 	}
+}
+
+// Policy-status reports desired from compiled policy and applied from heartbeat.
+func TestAssignment_PolicyStatusDesiredApplied(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	seedCatalogAndProfiles(t, st)
+	_, pat := seedTenantPAT(t, st, "asg-st-"+uuid.NewString()[:8])
+	now := time.Date(2026, 11, 29, 13, 0, 0, 0, time.UTC)
+	base := startTestServer(t, st, server.Config{Clock: func() time.Time { return now }})
+	agentTok := createAgentToken(t, base, pat)
+	machineID := uuid.NewString()
+
+	code, body := putAssignment(t, base, pat, machineID, lockdownAssign(0))
+	if code != http.StatusOK {
+		t.Fatalf("put: %d %s", code, body)
+	}
+
+	code, body = postHeartbeat(t, base, agentTok, map[string]any{
+		"machine_id": machineID, "agent_version": "0.0.1", "hostname": "kid-pc",
+		"os_version": "Windows 11 Home", "applied_policy_version": 1,
+		"time_zone": "UTC", "utc_offset_minutes": 0,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("heartbeat: %d %s", code, body)
+	}
+
+	code, body = getPolicyStatus(t, base, pat, machineID)
+	if code != http.StatusOK {
+		t.Fatalf("status: %d %s", code, body)
+	}
+	var status struct {
+		DesiredVersion    int32  `json:"desired_version"`
+		AppliedVersion    int32  `json:"applied_version"`
+		AssignmentVersion *int32 `json:"assignment_version"`
+	}
+	if err := json.Unmarshal(body, &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.DesiredVersion != 1 || status.AppliedVersion != 1 {
+		t.Fatalf("desired=%d applied=%d, want 1/1", status.DesiredVersion, status.AppliedVersion)
+	}
+	if status.AssignmentVersion == nil || *status.AssignmentVersion != 1 {
+		t.Fatalf("assignment_version=%v, want 1", status.AssignmentVersion)
+	}
+}
+
+func asSlice(v any) []any {
+	s, _ := v.([]any)
+	return s
+}
+
+func asMap(v any) map[string]any {
+	m, _ := v.(map[string]any)
+	return m
 }
