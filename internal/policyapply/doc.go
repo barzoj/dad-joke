@@ -7,7 +7,16 @@
 // Set-AppLockerPolicy), with a mandatory flush on teardown. extras.logon_hours
 // is applied to the local SAM (net user /times + ADSI LoginHours read) and Active/Disc sessions outside
 // the mask are ended with WTSLogoffSession (never WTSDisconnectSession; never
-// AutoLogon / LogonUser to create a session). The session agent never applies
-// policy. Firewall, Home-edition AppLocker emulation, and non-Exe collections
-// beyond the Exe safety baseline are out of scope.
+// AutoLogon / LogonUser to create a session).
+//
+// On a fixed interval (default 5 minutes; override via Loop.DriftInterval or
+// DAD_JOKE_POLICY_DRIFT_INTERVAL_SECONDS) the same serialized apply path
+// compares live effective state for our owned entries (registry .pol + live
+// HKLM/HKU when loaded, AppLocker Exe rule IDs, SAM logon hours) against the
+// manifest. On drift it re-applies the current desired document and emits one
+// policy.drift fact; clean ticks emit nothing. Foreign entries are ignored.
+// Registry/AppLocker drift never logs anyone off; only the hours-vs-now rule may.
+//
+// The session agent never applies policy. Firewall, Home-edition AppLocker
+// emulation, and non-Exe collections beyond the Exe safety baseline are out of scope.
 package policyapply

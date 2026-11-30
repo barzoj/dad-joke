@@ -15,6 +15,18 @@ import (
 	"github.com/barzoj/dad-joke/internal/policy"
 )
 
+type liveKey struct {
+	scope LiveScope
+	sid   string
+	key   string
+	value string
+}
+
+type liveVal struct {
+	Type uint32
+	Data []byte
+}
+
 type fakeHost struct {
 	mu sync.Mutex
 
@@ -25,6 +37,7 @@ type fakeHost struct {
 	acl         []string
 	hive        map[string]bool
 	live        []string
+	liveReg     map[liveKey]liveVal
 	machineRef  int
 	userRef     []string
 	failRefresh string
@@ -42,15 +55,15 @@ type fakeHost struct {
 	flushCount          int
 	flushErr            error
 
-	logonHours     map[string][]byte
-	logonHoursErr  map[string]error
-	setHoursCalls  []string
-	sessions       []HostSession
-	sessionsErr    error
-	logoffs        []uint32
-	logoffErr      error
-	processSID     string
-	processSIDErr  error
+	logonHours    map[string][]byte
+	logonHoursErr map[string]error
+	setHoursCalls []string
+	sessions      []HostSession
+	sessionsErr   error
+	logoffs       []uint32
+	logoffErr     error
+	processSID    string
+	processSIDErr error
 }
 
 func newFakeHost() *fakeHost {
@@ -59,6 +72,16 @@ func newFakeHost() *fakeHost {
 		unreadable: map[string]bool{},
 		writeErr:   map[string]error{},
 		hive:       map[string]bool{},
+		liveReg:    map[liveKey]liveVal{},
+	}
+}
+
+func liveKeyOf(scope LiveScope, sid, key, value string) liveKey {
+	return liveKey{
+		scope: scope,
+		sid:   strings.ToLower(sid),
+		key:   strings.ToLower(key),
+		value: strings.ToLower(value),
 	}
 }
 
@@ -107,11 +130,56 @@ func (h *fakeHost) HiveLoaded(sid string) bool {
 	return h.hive[sid]
 }
 
-func (h *fakeHost) ApplyLive(_ LiveScope, sid string, desired []gpreg.Entry, _ []gpreg.Owned) error {
+func (h *fakeHost) ApplyLive(scope LiveScope, sid string, desired []gpreg.Entry, previous []gpreg.Owned) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.live = append(h.live, fmt.Sprintf("%s:%d", sid, len(desired)))
+	if h.liveReg == nil {
+		h.liveReg = map[liveKey]liveVal{}
+	}
+	desiredID := map[liveKey]struct{}{}
+	for _, e := range desired {
+		k := liveKeyOf(scope, sid, e.Key, e.Value)
+		desiredID[k] = struct{}{}
+		h.liveReg[k] = liveVal{Type: e.Type, Data: append([]byte(nil), e.Data...)}
+	}
+	for _, o := range previous {
+		k := liveKeyOf(scope, sid, o.Entry.Key, o.Entry.Value)
+		if _, keep := desiredID[k]; keep {
+			continue
+		}
+		if o.Previous != nil && o.Previous.Present {
+			h.liveReg[k] = liveVal{Type: o.Previous.Entry.Type, Data: append([]byte(nil), o.Previous.Entry.Data...)}
+			continue
+		}
+		delete(h.liveReg, k)
+	}
 	return nil
+}
+
+func (h *fakeHost) ReadLive(scope LiveScope, sid, key, value string) (uint32, []byte, bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	v, ok := h.liveReg[liveKeyOf(scope, sid, key, value)]
+	if !ok {
+		return 0, nil, false, nil
+	}
+	return v.Type, append([]byte(nil), v.Data...), true, nil
+}
+
+func (h *fakeHost) setLive(scope LiveScope, sid, key, value string, typ uint32, data []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.liveReg == nil {
+		h.liveReg = map[liveKey]liveVal{}
+	}
+	h.liveReg[liveKeyOf(scope, sid, key, value)] = liveVal{Type: typ, Data: append([]byte(nil), data...)}
+}
+
+func (h *fakeHost) deleteLive(scope LiveScope, sid, key, value string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.liveReg, liveKeyOf(scope, sid, key, value))
 }
 
 func (h *fakeHost) RefreshMachine(context.Context) error {
@@ -313,6 +381,45 @@ func (q *fakeQueue) lastOK() (ok bool, version int32, title string, n int) {
 		title = *f.Data.Title
 	}
 	return ok, version, title, n
+}
+
+func (q *fakeQueue) countKind(kind agentapi.DadJokeCommonFactKind) int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n := 0
+	for _, raw := range q.batches {
+		var body agentapi.PostFactsRequest
+		if err := json.Unmarshal(raw, &body); err != nil {
+			continue
+		}
+		for _, f := range body.Facts {
+			if f.Kind == kind {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func (q *fakeQueue) lastKind() (kind agentapi.DadJokeCommonFactKind, title string, version int32, ok bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.batches) == 0 {
+		return "", "", 0, false
+	}
+	var body agentapi.PostFactsRequest
+	if err := json.Unmarshal(q.batches[len(q.batches)-1], &body); err != nil || len(body.Facts) == 0 {
+		return "", "", 0, false
+	}
+	f := body.Facts[0]
+	title = ""
+	if f.Data.Title != nil {
+		title = *f.Data.Title
+	}
+	if f.Data.Version != nil {
+		version = *f.Data.Version
+	}
+	return f.Kind, title, version, true
 }
 
 func policyBody(version int32, doc map[string]any) []byte {

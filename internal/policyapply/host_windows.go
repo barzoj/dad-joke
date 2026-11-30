@@ -71,6 +71,70 @@ func (h osHost) ApplyLive(scope LiveScope, sid string, desired []gpreg.Entry, pr
 	return nil
 }
 
+func (osHost) ReadLive(scope LiveScope, sid, key, value string) (uint32, []byte, bool, error) {
+	root, prefix, err := liveRoot(scope, sid)
+	if err != nil {
+		return 0, nil, false, err
+	}
+	k, err := registry.OpenKey(root, prefix+key, registry.QUERY_VALUE)
+	if err != nil {
+		if err == registry.ErrNotExist {
+			return 0, nil, false, nil
+		}
+		return 0, nil, false, err
+	}
+	defer k.Close()
+	_, typ, err := k.GetValue(value, nil)
+	if err == registry.ErrNotExist {
+		return 0, nil, false, nil
+	}
+	if err != nil {
+		return 0, nil, false, err
+	}
+	switch typ {
+	case registry.DWORD:
+		var buf [4]byte
+		_, _, err := k.GetValue(value, buf[:])
+		if err != nil {
+			return 0, nil, false, err
+		}
+		return gpreg.TypeDWORD, append([]byte(nil), buf[:]...), true, nil
+	case registry.QWORD:
+		var buf [8]byte
+		_, _, err := k.GetValue(value, buf[:])
+		if err != nil {
+			return 0, nil, false, err
+		}
+		return gpreg.TypeQWORD, append([]byte(nil), buf[:]...), true, nil
+	case registry.SZ:
+		s, _, err := k.GetStringValue(value)
+		if err != nil {
+			return 0, nil, false, err
+		}
+		return gpreg.TypeSZ, gpreg.SZData(s), true, nil
+	case registry.EXPAND_SZ:
+		s, _, err := k.GetStringValue(value)
+		if err != nil {
+			return 0, nil, false, err
+		}
+		return gpreg.TypeExpandSZ, gpreg.SZData(s), true, nil
+	case registry.BINARY:
+		b, _, err := k.GetBinaryValue(value)
+		if err != nil {
+			return 0, nil, false, err
+		}
+		return gpreg.TypeBinary, append([]byte(nil), b...), true, nil
+	case registry.MULTI_SZ:
+		ss, _, err := k.GetStringsValue(value)
+		if err != nil {
+			return 0, nil, false, err
+		}
+		return gpreg.TypeMultiSZ, gpreg.MultiSZData(ss), true, nil
+	default:
+		return 0, nil, false, fmt.Errorf("policyapply: unsupported live type %d", typ)
+	}
+}
+
 func (osHost) RefreshMachine(ctx context.Context) error {
 	return runGPUpdate(ctx, []string{"/target:computer", "/force"})
 }
@@ -298,12 +362,6 @@ func liveRoot(scope LiveScope, sid string) (registry.Key, string, error) {
 	default:
 		return 0, "", fmt.Errorf("policyapply: unknown live scope")
 	}
-}
-
-type gpregIdent struct{ key, value string }
-
-func liveID(e gpreg.Entry) gpregIdent {
-	return gpregIdent{key: strings.ToLower(e.Key), value: strings.ToLower(e.Value)}
 }
 
 func applyLiveEntry(root registry.Key, prefix string, e gpreg.Entry) error {

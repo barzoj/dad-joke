@@ -27,6 +27,10 @@ func (osHost) ApplyLive(LiveScope, string, []gpreg.Entry, []gpreg.Owned) error {
 	return fmt.Errorf("policyapply: live registry is not available on this OS")
 }
 
+func (osHost) ReadLive(LiveScope, string, string, string) (uint32, []byte, bool, error) {
+	return 0, nil, false, fmt.Errorf("policyapply: live registry is not available on this OS")
+}
+
 func (osHost) RefreshMachine(context.Context) error {
 	return fmt.Errorf("policyapply: machine policy refresh is not available on this OS")
 }

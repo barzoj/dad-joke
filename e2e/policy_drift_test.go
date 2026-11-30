@@ -1,0 +1,226 @@
+//go:build e2e && windows
+
+package e2e_test
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/barzoj/dad-joke/internal/policy"
+)
+
+const driftE2EIntervalSec = 5
+
+func (m *mockPolicyAPI) countFactKind(kind string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	needle := `"kind":"` + kind + `"`
+	needleSpaced := `"kind": "` + kind + `"`
+	for _, f := range m.facts {
+		if strings.Contains(f, needle) || strings.Contains(f, needleSpaced) {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *mockPolicyAPI) waitFactKind(t *testing.T, kind string, want int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		n := m.countFactKind(kind)
+		if n >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			m.mu.Lock()
+			facts := append([]string(nil), m.facts...)
+			m.mu.Unlock()
+			t.Fatalf("timed out waiting for %d %s facts (have %d); facts=%v", want, kind, n, facts)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// installPolicyAgentShortDrift installs the agent and forces a short drift
+// interval via the service Environment multi-string (picked up on restart).
+func installPolicyAgentShortDrift(t *testing.T, mock *mockPolicyAPI) {
+	t.Helper()
+	installPolicyAgent(t, mock)
+	out, err := powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='Stop'
+$path = 'HKLM:\SYSTEM\CurrentControlSet\Services\DadJoke'
+New-ItemProperty -Path $path -Name Environment -PropertyType MultiString -Value @('DAD_JOKE_POLICY_DRIFT_INTERVAL_SECONDS=%d') -Force | Out-Null
+Restart-Service -Name DadJoke -Force
+`, driftE2EIntervalSec))
+	if err != nil {
+		t.Fatalf("set drift interval / restart: %v\n%s", err, out)
+	}
+	waitServiceState(t, "Running", 60*time.Second)
+	t.Cleanup(func() {
+		_, _ = powershell(t, `
+$ErrorActionPreference='SilentlyContinue'
+Remove-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\DadJoke' -Name Environment -Force
+`)
+	})
+}
+
+func stripAppLockerExeNoRestart(t *testing.T) {
+	t.Helper()
+	// Clear effective Exe rules without Restart-Service AppIDSvc (forbidden as
+	// an apply mechanism). PolicyConverter alone is enough for the agent to
+	// observe missing our-rules via Get-AppLockerPolicy -Local.
+	out, err := powershellTimeout(t, 120*time.Second, `
+$ErrorActionPreference='Stop'
+$convTask = '\Microsoft\Windows\AppID\PolicyConverter'
+& schtasks.exe /Change /TN $convTask /ENABLE 2>&1 | Out-Null
+$clearXml = @'
+<AppLockerPolicy Version="1">
+  <RuleCollection Type="Exe" EnforcementMode="NotConfigured">
+  </RuleCollection>
+</AppLockerPolicy>
+'@
+$path = Join-Path $env:TEMP ('dadjoke_drift_strip_' + [guid]::NewGuid().ToString() + '.xml')
+Set-Content -LiteralPath $path -Value $clearXml -Encoding Unicode
+try {
+  Set-AppLockerPolicy -XmlPolicy $path
+  & schtasks.exe /Run /TN $convTask | Out-Null
+  $deadline = (Get-Date).AddSeconds(30)
+  do {
+    Start-Sleep -Milliseconds 400
+    $st = (& schtasks.exe /Query /TN $convTask /FO LIST /V 2>&1 | Out-String)
+    if ($st -match 'Status:\s+Ready') { break }
+  } while ((Get-Date) -lt $deadline)
+} finally {
+  Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+}
+`)
+	if err != nil {
+		t.Fatalf("strip AppLocker Exe: %v\n%s", err, out)
+	}
+}
+
+func TestPolicyDrift_MachineDWORDRestored(t *testing.T) {
+	backupLocalGPO(t)
+	mock := startMockPolicyAPI(t)
+	doc := e2eEmptyDoc()
+	doc["machine"] = []any{e2eDWORD(e2eMachineKey, e2eMachineValue, 1)}
+	mock.SetDocument(1, doc)
+	installPolicyAgentShortDrift(t, mock)
+	mock.waitApplied(t, 1, 120*time.Second)
+	waitRegDWORD(t, `HKLM:\Software\Policies\DadJokeE2E`, e2eMachineValue, 1, 120*time.Second)
+
+	driftBefore := mock.countFactKind("policy.drift")
+	mustPowershell(t, `
+$ErrorActionPreference='Stop'
+Remove-ItemProperty -LiteralPath 'HKLM:\Software\Policies\DadJokeE2E' -Name 'Marker' -Force
+`)
+	ok, _ := regDWORD(t, `HKLM:\Software\Policies\DadJokeE2E`, e2eMachineValue)
+	if ok {
+		t.Fatal("DWORD still present after delete")
+	}
+
+	waitRegDWORD(t, `HKLM:\Software\Policies\DadJokeE2E`, e2eMachineValue, 1, 90*time.Second)
+	mock.waitFactKind(t, "policy.drift", driftBefore+1, 30*time.Second)
+	if n := mock.countFactKind("policy.drift"); n != driftBefore+1 {
+		t.Fatalf("policy.drift count=%d want %d", n, driftBefore+1)
+	}
+	t.Logf("hosted machine DWORD drift restored; policy.drift facts=%d", mock.countFactKind("policy.drift"))
+}
+
+func TestPolicyDrift_NoOpIntervalsNoFact(t *testing.T) {
+	backupLocalGPO(t)
+	mock := startMockPolicyAPI(t)
+	doc := e2eEmptyDoc()
+	doc["machine"] = []any{e2eDWORD(e2eMachineKey, e2eMachineValue, 1)}
+	mock.SetDocument(1, doc)
+	installPolicyAgentShortDrift(t, mock)
+	mock.waitApplied(t, 1, 120*time.Second)
+	waitRegDWORD(t, `HKLM:\Software\Policies\DadJokeE2E`, e2eMachineValue, 1, 120*time.Second)
+
+	// Wait through more than two drift intervals with no OS tampering.
+	time.Sleep(time.Duration(driftE2EIntervalSec*2+3) * time.Second)
+	if n := mock.countFactKind("policy.drift"); n != 0 {
+		t.Fatalf("no-op intervals produced policy.drift=%d want 0", n)
+	}
+	ok, v := regDWORD(t, `HKLM:\Software\Policies\DadJokeE2E`, e2eMachineValue)
+	if !ok || v != 1 {
+		t.Fatalf("value drifted away without fact: present=%v val=%d", ok, v)
+	}
+	t.Logf("hosted no-op drift intervals: zero policy.drift facts")
+}
+
+func TestPolicyDrift_AppLockerRuleRestored(t *testing.T) {
+	backupLocalGPO(t)
+	backupAppLocker(t)
+	user, pass := createStandardUser(t, "djdr_")
+	sid := userSID(t, user)
+	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
+
+	if code, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second); err != nil {
+		t.Fatalf("pre-deny launch should succeed: exit=%d err=%v", code, err)
+	}
+
+	mock := startMockPolicyAPI(t)
+	doc := srpExeDoc(1, map[string]string{
+		alAllowGUID: allowAllRuleXML(alAllowGUID),
+		alDenyGUID:  denyXML,
+	})
+	mock.SetDocument(1, doc)
+	installPolicyAgentShortDrift(t, mock)
+	mock.waitApplied(t, 1, 180*time.Second)
+	assertUserDeniedByAppLocker(t, user, pass, sid, probe, alDenyGUID)
+
+	driftBefore := mock.countFactKind("policy.drift")
+	stripAppLockerExeNoRestart(t)
+
+	// Wait for drift restore: deny GUID back in local policy AND CreateProcess denied.
+	deadline := time.Now().Add(120 * time.Second)
+	for {
+		xml, _ := powershell(t, `try { (Get-AppLockerPolicy -Local).ToXml() } catch { '' }`)
+		if strings.Contains(strings.ToLower(xml), strings.ToLower(alDenyGUID)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("AppLocker deny GUID not restored in local policy; xml=%s", xml)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	mock.waitFactKind(t, "policy.drift", driftBefore+1, 30*time.Second)
+	if n := mock.countFactKind("policy.drift"); n != driftBefore+1 {
+		t.Fatalf("policy.drift count=%d want %d", n, driftBefore+1)
+	}
+	assertUserDeniedByAppLocker(t, user, pass, sid, probe, alDenyGUID)
+	t.Logf("hosted AppLocker drift restored; policy.drift facts=%d", mock.countFactKind("policy.drift"))
+}
+
+func TestPolicyDrift_LogonHoursRestored(t *testing.T) {
+	backupLocalGPO(t)
+	user, pass := createStandardUser(t, "djdrh_")
+	sid := userSID(t, user)
+	t.Cleanup(func() { restoreUserHoursAll(t, user) })
+
+	mock := startMockPolicyAPI(t)
+	deny := policy.AllDeniedHours()
+	mock.SetDocument(1, hoursDocForSID(sid, deny))
+	installPolicyAgentShortDrift(t, mock)
+	mock.waitApplied(t, 1, 180*time.Second)
+	assertLogonUserHours(t, user, pass, errorInvalidLogonHours, "after deny-all mask")
+
+	driftBefore := mock.countFactKind("policy.drift")
+	// Tamper SAM hours away from the document (restore all).
+	restoreUserHoursAll(t, user)
+	assertLogonUserHours(t, user, pass, 0, "after manual /times:all tamper")
+
+	// Drift must restore deny-all; LogonUser 1328 again. No session was created
+	// for this user, so restore must not log anyone off as a side effect.
+	assertLogonUserHours(t, user, pass, errorInvalidLogonHours, "after drift restore")
+	mock.waitFactKind(t, "policy.drift", driftBefore+1, 30*time.Second)
+	if n := mock.countFactKind("policy.drift"); n != driftBefore+1 {
+		t.Fatalf("policy.drift count=%d want %d", n, driftBefore+1)
+	}
+	t.Logf("hosted logon-hours drift restored; policy.drift facts=%d", mock.countFactKind("policy.drift"))
+}

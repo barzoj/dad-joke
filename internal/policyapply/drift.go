@@ -1,0 +1,348 @@
+package policyapply
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/barzoj/dad-joke/gen/go/agentapi"
+	"github.com/barzoj/dad-joke/internal/config"
+	"github.com/barzoj/dad-joke/internal/gpreg"
+	"github.com/barzoj/dad-joke/internal/policy"
+)
+
+// defaultDriftInterval is the production compare cadence (KISS: constant, not
+// a user-facing config key). Tests inject Loop.DriftInterval or set
+// DAD_JOKE_POLICY_DRIFT_INTERVAL_SECONDS for a short E2E wait.
+const defaultDriftInterval = 5 * time.Minute
+
+const driftIntervalEnv = "DAD_JOKE_POLICY_DRIFT_INTERVAL_SECONDS"
+
+func (l *Loop) driftInterval() time.Duration {
+	if l != nil && l.DriftInterval > 0 {
+		return l.DriftInterval
+	}
+	if s := strings.TrimSpace(os.Getenv(driftIntervalEnv)); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n >= 1 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return defaultDriftInterval
+}
+
+func (l *Loop) clock() Clock {
+	if l != nil && l.Clock != nil {
+		return l.Clock
+	}
+	return RealClock{}
+}
+
+func (l *Loop) safeDrift(ctx context.Context) {
+	if err := ctx.Err(); err != nil {
+		return
+	}
+	if err := l.reconcileDrift(ctx); err != nil {
+		l.logf("policyapply: drift reconcile failed (continuing): %v", err)
+	}
+}
+
+// reconcileDrift compares live effective state for our owned entries against
+// the manifest (and AppLocker / SAM). On drift it re-applies the current
+// desired document via the same serialized apply path. Holds l.mu for the
+// whole tick so desired-version apply and drift never write .pol concurrently.
+func (l *Loop) reconcileDrift(ctx context.Context) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	desired := l.desired.Load()
+	applied := l.Applied.Get()
+	if desired > applied {
+		// Desired bump wins this tick: one serialized apply of the new document.
+		return l.applyDesiredLocked(ctx)
+	}
+	if applied == 0 {
+		return nil
+	}
+
+	man, err := loadManifest(l.host(), l.paths().ManifestPath())
+	if err != nil {
+		return err
+	}
+	reasons := l.detectDrift(ctx, man)
+	if len(reasons) == 0 {
+		return nil
+	}
+
+	cfg, err := l.loadConfig()
+	if err != nil {
+		return err
+	}
+	backend := strings.TrimSpace(cfg.BackendURL)
+	if backend == "" {
+		return nil
+	}
+	client, err := l.NewClient(backend)
+	if err != nil {
+		return err
+	}
+	raw, version, status, err := fetchPolicy(ctx, client, cfg)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNotFound {
+		return fmt.Errorf("GET /v1/policy: 404 during drift restore")
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("GET /v1/policy: HTTP %d during drift restore", status)
+	}
+	doc, err := policy.Decode(raw)
+	if err != nil {
+		return err
+	}
+	if version <= 0 {
+		version = applied
+	}
+	if errs := l.applyDocument(ctx, version, doc); len(errs) > 0 {
+		return fmt.Errorf("drift re-apply: %s", formatElementErrors(errs))
+	}
+	l.Applied.Set(version)
+	l.emitDrift(cfg, version, reasons)
+	l.logf("policyapply: drift restored version %d (%s)", version, strings.Join(reasons, "; "))
+	return nil
+}
+
+func (l *Loop) applyDesiredLocked(ctx context.Context) error {
+	desired := l.desired.Load()
+	applied := l.Applied.Get()
+	if desired <= applied {
+		return nil
+	}
+	cfg, err := l.loadConfig()
+	if err != nil {
+		return err
+	}
+	backend := strings.TrimSpace(cfg.BackendURL)
+	if backend == "" {
+		return nil
+	}
+	client, err := l.NewClient(backend)
+	if err != nil {
+		l.emitResult(cfg, applied, false, "client: "+redactErr(err, cfg.Token))
+		return err
+	}
+	raw, version, status, err := fetchPolicy(ctx, client, cfg)
+	if err != nil {
+		l.emitResult(cfg, applied, false, redactErr(err, cfg.Token))
+		return err
+	}
+	if status == http.StatusNotFound {
+		l.emitResult(cfg, applied, false, "GET /v1/policy: 404")
+		return nil
+	}
+	if status != http.StatusOK {
+		l.emitResult(cfg, applied, false, fmt.Sprintf("GET /v1/policy: HTTP %d", status))
+		return nil
+	}
+	doc, err := policy.Decode(raw)
+	if err != nil {
+		l.emitResult(cfg, applied, false, err.Error())
+		return nil
+	}
+	if version <= 0 {
+		version = desired
+	}
+	errs := l.applyDocument(ctx, version, doc)
+	if len(errs) > 0 {
+		l.emitResult(cfg, applied, false, formatElementErrors(errs))
+		return nil
+	}
+	l.Applied.Set(version)
+	l.emitResult(cfg, version, true, "")
+	l.logf("policyapply: applied version %d", version)
+	return nil
+}
+
+func (l *Loop) detectDrift(ctx context.Context, man Manifest) []string {
+	var reasons []string
+	reasons = append(reasons, l.detectRegistryDrift(LiveMachine, "", man.machineOwned(), l.paths().MachinePol())...)
+	for sid, owned := range man.Users {
+		reasons = append(reasons, l.detectRegistryDrift(LiveUser, sid, fromOwnedJSON(owned), l.paths().UserPol(sid))...)
+	}
+	reasons = append(reasons, l.detectAppLockerDrift(ctx, man)...)
+	reasons = append(reasons, l.detectLogonHoursDrift(man)...)
+	return reasons
+}
+
+func (l *Loop) detectRegistryDrift(scope LiveScope, sid string, owned []gpreg.Owned, polPath string) []string {
+	if len(owned) == 0 {
+		return nil
+	}
+	h := l.host()
+	var reasons []string
+
+	polRaw, err := h.ReadFile(polPath)
+	var polEntries []gpreg.Entry
+	if err == nil {
+		polEntries, _ = gpreg.Decode(polRaw)
+	}
+	polIndex := indexEntries(polEntries)
+
+	checkLive := scope == LiveMachine || (scope == LiveUser && sid != "" && h.HiveLoaded(sid))
+
+	for _, o := range owned {
+		e := o.Entry
+		if isDeleteInstruction(e) {
+			continue
+		}
+		id := liveID(e)
+		polEnt, inPol := polIndex[id]
+		if !inPol || !gpreg.Equal(polEnt, e) {
+			label := "machine.pol"
+			if scope == LiveUser {
+				label = "users." + sid + ".pol"
+			}
+			reasons = append(reasons, fmt.Sprintf("%s %s\\%s", label, e.Key, e.Value))
+			continue
+		}
+		if !checkLive {
+			continue
+		}
+		typ, data, present, err := h.ReadLive(scope, sid, e.Key, e.Value)
+		if err != nil {
+			label := "machine.live"
+			if scope == LiveUser {
+				label = "users." + sid + ".live"
+			}
+			reasons = append(reasons, fmt.Sprintf("%s %s\\%s (read error)", label, e.Key, e.Value))
+			continue
+		}
+		if !present || typ != e.Type || !bytes.Equal(data, e.Data) {
+			label := "machine.live"
+			if scope == LiveUser {
+				label = "users." + sid + ".live"
+			}
+			reasons = append(reasons, fmt.Sprintf("%s %s\\%s", label, e.Key, e.Value))
+		}
+	}
+	return reasons
+}
+
+func (l *Loop) detectAppLockerDrift(ctx context.Context, man Manifest) []string {
+	owned := ExtractExePolicyFromOwned(man.machineOwned())
+	if EmptyExePolicy(owned) {
+		return nil
+	}
+	xml, err := l.host().GetAppLockerPolicyXML(ctx)
+	if err != nil {
+		return []string{"applocker (read error)"}
+	}
+	effectiveIDs := exeRuleIDsFromXML(xml)
+	var missing []string
+	for _, id := range OurExeRuleIDs(owned) {
+		if _, ok := effectiveIDs[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return []string{fmt.Sprintf("applocker missing rules %s", strings.Join(missing, ","))}
+}
+
+func (l *Loop) detectLogonHoursDrift(man Manifest) []string {
+	if len(man.LogonHours) == 0 {
+		return nil
+	}
+	h := l.host()
+	var reasons []string
+	for sid, owned := range man.LogonHours {
+		cur, err := h.GetLogonHours(sid)
+		if err != nil {
+			reasons = append(reasons, fmt.Sprintf("logon_hours.%s (read error)", sid))
+			continue
+		}
+		if !policy.HoursEqual(cur, owned.Hours) {
+			reasons = append(reasons, fmt.Sprintf("logon_hours.%s", sid))
+		}
+	}
+	return reasons
+}
+
+func (l *Loop) emitDrift(cfg config.Config, version int32, reasons []string) {
+	if l.Queue == nil {
+		return
+	}
+	title := truncateRunes("restored: "+strings.Join(reasons, "; "), 256)
+	ok := true
+	l.enqueueFact(cfg, agentapi.FactItem{
+		Ts:     l.now().UTC(),
+		Kind:   agentapi.PolicyDrift,
+		Plugin: pluginName,
+		DurS:   0,
+		Data: agentapi.FactData{
+			Version: &version,
+			Ok:      &ok,
+			Title:   &title,
+		},
+	})
+}
+
+func indexEntries(ents []gpreg.Entry) map[gpregIdent]gpreg.Entry {
+	out := make(map[gpregIdent]gpreg.Entry, len(ents))
+	for _, e := range ents {
+		out[liveID(e)] = e
+	}
+	return out
+}
+
+func isDeleteInstruction(e gpreg.Entry) bool {
+	v := e.Value
+	return strings.EqualFold(v, "**delvals.") ||
+		strings.EqualFold(v, "**DeleteKeys") ||
+		strings.HasPrefix(strings.ToLower(v), "**del.")
+}
+
+func exeRuleIDsFromXML(xmlDoc string) map[string]struct{} {
+	out := map[string]struct{}{}
+	if strings.TrimSpace(xmlDoc) == "" {
+		return out
+	}
+	for _, frag := range splitRuleFragments(extractExeInner(xmlDoc)) {
+		id := strings.ToLower(strings.Trim(ruleIDFromFragment(frag), "{}"))
+		if id != "" {
+			out[id] = struct{}{}
+		}
+	}
+	return out
+}
+
+func extractExeInner(xmlDoc string) string {
+	// Prefer parsing via the same collection split as MergeAppLockerExeXML.
+	low := strings.ToLower(xmlDoc)
+	const open = `<rulecollection type="exe"`
+	i := strings.Index(low, open)
+	if i < 0 {
+		// Fallback: search any rule fragments in the whole document.
+		return xmlDoc
+	}
+	rest := xmlDoc[i:]
+	gt := strings.Index(rest, ">")
+	if gt < 0 {
+		return xmlDoc
+	}
+	innerStart := gt + 1
+	closeTag := "</RuleCollection>"
+	j := strings.Index(rest, closeTag)
+	if j < 0 {
+		j = strings.Index(strings.ToLower(rest), "</rulecollection>")
+	}
+	if j < 0 || j < innerStart {
+		return rest[innerStart:]
+	}
+	return rest[innerStart:j]
+}
