@@ -1,0 +1,176 @@
+package policycatalog
+
+import (
+	"crypto/sha1"
+	"encoding/json"
+	"regexp"
+	"strings"
+
+	"github.com/barzoj/dad-joke/internal/policy"
+	"github.com/google/uuid"
+)
+
+const (
+	srpExeKey   = `Software\Policies\Microsoft\Windows\SrpV2\Exe`
+	sidEveryone = "S-1-1-0"
+)
+
+// sha256FileHashRE matches AppLocker FileHash Data: optional 0x + 64 hex digits.
+var sha256FileHashRE = regexp.MustCompile(`^(?i)(0x)?[0-9a-f]{64}$`)
+
+func emitAppLockerBlockExe(params map[string]any) (json.RawMessage, error) {
+	if err := requireOnlyKeys(params, "sid", "mode", "sha256", "publisher", "path", "source_file_name"); err != nil {
+		return nil, err
+	}
+	sid, err := requireString(params, "sid")
+	if err != nil {
+		return nil, err
+	}
+	if err := policy.CheckSID(sid, "params.sid"); err != nil {
+		return nil, emitFail("params.sid", err.(*policy.Error).Msg)
+	}
+	mode, err := requireString(params, "mode")
+	if err != nil {
+		return nil, err
+	}
+	mode = strings.ToLower(mode)
+	var enforcement int
+	switch mode {
+	case "enforce":
+		enforcement = 1
+	case "audit":
+		enforcement = 0
+	default:
+		return nil, emitFail("params.mode", "mode must be audit or enforce")
+	}
+
+	hash, hasHash, err := optionalString(params, "sha256")
+	if err != nil {
+		return nil, err
+	}
+	publisher, hasPub, err := optionalString(params, "publisher")
+	if err != nil {
+		return nil, err
+	}
+	path, hasPath, err := optionalString(params, "path")
+	if err != nil {
+		return nil, err
+	}
+	srcName, _, err := optionalString(params, "source_file_name")
+	if err != nil {
+		return nil, err
+	}
+	if srcName == "" {
+		srcName = "blocked.exe"
+	}
+	if !hasHash && !hasPub && !hasPath {
+		return nil, emitFail("params", "at least one of sha256, publisher, or path is required")
+	}
+	if hasHash {
+		if !sha256FileHashRE.MatchString(hash) {
+			return nil, emitFail("params.sha256", "invalid hash")
+		}
+		if !strings.HasPrefix(strings.ToLower(hash), "0x") {
+			hash = "0x" + hash
+		}
+	}
+	if hasPath && isUserWritablePath(path) && !hasHash && !hasPub {
+		return nil, emitFail("params.path", "user-writable path as the only AppLocker condition is rejected")
+	}
+
+	machine := []any{
+		map[string]any{
+			"key": srpExeKey, "value": "EnforcementMode", "type": "REG_DWORD",
+			"data": enforcement, "op": "set",
+		},
+		map[string]any{
+			"key": srpExeKey + `\` + allowBaselineGUID, "value": "Value", "type": "REG_SZ",
+			"data": allowAllXML(allowBaselineGUID), "op": "set",
+		},
+	}
+
+	if hasHash {
+		id := ruleGUID("hash", sid, hash)
+		machine = append(machine, map[string]any{
+			"key": srpExeKey + `\` + id, "value": "Value", "type": "REG_SZ",
+			"data": hashDenyXML(id, sid, hash, srcName), "op": "set",
+		})
+	}
+	if hasPub {
+		id := ruleGUID("pub", sid, publisher)
+		machine = append(machine, map[string]any{
+			"key": srpExeKey + `\` + id, "value": "Value", "type": "REG_SZ",
+			"data": publisherDenyXML(id, sid, publisher), "op": "set",
+		})
+	}
+	if hasPath {
+		id := ruleGUID("path", sid, path)
+		machine = append(machine, map[string]any{
+			"key": srpExeKey + `\` + id, "value": "Value", "type": "REG_SZ",
+			"data": pathDenyXML(id, sid, path), "op": "set",
+		})
+	}
+
+	doc := emptyDoc()
+	doc["machine"] = machine
+	return marshalDoc(doc)
+}
+
+func allowAllXML(id string) string {
+	return `<FilePathRule Id="` + id + `" Name="Allow All" Description="" UserOrGroupSid="` + sidEveryone + `" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>`
+}
+
+func hashDenyXML(id, sid, hash, srcName string) string {
+	return `<FileHashRule Id="` + id + `" Name="Deny hash" Description="" UserOrGroupSid="` + sid + `" Action="Deny"><Conditions><FileHashCondition><FileHash Type="SHA256" Data="` + hash + `" SourceFileName="` + xmlEscapeAttr(srcName) + `" SourceFileLength="1" /></FileHashCondition></Conditions></FileHashRule>`
+}
+
+func publisherDenyXML(id, sid, publisher string) string {
+	return `<FilePublisherRule Id="` + id + `" Name="Deny publisher" Description="" UserOrGroupSid="` + sid + `" Action="Deny"><Conditions><FilePublisherCondition PublisherName="` + xmlEscapeAttr(publisher) + `" ProductName="*" BinaryName="*"><BinaryVersionRange LowSection="*" HighSection="*" /></FilePublisherCondition></Conditions></FilePublisherRule>`
+}
+
+func pathDenyXML(id, sid, path string) string {
+	return `<FilePathRule Id="` + id + `" Name="Deny path" Description="" UserOrGroupSid="` + sid + `" Action="Deny"><Conditions><FilePathCondition Path="` + xmlEscapeAttr(path) + `" /></Conditions></FilePathRule>`
+}
+
+func ruleGUID(kind, sid, material string) string {
+	sum := sha1.Sum([]byte(kind + "\x00" + sid + "\x00" + material))
+	// UUID v5 layout from SHA-1 (name-based; namespace baked into the preimage).
+	var u uuid.UUID
+	copy(u[:], sum[:16])
+	u[6] = (u[6] & 0x0f) | 0x50
+	u[8] = (u[8] & 0x3f) | 0x80
+	return u.String()
+}
+
+func xmlEscapeAttr(s string) string {
+	r := strings.NewReplacer(`&`, "&amp;", `"`, "&quot;", `<`, "&lt;", `>`, "&gt;")
+	return r.Replace(s)
+}
+
+// isUserWritablePath mirrors T-27 policyapply.isUserWritablePath so catalog
+// emit refuses the same trap the agent refuses.
+func isUserWritablePath(path string) bool {
+	p := strings.TrimSpace(path)
+	p = strings.ReplaceAll(p, "/", `\`)
+	upper := strings.ToUpper(p)
+	writable := []string{
+		`%LOCALAPPDATA%`,
+		`%APPDATA%`,
+		`%USERPROFILE%`,
+		`%TEMP%`,
+		`%TMP%`,
+		`%HOMEPATH%`,
+		`%HOMEDRIVE%%HOMEPATH%`,
+		`\USERS\`,
+		`\APPDATA\LOCAL\`,
+		`\APPDATA\ROAMING\`,
+		`\TEMP\`,
+		`\TMP\`,
+	}
+	for _, w := range writable {
+		if strings.Contains(upper, w) {
+			return true
+		}
+	}
+	return strings.HasPrefix(upper, `C:\USERS\`)
+}

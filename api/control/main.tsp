@@ -5,6 +5,7 @@ import "../common/events.tsp";
 import "../common/facts.tsp";
 import "../common/jobs.tsp";
 import "../common/policy.tsp";
+import "../common/policy_catalog.tsp";
 
 using TypeSpec.Http;
 using TypeSpec.OpenAPI;
@@ -634,6 +635,47 @@ alias MachineUsageErrors = BadRequestError
   | NotFoundError
   | TooManyRequestsError
   | ServiceUnavailableError;
+
+/**
+ * Product-global policy definition catalog (builtins).
+ * Auth required (PAT or session). Definitions have no tenant_id — every
+ * authenticated caller sees the same seeded set. No write/create in this
+ * surface; seed is server-startup upsert only.
+ */
+@route("/v1/policy-definitions")
+interface PolicyDefinitions {
+  /**
+   * List all seeded policy definitions, or search when `q` is provided.
+   * Search is a case-insensitive substring match on id, display_name, and
+   * explain. Empty `q` (or omitted) returns the full catalog.
+   */
+  @get
+  @operationId("listPolicyDefinitions")
+  op list(
+    /** Optional substring filter on id / display_name / explain. */
+    @query q?: string
+  ): {
+    @statusCode _: 200;
+    @header contentType: "application/json";
+    @body body: PolicyDefinition[];
+  } | StandardErrors;
+
+  /**
+   * Get one policy definition by id (e.g. `builtin:logon_hours`).
+   * Unknown id → 404.
+   */
+  @get
+  @route("{id}")
+  @operationId("getPolicyDefinition")
+  op get(
+    /** Definition id. */
+    @path id: string
+  ): {
+    @statusCode _: 200;
+    @header contentType: "application/json";
+    @body body: PolicyDefinition;
+  } | StandardErrors;
+}
 
 @route("/v1/jobs")
 interface Jobs {

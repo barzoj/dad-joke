@@ -557,6 +557,37 @@ func (s controlStub) GetMe(context.Context, controlapi.GetMeRequestObject) (cont
 	}, nil
 }
 
+func (s controlStub) ListPolicyDefinitions(context.Context, controlapi.ListPolicyDefinitionsRequestObject) (controlapi.ListPolicyDefinitionsResponseObject, error) {
+	if s.mode == "unauthorized" {
+		return controlapi.ListPolicyDefinitions401JSONResponse{
+			Code: "unauthorized", Message: "missing or invalid token", RequestId: "req-catalog-401",
+		}, nil
+	}
+	return controlapi.ListPolicyDefinitions200JSONResponse{samplePolicyDefinition()}, nil
+}
+
+func (s controlStub) GetPolicyDefinition(_ context.Context, req controlapi.GetPolicyDefinitionRequestObject) (controlapi.GetPolicyDefinitionResponseObject, error) {
+	if s.mode == "not_found" || req.Id == "builtin:nope" {
+		return controlapi.GetPolicyDefinition404JSONResponse{
+			Code: "not_found", Message: "policy definition not found", RequestId: "req-catalog-404",
+		}, nil
+	}
+	return controlapi.GetPolicyDefinition200JSONResponse(samplePolicyDefinition()), nil
+}
+
+func samplePolicyDefinition() controlapi.PolicyDefinition {
+	return controlapi.PolicyDefinition{
+		Id:           "builtin:disable_taskmgr",
+		Source:       controlapi.Builtin,
+		Class:        controlapi.DadJokeCommonPolicyDefinitionClassUser,
+		DisplayName:  "Remove Task Manager",
+		Explain:      "Prevent starting Task Manager",
+		ParamsSchema: map[string]any{"type": "object"},
+		Emits:        []string{"users"},
+		ImportRev:    1,
+	}
+}
+
 func sampleControlPolicyDocument() controlapi.PolicyDocument {
 	return controlapi.PolicyDocument{
 		Schema:  controlapi.N1,

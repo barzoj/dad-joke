@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/barzoj/dad-joke/internal/policycatalog"
 	"github.com/barzoj/dad-joke/internal/server"
 	mongostore "github.com/barzoj/dad-joke/internal/store/mongo"
 	"github.com/google/uuid"
@@ -60,6 +61,9 @@ func openStore(t *testing.T) *mongostore.Store {
 	})
 	if err := st.EnsureIndexes(ctx); err != nil {
 		t.Fatalf("EnsureIndexes: %v", err)
+	}
+	if err := policycatalog.Seed(ctx, st); err != nil {
+		t.Fatalf("Seed policy catalog: %v", err)
 	}
 	return st
 }
@@ -521,6 +525,38 @@ func TestTC16_FullStackAccountTokenAgentMCPScript(t *testing.T) {
 	machines, _ := machinesObj["machines"].([]any)
 	if len(machines) != 1 {
 		t.Fatalf("list_machines = %v", machinesObj)
+	}
+
+	catalogObj := decodeToolJSON(t, callTool(t, mcpA, "search_policy_catalog", map[string]any{
+		"q": "Task Manager",
+	})).(map[string]any)
+	catalogDefs, _ := catalogObj["definitions"].([]any)
+	if len(catalogDefs) != 1 {
+		t.Fatalf("search_policy_catalog = %v", catalogObj)
+	}
+	def0, _ := catalogDefs[0].(map[string]any)
+	if def0["id"] != policycatalog.IDDisableTaskMgr {
+		t.Fatalf("catalog id=%v", def0["id"])
+	}
+	allCatalog := decodeToolJSON(t, callTool(t, mcpA, "search_policy_catalog", map[string]any{})).(map[string]any)
+	allDefs, _ := allCatalog["definitions"].([]any)
+	if len(allDefs) != len(policycatalog.BuiltinIDs()) {
+		t.Fatalf("full catalog len=%d want %d", len(allDefs), len(policycatalog.BuiltinIDs()))
+	}
+	code, raw = postJSON(t, http.MethodGet, base+"/v1/policy-definitions", patA, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET policy-definitions: %d %s", code, raw)
+	}
+	var httpDefs []map[string]any
+	if err := json.Unmarshal(raw, &httpDefs); err != nil {
+		t.Fatal(err)
+	}
+	if len(httpDefs) != len(policycatalog.BuiltinIDs()) {
+		t.Fatalf("HTTP catalog len=%d", len(httpDefs))
+	}
+	code, raw = postJSON(t, http.MethodGet, base+"/v1/policy-definitions/builtin%3Anope", patA, nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("unknown definition want 404, got %d %s", code, raw)
 	}
 
 	pol := decodeToolJSON(t, callTool(t, mcpA, "set_policy", map[string]any{
