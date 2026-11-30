@@ -27,6 +27,11 @@ func (l *Loop) driftInterval() time.Duration {
 	if l != nil && l.DriftInterval > 0 {
 		return l.DriftInterval
 	}
+	if l != nil {
+		if cfg, err := l.loadConfig(); err == nil && cfg.PolicyDriftIntervalSeconds >= 1 {
+			return time.Duration(cfg.PolicyDriftIntervalSeconds) * time.Second
+		}
+	}
 	if s := strings.TrimSpace(os.Getenv(driftIntervalEnv)); s != "" {
 		if n, err := strconv.Atoi(s); err == nil && n >= 1 {
 			return time.Duration(n) * time.Second

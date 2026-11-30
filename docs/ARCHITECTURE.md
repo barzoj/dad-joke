@@ -236,7 +236,7 @@ OS calls stay behind a `Host` interface (`_windows.go` / `_other.go`) so unit te
 
 ### Policy drift reconcile
 
-On a fixed interval (default **5 minutes**; injectable `Loop.DriftInterval` for tests; optional process env `DAD_JOKE_POLICY_DRIFT_INTERVAL_SECONDS` for short E2E waits — not a user-facing `config.json` key) the policy loop compares **live effective state** for entries we own against the manifest:
+On a fixed interval (default **5 minutes**; injectable `Loop.DriftInterval` for tests; optional `policy_drift_interval_seconds` in `config.json` or process env `DAD_JOKE_POLICY_DRIFT_INTERVAL_SECONDS` for short E2E/ops waits — not an install flag) the policy loop compares **live effective state** for entries we own against the manifest. Drift and logon-hours enforce timers are independent of heartbeat wake (a wake must not reset them).
 
 | Mechanism | Compare |
 | --- | --- |

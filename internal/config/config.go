@@ -15,6 +15,9 @@
 //     (default 60); preserved across reinstalls/self-updates.
 //   - sample_interval_seconds: facts sampling period (default 60, valid 15..300);
 //     preserved across reinstalls/self-updates.
+//   - policy_drift_interval_seconds: optional policy drift compare period
+//     (default when absent/0: 300s in the apply loop). Not an install flag;
+//     used for ops/E2E short waits. Valid when set: >= 1.
 //
 // The raw token must never appear in service logs, debug output, or outbound
 // HTTP headers (e.g. GitHub Releases polls). Config.String redacts it.
@@ -55,14 +58,15 @@ var ErrInvalid = errors.New("invalid config")
 
 // Config is the versioned JSON schema for ProgramData\DadJoke\config.json.
 type Config struct {
-	SchemaVersion            int    `json:"schema_version"`
-	ReleaseAPIURL            string `json:"release_api_url"`
-	PollIntervalSeconds      int    `json:"poll_interval_seconds"`
-	MachineID                string `json:"machine_id"`
-	Token                    string `json:"token"`
-	BackendURL               string `json:"backend_url"`
-	HeartbeatIntervalSeconds int    `json:"heartbeat_interval_seconds"`
-	SampleIntervalSeconds    int    `json:"sample_interval_seconds"`
+	SchemaVersion               int    `json:"schema_version"`
+	ReleaseAPIURL               string `json:"release_api_url"`
+	PollIntervalSeconds         int    `json:"poll_interval_seconds"`
+	MachineID                   string `json:"machine_id"`
+	Token                       string `json:"token"`
+	BackendURL                  string `json:"backend_url"`
+	HeartbeatIntervalSeconds    int    `json:"heartbeat_interval_seconds"`
+	SampleIntervalSeconds       int    `json:"sample_interval_seconds"`
+	PolicyDriftIntervalSeconds  int    `json:"policy_drift_interval_seconds,omitempty"`
 }
 
 // Default returns a new Config populated with compile-time / product defaults.
@@ -95,8 +99,8 @@ func (c Config) String() string {
 	if c.Token != "" {
 		tok = RedactedToken
 	}
-	return fmt.Sprintf("Config{SchemaVersion:%d ReleaseAPIURL:%q PollIntervalSeconds:%d MachineID:%q Token:%s BackendURL:%q HeartbeatIntervalSeconds:%d SampleIntervalSeconds:%d}",
-		c.SchemaVersion, c.ReleaseAPIURL, c.PollIntervalSeconds, c.MachineID, tok, c.BackendURL, c.HeartbeatIntervalSeconds, c.SampleIntervalSeconds)
+	return fmt.Sprintf("Config{SchemaVersion:%d ReleaseAPIURL:%q PollIntervalSeconds:%d MachineID:%q Token:%s BackendURL:%q HeartbeatIntervalSeconds:%d SampleIntervalSeconds:%d PolicyDriftIntervalSeconds:%d}",
+		c.SchemaVersion, c.ReleaseAPIURL, c.PollIntervalSeconds, c.MachineID, tok, c.BackendURL, c.HeartbeatIntervalSeconds, c.SampleIntervalSeconds, c.PolicyDriftIntervalSeconds)
 }
 
 // ValidateSampleInterval checks sample_interval_seconds is in 15..300.
@@ -123,6 +127,9 @@ func (c Config) Validate() error {
 	}
 	if err := ValidateSampleInterval(c.SampleIntervalSeconds); err != nil {
 		return err
+	}
+	if c.PolicyDriftIntervalSeconds < 0 {
+		return fmt.Errorf("%w: policy_drift_interval_seconds must be >= 0 (got %d)", ErrInvalid, c.PolicyDriftIntervalSeconds)
 	}
 	if err := ValidateBackendURL(c.BackendURL); err != nil {
 		return err

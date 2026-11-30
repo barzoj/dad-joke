@@ -142,9 +142,11 @@ func (l *Loop) Run(ctx context.Context) error {
 	l.init()
 	l.loadApplied()
 	l.safeReconcile(ctx)
+	// Schedule drift / enforce independently of wake: heartbeat NotifyDesired
+	// fires every few seconds and must not reset these timers (or drift never runs).
+	driftTimer := l.clock().After(l.driftInterval())
+	enforceTimer := l.clock().After(logonHoursEnforceInterval)
 	for {
-		driftTimer := l.clock().After(l.driftInterval())
-		enforceTimer := l.clock().After(logonHoursEnforceInterval)
 		select {
 		case <-ctx.Done():
 			l.logf("policyapply: loop stopping")
@@ -153,8 +155,10 @@ func (l *Loop) Run(ctx context.Context) error {
 			l.safeReconcile(ctx)
 		case <-driftTimer:
 			l.safeDrift(ctx)
+			driftTimer = l.clock().After(l.driftInterval())
 		case <-enforceTimer:
 			l.safeEnforceLogonHours(ctx)
+			enforceTimer = l.clock().After(logonHoursEnforceInterval)
 		}
 	}
 }

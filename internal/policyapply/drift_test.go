@@ -13,43 +13,6 @@ import (
 	"github.com/barzoj/dad-joke/internal/policy"
 )
 
-// stepClock fires After channels when Advance is called (unit-test drift ticks).
-type stepClock struct {
-	mu      sync.Mutex
-	now     time.Time
-	waiters []chan time.Time
-}
-
-func newStepClock(t time.Time) *stepClock {
-	return &stepClock{now: t}
-}
-
-func (c *stepClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-func (c *stepClock) After(time.Duration) <-chan time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	ch := make(chan time.Time, 1)
-	c.waiters = append(c.waiters, ch)
-	return ch
-}
-
-func (c *stepClock) Advance(d time.Duration) {
-	c.mu.Lock()
-	c.now = c.now.Add(d)
-	waiters := append([]chan time.Time(nil), c.waiters...)
-	c.waiters = nil
-	now := c.now
-	c.mu.Unlock()
-	for _, ch := range waiters {
-		ch <- now
-	}
-}
-
 func applyMachineMarker(t *testing.T, host *fakeHost, api *fakeAPI) (*Loop, *fakeQueue) {
 	t.Helper()
 	doc := emptyPolicyDoc()
@@ -282,6 +245,25 @@ func TestDrift_LogonHoursChangedRestoresNoLogoffWhenAllowed(t *testing.T) {
 	}
 	if logoffs != 0 {
 		t.Fatalf("logoffs=%d want 0 (drift of hours must not log off unless hours-vs-now requires it)", logoffs)
+	}
+}
+
+func TestDriftInterval_FromConfig(t *testing.T) {
+	t.Parallel()
+	host := newFakeHost()
+	l, _ := testLoop(t, host, &fakeAPI{})
+	if got := l.driftInterval(); got != defaultDriftInterval {
+		t.Fatalf("default interval=%v want %v", got, defaultDriftInterval)
+	}
+	cfg := *l.Config
+	cfg.PolicyDriftIntervalSeconds = 7
+	l.Config = &cfg
+	if got := l.driftInterval(); got != 7*time.Second {
+		t.Fatalf("config interval=%v want 7s", got)
+	}
+	l.DriftInterval = 3 * time.Second
+	if got := l.driftInterval(); got != 3*time.Second {
+		t.Fatalf("field override=%v want 3s", got)
 	}
 }
 

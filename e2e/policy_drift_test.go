@@ -3,7 +3,9 @@
 package e2e_test
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -45,27 +47,37 @@ func (m *mockPolicyAPI) waitFactKind(t *testing.T, kind string, want int, timeou
 	}
 }
 
-// installPolicyAgentShortDrift installs the agent and forces a short drift
-// interval via the service Environment multi-string (picked up on restart).
+// installPolicyAgentShortDrift installs the agent and sets
+// policy_drift_interval_seconds in config.json (picked up after Restart-Service).
+// Service Environment vars are unreliable on hosted runners; config.json matches
+// the existing pinNoSelfUpdate pattern.
 func installPolicyAgentShortDrift(t *testing.T, mock *mockPolicyAPI) {
 	t.Helper()
 	installPolicyAgent(t, mock)
-	out, err := powershell(t, fmt.Sprintf(`
-$ErrorActionPreference='Stop'
-$path = 'HKLM:\SYSTEM\CurrentControlSet\Services\DadJoke'
-New-ItemProperty -Path $path -Name Environment -PropertyType MultiString -Value @('DAD_JOKE_POLICY_DRIFT_INTERVAL_SECONDS=%d') -Force | Out-Null
-Restart-Service -Name DadJoke -Force
-`, driftE2EIntervalSec))
+	raw, err := os.ReadFile(configPath)
 	if err != nil {
-		t.Fatalf("set drift interval / restart: %v\n%s", err, out)
+		t.Fatalf("read config: %v", err)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatalf("parse config: %v", err)
+	}
+	cfg["policy_drift_interval_seconds"] = driftE2EIntervalSec
+	out, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, append(out, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ps, err := powershell(t, `
+$ErrorActionPreference='Stop'
+Restart-Service -Name DadJoke -Force
+`)
+	if err != nil {
+		t.Fatalf("restart after drift interval: %v\n%s", err, ps)
 	}
 	waitServiceState(t, "Running", 60*time.Second)
-	t.Cleanup(func() {
-		_, _ = powershell(t, `
-$ErrorActionPreference='SilentlyContinue'
-Remove-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\DadJoke' -Name Environment -Force
-`)
-	})
 }
 
 func stripAppLockerExeNoRestart(t *testing.T) {

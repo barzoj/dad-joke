@@ -290,7 +290,7 @@ Install outcome lines include `machine_id=…` and `token=…` / `token=(set fro
 ### What install changes on the machine
 
 - Copies the binary to `C:\Program Files\DadJoke\dad-joke.exe`
-- Writes `C:\ProgramData\DadJoke\config.json` (`machine_id`, `token`, optional `backend_url` / `heartbeat_interval_seconds` / `sample_interval_seconds`, release poll settings)
+- Writes `C:\ProgramData\DadJoke\config.json` (`machine_id`, `token`, optional `backend_url` / `heartbeat_interval_seconds` / `sample_interval_seconds`, release poll settings; optional `policy_drift_interval_seconds` for a non-default drift compare period — not an install flag)
 - Creates `C:\ProgramData\DadJoke\facts\` durable upload queue (`SYSTEM` + `Administrators` only)
 - Registers Windows service **`DadJoke`** (LocalSystem, delayed auto-start, SCM restart recovery)
 - Adds outbound firewall rule **`DadJoke`** for the installed binary
