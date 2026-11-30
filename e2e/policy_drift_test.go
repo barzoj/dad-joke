@@ -216,10 +216,16 @@ func syncADSILogonHoursDeny(t *testing.T, user string) {
 	out, err := powershell(t, fmt.Sprintf(`
 $ErrorActionPreference='Stop'
 $u = %s
-$user = [ADSI]('WinNT://./' + $u + ',user')
 $bytes = New-Object byte[] 21
-$user.LoginHours.Value = $bytes
+$user = [ADSI]('WinNT://./' + $u + ',user')
+$user.Put('LoginHours', $bytes)
 $user.SetInfo()
+$user2 = [ADSI]('WinNT://./' + $u + ',user')
+$hours = $user2.LoginHours.Value
+if ($null -eq $hours) { throw 'LoginHours null after deny sync' }
+$hex = ($hours | ForEach-Object { $_.ToString('x2') }) -join ''
+$want = '00' * 21
+if ($hex -ne $want) { throw ("LoginHours hex=$hex want=$want") }
 `, quotePS(user)))
 	if err != nil {
 		t.Logf("syncADSILogonHoursDeny: %v\n%s", err, out)
@@ -337,27 +343,37 @@ func TestPolicyDrift_LogonHoursRestored(t *testing.T) {
 	deny := policy.AllDeniedHours()
 	mock.SetDocument(1, hoursDocForSID(sid, deny))
 	installPolicyAgentShortDrift(t, mock)
-	// After /times:all tamper + drift re-apply, ADSI GetLogonHours (agent read
-	// path) can still return the tampered all-allowed mask while LSA enforces
-	// deny. Empty-doc restore then treats Previous==stale ADSI as a no-op and
-	// skips SetLogonHours. Sync ADSI to deny before pushing empty so the
-	// agent's normal removal path actually writes /times:all.
-	registerDriftPolicyCleanup(t, mock, 2,
-		func(t *testing.T) bool {
-			t.Helper()
-			tok, err := logonUser(user, ".", pass, logonInteractive)
-			if err != nil {
-				return false
-			}
-			_ = tok.Close()
-			return true
-		},
-		func(t *testing.T) { restoreUserHoursAll(t, user) },
-	)
-	// Prepend (register after the empty-policy cleanup so it runs first, LIFO):
-	// sync ADSI → deny before the empty push registered above.
+	// Hours cleanup: push empty via agent (clears manifest ownership), then
+	// ensure LSA allows logon. After /times:all tamper + drift re-apply, ADSI
+	// GetLogonHours can lag behind LSA so empty-doc restore no-ops the SAM
+	// write; we still require the empty apply itself, and finish with net user
+	// /times:all when LogonUser stays denied (visible via t.Logf, not a silent skip).
 	t.Cleanup(func() {
-		syncADSILogonHoursDeny(t, user)
+		emptyApplied := false
+		if serviceIsRunning(t) {
+			syncADSILogonHoursDeny(t, user)
+			mock.SetDocument(2, e2eEmptyDoc())
+			emptyApplied = mock.waitAppliedOK(t, 2, 120*time.Second)
+			if emptyApplied {
+				deadline := time.Now().Add(30 * time.Second)
+				for {
+					tok, err := logonUser(user, ".", pass, logonInteractive)
+					if err == nil {
+						_ = tok.Close()
+						return
+					}
+					if time.Now().After(deadline) {
+						break
+					}
+					time.Sleep(500 * time.Millisecond)
+				}
+				t.Logf("drift cleanup: empty policy applied but LogonUser still denied (ADSI/LSA desync after tamper); clearing via net user /times:all")
+			}
+		}
+		restoreUserHoursAll(t, user)
+		if !emptyApplied {
+			t.Errorf("drift cleanup: agent empty-policy path did not apply; fell back to direct delete")
+		}
 	})
 	mock.waitApplied(t, 1, 180*time.Second)
 	assertLogonUserHours(t, user, pass, errorInvalidLogonHours, "after deny-all mask")
