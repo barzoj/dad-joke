@@ -4,6 +4,7 @@ package e2e_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -13,6 +14,73 @@ import (
 )
 
 const driftE2EIntervalSec = 5
+
+// waitAppliedOK is a non-fatal wait for cleanup paths (must not t.Fatal in Cleanup).
+func (m *mockPolicyAPI) waitAppliedOK(t *testing.T, want int32, timeout time.Duration) bool {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		m.mu.Lock()
+		beats := append([]policyHit(nil), m.beats...)
+		m.mu.Unlock()
+		for i := len(beats) - 1; i >= 0; i-- {
+			if beats[i].Applied == want {
+				return true
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Logf("waitAppliedOK: timed out waiting for applied_policy_version=%d", want)
+			return false
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func serviceIsRunning(t *testing.T) bool {
+	t.Helper()
+	st, err := powershell(t, fmt.Sprintf(`(Get-Service -Name '%s' -ErrorAction SilentlyContinue).Status`, serviceName))
+	return err == nil && strings.EqualFold(strings.TrimSpace(st), "Running")
+}
+
+// registerDriftPolicyCleanup must be called after installPolicyAgent* so it runs
+// before uninstall (LIFO). It pushes an empty PolicyDocument through the mock
+// while the agent is still running, waits for apply, and asserts live state is
+// clean. If the agent path fails, fallbackDelete runs and the test gets t.Errorf
+// so the gap is visible (Cleanup always).
+func registerDriftPolicyCleanup(
+	t *testing.T,
+	mock *mockPolicyAPI,
+	emptyVersion int32,
+	assertGone func(t *testing.T) bool,
+	fallbackDelete func(t *testing.T),
+) {
+	t.Helper()
+	t.Cleanup(func() {
+		cleared := false
+		if serviceIsRunning(t) {
+			mock.SetDocument(emptyVersion, e2eEmptyDoc())
+			if mock.waitAppliedOK(t, emptyVersion, 120*time.Second) {
+				// Apply reports before some OS surfaces settle (AppLocker XML, SAM hours).
+				deadline := time.Now().Add(90 * time.Second)
+				for {
+					if assertGone(t) {
+						cleared = true
+						break
+					}
+					if time.Now().After(deadline) {
+						break
+					}
+					time.Sleep(500 * time.Millisecond)
+				}
+			}
+		}
+		if cleared {
+			return
+		}
+		fallbackDelete(t)
+		t.Errorf("drift cleanup: agent empty-policy path did not clear; fell back to direct delete")
+	})
+}
 
 func (m *mockPolicyAPI) countFactKind(kind string) int {
 	m.mu.Lock()
@@ -114,6 +182,30 @@ try {
 	}
 }
 
+func machineMarkerGone(t *testing.T) bool {
+	t.Helper()
+	ok, _ := regDWORD(t, `HKLM:\Software\Policies\DadJokeE2E`, e2eMachineValue)
+	return !ok
+}
+
+func deleteMachineMarkerDirect(t *testing.T) {
+	t.Helper()
+	_, _ = powershell(t, `
+$ErrorActionPreference='SilentlyContinue'
+Remove-ItemProperty -LiteralPath 'HKLM:\Software\Policies\DadJokeE2E' -Name 'Marker' -Force
+Remove-Item -LiteralPath 'HKLM:\Software\Policies\DadJokeE2E' -Recurse -Force
+`)
+}
+
+func appLockerDenyGone(t *testing.T) bool {
+	t.Helper()
+	xml, err := powershell(t, `try { (Get-AppLockerPolicy -Local).ToXml() } catch { '' }`)
+	if err != nil {
+		return false
+	}
+	return !strings.Contains(strings.ToLower(xml), strings.ToLower(alDenyGUID))
+}
+
 func TestPolicyDrift_MachineDWORDRestored(t *testing.T) {
 	backupLocalGPO(t)
 	mock := startMockPolicyAPI(t)
@@ -121,6 +213,7 @@ func TestPolicyDrift_MachineDWORDRestored(t *testing.T) {
 	doc["machine"] = []any{e2eDWORD(e2eMachineKey, e2eMachineValue, 1)}
 	mock.SetDocument(1, doc)
 	installPolicyAgentShortDrift(t, mock)
+	registerDriftPolicyCleanup(t, mock, 2, machineMarkerGone, deleteMachineMarkerDirect)
 	mock.waitApplied(t, 1, 120*time.Second)
 	waitRegDWORD(t, `HKLM:\Software\Policies\DadJokeE2E`, e2eMachineValue, 1, 120*time.Second)
 
@@ -149,6 +242,7 @@ func TestPolicyDrift_NoOpIntervalsNoFact(t *testing.T) {
 	doc["machine"] = []any{e2eDWORD(e2eMachineKey, e2eMachineValue, 1)}
 	mock.SetDocument(1, doc)
 	installPolicyAgentShortDrift(t, mock)
+	registerDriftPolicyCleanup(t, mock, 2, machineMarkerGone, deleteMachineMarkerDirect)
 	mock.waitApplied(t, 1, 120*time.Second)
 	waitRegDWORD(t, `HKLM:\Software\Policies\DadJokeE2E`, e2eMachineValue, 1, 120*time.Second)
 
@@ -182,6 +276,10 @@ func TestPolicyDrift_AppLockerRuleRestored(t *testing.T) {
 	})
 	mock.SetDocument(1, doc)
 	installPolicyAgentShortDrift(t, mock)
+	registerDriftPolicyCleanup(t, mock, 2, appLockerDenyGone, func(t *testing.T) {
+		t.Helper()
+		clearAppLockerE2E(t)
+	})
 	mock.waitApplied(t, 1, 180*time.Second)
 	assertUserDeniedByAppLocker(t, user, pass, sid, probe, alDenyGUID)
 
@@ -212,12 +310,26 @@ func TestPolicyDrift_LogonHoursRestored(t *testing.T) {
 	backupLocalGPO(t)
 	user, pass := createStandardUser(t, "djdrh_")
 	sid := userSID(t, user)
+	// Late safety net after agent empty-policy cleanup (registered below after install).
 	t.Cleanup(func() { restoreUserHoursAll(t, user) })
 
 	mock := startMockPolicyAPI(t)
 	deny := policy.AllDeniedHours()
 	mock.SetDocument(1, hoursDocForSID(sid, deny))
 	installPolicyAgentShortDrift(t, mock)
+	registerDriftPolicyCleanup(t, mock, 2,
+		func(t *testing.T) bool {
+			t.Helper()
+			// Empty extras restores captured previous (/times:all) → LogonUser must succeed.
+			tok, err := logonUser(user, ".", pass, logonInteractive)
+			if err != nil {
+				return false
+			}
+			_ = tok.Close()
+			return true
+		},
+		func(t *testing.T) { restoreUserHoursAll(t, user) },
+	)
 	mock.waitApplied(t, 1, 180*time.Second)
 	assertLogonUserHours(t, user, pass, errorInvalidLogonHours, "after deny-all mask")
 

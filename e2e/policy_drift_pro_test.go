@@ -34,6 +34,7 @@ func TestPolicyDriftPro_LoggedOnHKURestoredStillLoggedOn(t *testing.T) {
 		_ = os.RemoveAll(filepath.Join(`C:\Windows\System32\GroupPolicyUsers`, sid))
 	})
 
+	hkuPath := `Registry::HKEY_USERS\` + sid + `\Software\Microsoft\Windows\CurrentVersion\Policies\System`
 	mock := startMockPolicyAPI(t)
 	doc := e2eEmptyDoc()
 	doc["users"] = map[string]any{
@@ -43,8 +44,30 @@ func TestPolicyDriftPro_LoggedOnHKURestoredStillLoggedOn(t *testing.T) {
 	}
 	mock.SetDocument(1, doc)
 	installPolicyAgentShortDrift(t, mock)
+	// Before uninstall: empty policy via agent so live HKU DisableTaskMgr is removed
+	// (uninstall alone does not roll back applied settings).
+	registerDriftPolicyCleanup(t, mock, 2,
+		func(t *testing.T) bool {
+			t.Helper()
+			ok, _ := regDWORD(t, hkuPath, "DisableTaskMgr")
+			if ok {
+				return false
+			}
+			// If we created Policies\System solely for DisableTaskMgr, drop the empty key.
+			removeEmptyHKUPoliciesSystemKey(t, sid)
+			ok, _ = regDWORD(t, hkuPath, "DisableTaskMgr")
+			return !ok
+		},
+		func(t *testing.T) {
+			t.Helper()
+			_, _ = powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='SilentlyContinue'
+Remove-ItemProperty -LiteralPath %s -Name 'DisableTaskMgr' -Force
+`, quotePS(hkuPath)))
+			removeEmptyHKUPoliciesSystemKey(t, sid)
+		},
+	)
 	mock.waitApplied(t, 1, 120*time.Second)
-	hkuPath := `Registry::HKEY_USERS\` + sid + `\Software\Microsoft\Windows\CurrentVersion\Policies\System`
 	waitRegDWORD(t, hkuPath, "DisableTaskMgr", 1, 120*time.Second)
 
 	driftBefore := mock.countFactKind("policy.drift")
@@ -69,4 +92,22 @@ Remove-ItemProperty -LiteralPath %s -Name 'DisableTaskMgr' -Force
 		t.Fatalf("console user %q no longer Active after registry drift restore (session=%d state=%q); drift must not log off", user, id, state)
 	}
 	t.Logf("Pro HKU drift restored; user %s still Active; policy.drift=%d", user, mock.countFactKind("policy.drift"))
+}
+
+// removeEmptyHKUPoliciesSystemKey deletes Policies\System under the user hive
+// when it has no remaining values (we created it for DisableTaskMgr only).
+// PowerShell 5.1 compatible (no .GetOwner() on CimInstance).
+func removeEmptyHKUPoliciesSystemKey(t *testing.T, sid string) {
+	t.Helper()
+	_, _ = powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='SilentlyContinue'
+$p = %s
+if (-not (Test-Path -LiteralPath $p)) { return }
+$item = Get-Item -LiteralPath $p
+if ($null -eq $item) { return }
+$names = @($item.GetValueNames())
+if ($names.Count -eq 0) {
+  Remove-Item -LiteralPath $p -Force
+}
+`, quotePS(`Registry::HKEY_USERS\`+sid+`\Software\Microsoft\Windows\CurrentVersion\Policies\System`)))
 }
