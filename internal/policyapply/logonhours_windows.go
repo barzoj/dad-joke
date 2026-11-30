@@ -38,7 +38,7 @@ func (osHost) GetLogonHours(sid string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var buf uintptr
+	var buf unsafe.Pointer
 	r0, _, _ := procNetUserGetInfo.Call(
 		0, // local
 		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(name))),
@@ -48,8 +48,8 @@ func (osHost) GetLogonHours(sid string) ([]byte, error) {
 	if r0 != 0 {
 		return nil, fmt.Errorf("NetUserGetInfo(%s): %w", name, windows.Errno(r0))
 	}
-	defer procNetApiBufferFree.Call(buf)
-	info := (*userInfo1020)(unsafe.Pointer(buf))
+	defer procNetApiBufferFree.Call(uintptr(buf))
+	info := (*userInfo1020)(buf)
 	if info.LogonHours == nil {
 		return policy.AllAllowedHours(), nil
 	}
