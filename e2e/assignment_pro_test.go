@@ -110,7 +110,7 @@ func TestAssignmentPro_AppLockerBlockThenOpen(t *testing.T) {
 	// Gate: CONSOLE_USER must be set when Pro is on (same as sibling suites).
 	// Probe identity is a throwaway standard user so CPWL works from elevated
 	// admin without SeTcbPrivilege (WTSQueryUserToken).
-	_ = requireActiveConsoleUser(t)
+	_, _, _ = requireActiveConsoleUser(t)
 	backupLocalGPO(t)
 	backupAppLocker(t)
 
