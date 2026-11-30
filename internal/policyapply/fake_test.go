@@ -27,6 +27,19 @@ type fakeHost struct {
 	machineRef  int
 	userRef     []string
 	failRefresh string
+
+	// appIDAlreadyRunning models a Running AppIDSvc. EnsureAppIDRunning must
+	// start only when false; Set/Flush never restart (no Host restart API).
+	appIDAlreadyRunning bool
+	appIDEnsures        int
+	appIDStarts         int
+	appIDErr            error
+	appLockerXML        string
+	appLockerSets       []string
+	appLockerErr        error
+	appLockerGetErr     error
+	flushCount          int
+	flushErr            error
 }
 
 func newFakeHost() *fakeHost {
@@ -108,6 +121,49 @@ func (h *fakeHost) RefreshUser(_ context.Context, sid string) error {
 		return fmt.Errorf("refresh user failed")
 	}
 	return nil
+}
+
+func (h *fakeHost) EnsureAppIDRunning(context.Context) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.appIDEnsures++
+	if h.appIDErr != nil {
+		return h.appIDErr
+	}
+	if !h.appIDAlreadyRunning {
+		h.appIDStarts++
+		h.appIDAlreadyRunning = true
+	}
+	return nil
+}
+
+func (h *fakeHost) GetAppLockerPolicyXML(context.Context) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.appLockerGetErr != nil {
+		return "", h.appLockerGetErr
+	}
+	return h.appLockerXML, nil
+}
+
+func (h *fakeHost) SetAppLockerPolicyXML(_ context.Context, xml string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.appLockerErr != nil {
+		return h.appLockerErr
+	}
+	// Set must not start/restart AppIDSvc; EnsureAppIDRunning owns that.
+	h.appLockerSets = append(h.appLockerSets, xml)
+	h.appLockerXML = xml
+	return nil
+}
+
+func (h *fakeHost) FlushAppLockerCache(context.Context) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	// Flush must not start/restart AppIDSvc (issue #62).
+	h.flushCount++
+	return h.flushErr
 }
 
 type fakeAPI struct {

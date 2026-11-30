@@ -43,6 +43,16 @@ func (l *Loop) applyDocument(ctx context.Context, version int32, doc policy.Docu
 		}
 	}
 
+	exePol, err := ExtractExePolicy(doc.Machine)
+	if err != nil {
+		return []elementError{{Element: "applocker", Err: err}}
+	}
+	if err := ValidateExePolicy(exePol); err != nil {
+		return []elementError{{Element: "applocker", Err: err}}
+	}
+	prevExe := ExtractExePolicyFromOwned(man.machineOwned())
+	needAppLocker := !EmptyExePolicy(exePol) || OwnedSrpV2(man.machineOwned()) || !EmptyExePolicy(prevExe)
+
 	var errs []elementError
 	machineEntries, err := instructions(doc.Machine)
 	if err != nil {
@@ -63,12 +73,49 @@ func (l *Loop) applyDocument(ctx context.Context, version int32, doc policy.Docu
 		}
 	}
 
+	if needAppLocker && len(errs) == 0 {
+		if err := l.applyAppLockerExe(ctx, exePol, prevExe); err != nil {
+			errs = append(errs, elementError{Element: "applocker", Err: err})
+		}
+	}
+
 	if len(errs) > 0 {
 		return errs
 	}
 	man.AppliedVersion = version
 	if err := saveManifest(l.host(), l.paths().ManifestPath(), man); err != nil {
 		return []elementError{{Element: "manifest", Err: err}}
+	}
+	return nil
+}
+
+func (l *Loop) applyAppLockerExe(ctx context.Context, desired, previous ExePolicy) error {
+	h := l.host()
+	if err := h.EnsureAppIDRunning(ctx); err != nil {
+		return err
+	}
+	existing, err := h.GetAppLockerPolicyXML(ctx)
+	if err != nil {
+		if !EmptyExePolicy(previous) {
+			return fmt.Errorf("Get-AppLockerPolicy: %w", err)
+		}
+		// Empty local policy is fine on a clean machine.
+		existing = ""
+	}
+	xmlDoc, err := MergeAppLockerExeXML(existing, desired, OurExeRuleIDs(previous))
+	if err != nil {
+		return err
+	}
+	if err := h.SetAppLockerPolicyXML(ctx, xmlDoc); err != nil {
+		return err
+	}
+	if EmptyExePolicy(desired) {
+		// Teardown must flush AppIDSvc effective cache; clearing local store alone
+		// leaves denies in force (issue #62 / T-24). Flush is gpupdate /force plus
+		// policy conversion — not a Restart-Service of AppIDSvc (forbidden).
+		if err := h.FlushAppLockerCache(ctx); err != nil {
+			return fmt.Errorf("deny-flush: %w", err)
+		}
 	}
 	return nil
 }

@@ -75,6 +75,166 @@ func (osHost) RefreshMachine(ctx context.Context) error {
 	return runGPUpdate(ctx, []string{"/target:computer", "/force"})
 }
 
+func (osHost) EnsureAppIDRunning(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	// AppIDSvc is a protected process on modern Windows: Services.msc / Set-Service
+	// cannot set StartupType=Automatic. Microsoft docs require sc.exe config.
+	script := `
+$ErrorActionPreference='Stop'
+$cfg = & sc.exe config AppIDSvc start= auto 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) { throw "sc config AppIDSvc start=auto failed: $cfg" }
+$s = Get-Service -Name 'AppIDSvc' -ErrorAction Stop
+if ($s.Status -ne 'Running') {
+  Start-Service -Name 'AppIDSvc'
+}
+$s = Get-Service -Name 'AppIDSvc'
+if ($s.Status -ne 'Running') { throw "AppIDSvc status=$($s.Status)" }
+# Ensure EXE/DLL AppLocker channel can record 8001/8002/8004 (diagnosis + enforce path).
+& wevtutil.exe sl 'Microsoft-Windows-AppLocker/EXE and DLL' /e:true 2>&1 | Out-Null
+# PolicyConverter is Disabled by default; enable so Set-AppLockerPolicy can notify appid.sys.
+& schtasks.exe /Change /TN '\Microsoft\Windows\AppID\PolicyConverter' /ENABLE 2>&1 | Out-Null
+`
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script) // #nosec G204
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("AppIDSvc: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (osHost) GetAppLockerPolicyXML(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	script := `
+$ErrorActionPreference='Stop'
+$p = Get-AppLockerPolicy -Local -ErrorAction Stop
+$p.ToXml()
+`
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script) // #nosec G204
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("Get-AppLockerPolicy: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func (osHost) SetAppLockerPolicyXML(ctx context.Context, xml string) error {
+	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	dir := os.TempDir()
+	f, err := os.CreateTemp(dir, "dadjoke-applocker-*.xml")
+	if err != nil {
+		return err
+	}
+	path := f.Name()
+	defer func() { _ = os.Remove(path) }()
+	if _, err := f.WriteString(xml); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	// UTF-16 LE (Unicode) matches how secpol/AppLocker MMC writes policy XML.
+	// Set-AppLockerPolicy updates the user-mode store (Get/Test-AppLockerPolicy).
+	// Kernel enforcement needs AppIdPolicyConverter to push binary policy into
+	// appid.sys (event 8001). The \Microsoft\Windows\AppID\PolicyConverter task
+	// is Disabled by default on Server images — enable + run the converter.
+	// Do not Restart-Service AppIDSvc: restart is not an apply mechanism and can
+	// leave the kernel enforcing a prior binary policy while Local/Effective
+	// already show the new rules (issue #62). EnsureAppIDRunning starts a
+	// stopped service before this path; a Running service stays Running.
+	script := fmt.Sprintf(`
+$ErrorActionPreference='Stop'
+$utf8Path = %s
+$unicodePath = Join-Path $env:TEMP ('dadjoke-applocker-u-' + [guid]::NewGuid().ToString() + '.xml')
+$raw = Get-Content -LiteralPath $utf8Path -Raw -Encoding UTF8
+Set-Content -LiteralPath $unicodePath -Value $raw -Encoding Unicode
+try {
+  & wevtutil.exe sl 'Microsoft-Windows-AppLocker/EXE and DLL' /e:true 2>&1 | Out-Null
+  Set-AppLockerPolicy -XmlPolicy $unicodePath
+  $pol = Get-AppLockerPolicy -Local
+  Set-AppLockerPolicy -PolicyObject $pol
+  Invoke-DadJokeAppIDPolicyConvert
+  $evDeadline = (Get-Date).AddSeconds(10)
+  do {
+    $ev = Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-AppLocker/EXE and DLL'; Id=8001; StartTime=(Get-Date).AddMinutes(-2)} -MaxEvents 1 -ErrorAction SilentlyContinue
+    if ($ev) { break }
+    Start-Sleep -Milliseconds 500
+  } while ((Get-Date) -lt $evDeadline)
+} finally {
+  Remove-Item -LiteralPath $unicodePath -Force -ErrorAction SilentlyContinue
+}
+`, powershellQuote(path))
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", appIDPolicyConvertFn+script) // #nosec G204
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("Set-AppLockerPolicy: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// appIDPolicyConvertFn is prepended to Set/Flush scripts. Converts XML AppLocker
+// policy into the binary form appid.sys enforces. Prefer the SYSTEM scheduled
+// task: direct AppIdPolicyConverter.exe returns ERROR_ACCESS_DENIED (5) for
+// non-SYSTEM callers (hosted E2E clear ran as the runner admin).
+const appIDPolicyConvertFn = `
+function Invoke-DadJokeAppIDPolicyConvert {
+  $ErrorActionPreference='Stop'
+  $convTask = '\Microsoft\Windows\AppID\PolicyConverter'
+  $chg = & schtasks.exe /Change /TN $convTask /ENABLE 2>&1 | Out-String
+  $run = & schtasks.exe /Run /TN $convTask 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) {
+    $convExe = Join-Path $env:WINDIR 'System32\AppIdPolicyConverter.exe'
+    if (-not (Test-Path -LiteralPath $convExe)) {
+      throw "PolicyConverter schtasks failed exit=$LASTEXITCODE enable=$chg run=$run; converter exe missing"
+    }
+    $p = Start-Process -FilePath $convExe -Wait -PassThru -WindowStyle Hidden
+    if ($null -ne $p.ExitCode -and $p.ExitCode -ne 0) {
+      throw "PolicyConverter schtasks failed; AppIdPolicyConverter.exe exit=$($p.ExitCode) enable=$chg run=$run"
+    }
+    return
+  }
+  $deadline = (Get-Date).AddSeconds(30)
+  do {
+    Start-Sleep -Milliseconds 400
+    $st = (& schtasks.exe /Query /TN $convTask /FO LIST /V 2>&1 | Out-String)
+    if ($st -match 'Status:\s+Ready' -or $st -match 'Status:\s+Disabled') { break }
+  } while ((Get-Date) -lt $deadline)
+}
+`
+
+func (osHost) FlushAppLockerCache(ctx context.Context) error {
+	// Clearing local policy alone leaves AppIDSvc's effective cache; gpupdate
+	// /force was measured to actually clear enforcement (T-24 / issue #62).
+	// Also re-run policy conversion so appid.sys drops the prior binary deny.
+	// Do not Restart-Service AppIDSvc on flush (issue #62): restart is forbidden.
+	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	if err := runGPUpdate(ctx, []string{"/force"}); err != nil {
+		return err
+	}
+	script := appIDPolicyConvertFn + `
+$ErrorActionPreference='Stop'
+Invoke-DadJokeAppIDPolicyConvert
+`
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script) // #nosec G204
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("AppLocker flush convert: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func powershellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
 func (h osHost) RefreshUser(ctx context.Context, sid string) error {
 	if sid == "" {
 		return nil

@@ -34,3 +34,19 @@ func (osHost) RefreshMachine(context.Context) error {
 func (osHost) RefreshUser(context.Context, string) error {
 	return fmt.Errorf("policyapply: user policy refresh is not available on this OS")
 }
+
+func (osHost) EnsureAppIDRunning(context.Context) error {
+	return fmt.Errorf("policyapply: AppIDSvc is not available on this OS")
+}
+
+func (osHost) GetAppLockerPolicyXML(context.Context) (string, error) {
+	return "", fmt.Errorf("policyapply: AppLocker is not available on this OS")
+}
+
+func (osHost) SetAppLockerPolicyXML(context.Context, string) error {
+	return fmt.Errorf("policyapply: AppLocker is not available on this OS")
+}
+
+func (osHost) FlushAppLockerCache(context.Context) error {
+	return fmt.Errorf("policyapply: AppLocker flush is not available on this OS")
+}

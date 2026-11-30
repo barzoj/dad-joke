@@ -138,9 +138,29 @@ func TestT23_ForegroundSampler(t *testing.T) {
 	restoreNotepadForeground(t, notePID, "idle-check")
 	sendSyntheticInput(t)
 	mock.clearHits()
-	after := waitForFgSample(t, mock, func(f fgFact) bool {
-		return strings.EqualFold(f.Exe, "notepad.exe") && f.PID == notePID && f.IdleS < 15
-	}, 45*time.Second)
+	// Hosted runners sometimes miss a single SendInput; re-nudge while waiting.
+	afterDeadline := time.Now().Add(45 * time.Second)
+	var after fgFact
+	foundAfter := false
+	for time.Now().Before(afterDeadline) {
+		for _, f := range collectFgFacts(mock) {
+			if strings.EqualFold(f.Exe, "notepad.exe") && f.PID == notePID && f.IdleS < 15 {
+				after = f
+				foundAfter = true
+				break
+			}
+		}
+		if foundAfter {
+			break
+		}
+		restoreNotepadForeground(t, notePID, "idle-check")
+		sendSyntheticInput(t)
+		time.Sleep(time.Second)
+	}
+	if !foundAfter {
+		facts := collectFgFacts(mock)
+		t.Fatalf("timed out waiting for fg.sample after input; hits=%d fg=%d facts=%+v", len(mock.Hits()), len(facts), facts)
+	}
 	if after.IdleS >= idleSample.IdleS {
 		t.Fatalf("idle_s after input=%d; before=%d (want decrease)", after.IdleS, idleSample.IdleS)
 	}
