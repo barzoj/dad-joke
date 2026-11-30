@@ -50,3 +50,23 @@ func (osHost) SetAppLockerPolicyXML(context.Context, string) error {
 func (osHost) FlushAppLockerCache(context.Context) error {
 	return fmt.Errorf("policyapply: AppLocker flush is not available on this OS")
 }
+
+func (osHost) GetLogonHours(string) ([]byte, error) {
+	return nil, fmt.Errorf("policyapply: logon hours are not available on this OS")
+}
+
+func (osHost) SetLogonHours(string, []byte) error {
+	return fmt.Errorf("policyapply: logon hours are not available on this OS")
+}
+
+func (osHost) EnumerateSessions(context.Context) ([]HostSession, error) {
+	return nil, fmt.Errorf("policyapply: WTS sessions are not available on this OS")
+}
+
+func (osHost) LogoffSession(context.Context, uint32) error {
+	return fmt.Errorf("policyapply: WTSLogoffSession is not available on this OS")
+}
+
+func (osHost) CurrentProcessSID() (string, error) {
+	return "", fmt.Errorf("policyapply: process SID is not available on this OS")
+}

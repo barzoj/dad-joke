@@ -11,11 +11,19 @@ import (
 
 // Manifest records which Registry.pol instructions we own and the foreign
 // values we replaced, so removal from the document rolls back only ours.
+// LogonHours records per-SID SAM masks we own and the previous mask to restore.
 type Manifest struct {
-	Schema         int                    `json:"schema"`
-	AppliedVersion int32                  `json:"applied_version"`
-	Machine        []ownedJSON            `json:"machine"`
-	Users          map[string][]ownedJSON `json:"users"`
+	Schema         int                         `json:"schema"`
+	AppliedVersion int32                       `json:"applied_version"`
+	Machine        []ownedJSON                 `json:"machine"`
+	Users          map[string][]ownedJSON      `json:"users"`
+	LogonHours     map[string]logonHoursOwned  `json:"logon_hours,omitempty"`
+}
+
+// logonHoursOwned is one SID's owned SAM mask plus the captured previous mask.
+type logonHoursOwned struct {
+	Hours    []byte `json:"hours"`
+	Previous []byte `json:"previous,omitempty"`
 }
 
 type ownedJSON struct {
@@ -28,8 +36,9 @@ type ownedJSON struct {
 
 func emptyManifest() Manifest {
 	return Manifest{
-		Schema: manifestSchema,
-		Users:  map[string][]ownedJSON{},
+		Schema:     manifestSchema,
+		Users:      map[string][]ownedJSON{},
+		LogonHours: map[string]logonHoursOwned{},
 	}
 }
 
@@ -54,6 +63,23 @@ func (m *Manifest) setUser(sid string, owned []gpreg.Owned) {
 		return
 	}
 	m.Users[sid] = toOwnedJSON(owned)
+}
+
+func (m *Manifest) setLogonHours(sid string, owned logonHoursOwned) {
+	if m.LogonHours == nil {
+		m.LogonHours = map[string]logonHoursOwned{}
+	}
+	m.LogonHours[sid] = logonHoursOwned{
+		Hours:    append([]byte(nil), owned.Hours...),
+		Previous: append([]byte(nil), owned.Previous...),
+	}
+}
+
+func (m *Manifest) clearLogonHours(sid string) {
+	if m.LogonHours == nil {
+		return
+	}
+	delete(m.LogonHours, sid)
 }
 
 func toOwnedJSON(in []gpreg.Owned) []ownedJSON {
@@ -117,6 +143,9 @@ func loadManifest(h Host, path string) (Manifest, error) {
 	if m.Users == nil {
 		m.Users = map[string][]ownedJSON{}
 	}
+	if m.LogonHours == nil {
+		m.LogonHours = map[string]logonHoursOwned{}
+	}
 	if m.Schema == 0 {
 		m.Schema = manifestSchema
 	}
@@ -127,6 +156,9 @@ func saveManifest(h Host, path string, m Manifest) error {
 	m.Schema = manifestSchema
 	if m.Users == nil {
 		m.Users = map[string][]ownedJSON{}
+	}
+	if m.LogonHours == nil {
+		m.LogonHours = map[string]logonHoursOwned{}
 	}
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {

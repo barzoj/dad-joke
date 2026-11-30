@@ -97,6 +97,7 @@ type Loop struct {
 	mu      sync.Mutex
 	desired atomic.Int32
 	wake    chan struct{}
+	logoffs *logoffOnce
 }
 
 // New returns a production policy apply loop sharing the facts queue and
@@ -137,6 +138,8 @@ func (l *Loop) Run(ctx context.Context) error {
 	l.init()
 	l.loadApplied()
 	l.safeReconcile(ctx)
+	ticker := time.NewTicker(logonHoursEnforceInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -144,6 +147,8 @@ func (l *Loop) Run(ctx context.Context) error {
 			return ctx.Err()
 		case <-l.wake:
 			l.safeReconcile(ctx)
+		case <-ticker.C:
+			l.safeEnforceLogonHours(ctx)
 		}
 	}
 }
@@ -287,6 +292,49 @@ func (l *Loop) emitResult(cfg config.Config, version int32, ok bool, errMsg stri
 	if l.Queue == nil {
 		return
 	}
+	data := agentapi.FactData{
+		Version: &version,
+		Ok:      &ok,
+	}
+	if !ok && errMsg != "" {
+		title := truncateRunes(errMsg, 256)
+		data.Title = &title
+	}
+	l.enqueueFact(cfg, agentapi.FactItem{
+		Ts:     l.now().UTC(),
+		Kind:   agentapi.PolicyResult,
+		Plugin: pluginName,
+		DurS:   0,
+		Data:   data,
+	})
+}
+
+func (l *Loop) emitLogoffFact(userSID string, sessionID uint32) {
+	cfg, err := l.loadConfig()
+	if err != nil {
+		l.logf("policyapply: skip logoff fact (config): %v", err)
+		return
+	}
+	title := truncateRunes(fmt.Sprintf("logon_hours logoff %s session %d", userSID, sessionID), 256)
+	ok := true
+	sess := fmt.Sprintf("%d", sessionID)
+	l.enqueueFact(cfg, agentapi.FactItem{
+		Ts:     l.now().UTC(),
+		Kind:   agentapi.PolicyResult,
+		Plugin: pluginName,
+		DurS:   0,
+		Data: agentapi.FactData{
+			Ok:        &ok,
+			Title:     &title,
+			SessionId: &sess,
+		},
+	})
+}
+
+func (l *Loop) enqueueFact(cfg config.Config, item agentapi.FactItem) {
+	if l.Queue == nil {
+		return
+	}
 	zone := "UTC"
 	var offset int32
 	if l.Zone != nil {
@@ -299,24 +347,10 @@ func (l *Loop) emitResult(cfg config.Config, version int32, ok bool, errMsg stri
 		l.logf("policyapply: skip fact (machine_id): %v", err)
 		return
 	}
-	now := l.now().UTC()
-	data := agentapi.FactData{
-		Version: &version,
-		Ok:      &ok,
-	}
-	if !ok && errMsg != "" {
-		title := errMsg
-		if utf8.RuneCountInString(title) > 256 {
-			title = string([]rune(title)[:256])
-		}
-		data.Title = &title
-	}
-	item := agentapi.FactItem{
-		Ts:     now,
-		Kind:   agentapi.PolicyResult,
-		Plugin: pluginName,
-		DurS:   0,
-		Data:   data,
+	now := item.Ts
+	if now.IsZero() {
+		now = l.now().UTC()
+		item.Ts = now
 	}
 	_, _, err := l.Queue.EnqueueBuild(func(streamID string, seq int64, dropped factsq.Dropped) ([]byte, error) {
 		sid, err := parseUUID(streamID)
@@ -335,8 +369,15 @@ func (l *Loop) emitResult(cfg config.Config, version int32, ok bool, errMsg stri
 		return json.Marshal(body)
 	})
 	if err != nil {
-		l.logf("policyapply: enqueue policy.result failed: %v", err)
+		l.logf("policyapply: enqueue fact failed: %v", err)
 	}
+}
+
+func truncateRunes(s string, max int) string {
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	return string([]rune(s)[:max])
 }
 
 func (l *Loop) now() time.Time {

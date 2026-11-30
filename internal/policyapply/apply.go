@@ -25,7 +25,7 @@ func (l *Loop) applyDocument(ctx context.Context, version int32, doc policy.Docu
 		return []elementError{{Element: "manifest", Err: err}}
 	}
 
-	sids := make([]string, 0, len(doc.Users)+len(man.Users))
+	sids := make([]string, 0, len(doc.Users)+len(man.Users)+len(doc.LogonHours)+len(man.LogonHours))
 	seen := map[string]struct{}{}
 	for sid := range doc.Users {
 		sids = append(sids, sid)
@@ -34,11 +34,24 @@ func (l *Loop) applyDocument(ctx context.Context, version int32, doc policy.Docu
 	for sid := range man.Users {
 		if _, ok := seen[sid]; !ok {
 			sids = append(sids, sid)
+			seen[sid] = struct{}{}
+		}
+	}
+	for _, e := range doc.LogonHours {
+		if _, ok := seen[e.SID]; !ok {
+			sids = append(sids, e.SID)
+			seen[e.SID] = struct{}{}
+		}
+	}
+	for sid := range man.LogonHours {
+		if _, ok := seen[sid]; !ok {
+			sids = append(sids, sid)
+			seen[sid] = struct{}{}
 		}
 	}
 	sort.Strings(sids)
 	for _, sid := range sids {
-		if err := policy.CheckSID(sid, "document.users"); err != nil {
+		if err := policy.CheckSID(sid, "document"); err != nil {
 			return []elementError{{Element: "document", Err: err}}
 		}
 	}
@@ -76,6 +89,13 @@ func (l *Loop) applyDocument(ctx context.Context, version int32, doc policy.Docu
 	if needAppLocker && len(errs) == 0 {
 		if err := l.applyAppLockerExe(ctx, exePol, prevExe); err != nil {
 			errs = append(errs, elementError{Element: "applocker", Err: err})
+		}
+	}
+
+	needHours := len(doc.LogonHours) > 0 || len(man.LogonHours) > 0
+	if needHours && len(errs) == 0 {
+		if hourErrs := l.applyLogonHours(ctx, doc, &man); len(hourErrs) > 0 {
+			errs = append(errs, hourErrs...)
 		}
 	}
 

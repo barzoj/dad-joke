@@ -12,6 +12,7 @@ import (
 	"github.com/barzoj/dad-joke/gen/go/agentapi"
 	"github.com/barzoj/dad-joke/internal/factsq"
 	"github.com/barzoj/dad-joke/internal/gpreg"
+	"github.com/barzoj/dad-joke/internal/policy"
 )
 
 type fakeHost struct {
@@ -40,6 +41,16 @@ type fakeHost struct {
 	appLockerGetErr     error
 	flushCount          int
 	flushErr            error
+
+	logonHours     map[string][]byte
+	logonHoursErr  map[string]error
+	setHoursCalls  []string
+	sessions       []HostSession
+	sessionsErr    error
+	logoffs        []uint32
+	logoffErr      error
+	processSID     string
+	processSIDErr  error
 }
 
 func newFakeHost() *fakeHost {
@@ -164,6 +175,74 @@ func (h *fakeHost) FlushAppLockerCache(context.Context) error {
 	// Flush must not start/restart AppIDSvc (issue #62).
 	h.flushCount++
 	return h.flushErr
+}
+
+func (h *fakeHost) GetLogonHours(sid string) ([]byte, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.logonHoursErr[sid]; err != nil {
+		return nil, err
+	}
+	if h.logonHours == nil {
+		return policy.AllAllowedHours(), nil
+	}
+	b, ok := h.logonHours[sid]
+	if !ok {
+		return policy.AllAllowedHours(), nil
+	}
+	return append([]byte(nil), b...), nil
+}
+
+func (h *fakeHost) SetLogonHours(sid string, hours []byte) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.logonHoursErr[sid]; err != nil {
+		return err
+	}
+	if h.logonHours == nil {
+		h.logonHours = map[string][]byte{}
+	}
+	h.logonHours[sid] = append([]byte(nil), hours...)
+	h.setHoursCalls = append(h.setHoursCalls, sid)
+	return nil
+}
+
+func (h *fakeHost) EnumerateSessions(context.Context) ([]HostSession, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sessionsErr != nil {
+		return nil, h.sessionsErr
+	}
+	out := make([]HostSession, len(h.sessions))
+	copy(out, h.sessions)
+	return out, nil
+}
+
+func (h *fakeHost) LogoffSession(_ context.Context, sessionID uint32) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.logoffErr != nil {
+		return h.logoffErr
+	}
+	h.logoffs = append(h.logoffs, sessionID)
+	// Remove the session so a repeat tick is a no-op.
+	kept := h.sessions[:0]
+	for _, s := range h.sessions {
+		if s.ID != sessionID {
+			kept = append(kept, s)
+		}
+	}
+	h.sessions = kept
+	return nil
+}
+
+func (h *fakeHost) CurrentProcessSID() (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.processSIDErr != nil {
+		return "", h.processSIDErr
+	}
+	return h.processSID, nil
 }
 
 type fakeAPI struct {

@@ -31,3 +31,29 @@ func TestDecodeRejectsInvalid(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+func TestDecodeLogonHours(t *testing.T) {
+	t.Parallel()
+	mask := AllDeniedHours()
+	SetHourBit(mask, 0, 5, true)
+	enc, err := EncodeHoursMask(mask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := emptyDoc()
+	doc["extras"] = map[string]any{
+		"logon_hours": []any{
+			map[string]any{"sid": validUserSID, "hours": enc},
+		},
+	}
+	got, err := Decode(mustJSON(t, doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.LogonHours) != 1 || got.LogonHours[0].SID != validUserSID {
+		t.Fatalf("%+v", got.LogonHours)
+	}
+	if !HoursEqual(got.LogonHours[0].Hours, mask) {
+		t.Fatalf("hours %x want %x", got.LogonHours[0].Hours, mask)
+	}
+}
