@@ -104,8 +104,12 @@ $principal = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLe
 Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Force | Out-Null
 Start-ScheduledTask -TaskName $task
 Start-Sleep -Seconds 2
+# Windows PowerShell 5.1 CimInstance has no GetOwner() method — use Invoke-CimMethod.
 $p = Get-CimInstance Win32_Process -Filter "Name='ping.exe'" |
-  Where-Object { $_.GetOwner().User -ieq $u } | Select-Object -First 1
+  Where-Object {
+    $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwner
+    $owner.User -ieq $u
+  } | Select-Object -First 1
 if (-not $p) { throw 'probe not running in console user session' }
 Write-Output $p.ProcessId
 `, quotePS(task), quotePS(user), quotePS(probe)))
