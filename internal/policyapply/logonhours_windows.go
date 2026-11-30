@@ -28,7 +28,8 @@ func (osHost) GetLogonHours(sid string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// WinNT ADSI LoginHours (21-byte SAM bitfield). SetLogonHours writes ADSI too.
+	// ADSI LoginHours is the same 21-byte SAM bitfield (spike T-24). Removal does
+	// not gate on this read (always writes); apply still uses it for equal-skip.
 	script := fmt.Sprintf(`
 $ErrorActionPreference='Stop'
 $u = %s
@@ -74,26 +75,17 @@ func (osHost) SetLogonHours(sid string, hours []byte) error {
 	if err != nil {
 		return err
 	}
-	// Read path is ADSI LoginHours; LSA follows `net user /times:`. Writing only
-	// via net user left ADSI lagging so removal could skip. Write both: net user
-	// first (LSA), then ADSI Put of the same 21 bytes so Get agrees with Set.
-	hexStr := hex.EncodeToString(hours)
+	// Spike T-24: `net user /times:` is the SAM write path LSA enforces on hosted
+	// Server. Do not follow with ADSI Put — after an outside /times: tamper that
+	// left ADSI/LSA divergent, Put could leave LogonUser denied while net user
+	// alone restores. Removal always calls Set (no equal-skip on Get).
 	script := fmt.Sprintf(`
 $ErrorActionPreference='Stop'
 $u = %s
 $spec = %s
-$hex = %s
-$n = %d
 net user $u /times:$spec
 if ($LASTEXITCODE -ne 0) { throw ("net user /times failed: exit=" + $LASTEXITCODE) }
-$bytes = New-Object byte[] $n
-for ($i = 0; $i -lt $n; $i++) {
-  $bytes[$i] = [Convert]::ToByte($hex.Substring($i * 2, 2), 16)
-}
-$user = [ADSI]('WinNT://./' + $u + ',user')
-$user.Put('LoginHours', $bytes)
-$user.SetInfo()
-`, powershellQuote(name), powershellQuote(spec), powershellQuote(hexStr), policy.LogonHoursBytes)
+`, powershellQuote(name), powershellQuote(spec))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	out, err := runHiddenPowerShell(ctx, script)
