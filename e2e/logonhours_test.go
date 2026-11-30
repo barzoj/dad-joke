@@ -208,8 +208,19 @@ func TestLogonHours_CleanupAlways(t *testing.T) {
 	if err != nil {
 		t.Fatalf("net user: %v\n%s", err, out)
 	}
-	if strings.Contains(strings.ToLower(out), "never") {
-		// Some locales print logon hours as "Never" when all denied; after restore must not.
-		t.Fatalf("hours still never after restore:\n%s", out)
+	// Match only the "Logon hours allowed" line — "Account expires Never" is unrelated.
+	hoursLine := ""
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(strings.ToLower(line), "logon hours") {
+			hoursLine = strings.TrimSpace(line)
+			break
+		}
+	}
+	if hoursLine == "" {
+		t.Fatalf("net user missing Logon hours line:\n%s", out)
+	}
+	lower := strings.ToLower(hoursLine)
+	if strings.Contains(lower, "never") || !strings.Contains(lower, "all") {
+		t.Fatalf("logon hours not restored to All (%q):\n%s", hoursLine, out)
 	}
 }
