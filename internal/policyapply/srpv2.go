@@ -427,6 +427,29 @@ func EmptyExePolicy(p ExePolicy) bool {
 	return len(p.Rules) == 0 && (p.Mode == "" || p.Mode == srpModeNotCfg)
 }
 
+// exePolicyEqual reports whether two Exe policies describe the same owned state.
+func exePolicyEqual(a, b ExePolicy) bool {
+	if a.Mode != b.Mode {
+		return false
+	}
+	if len(a.Rules) != len(b.Rules) {
+		return false
+	}
+	byID := make(map[string]string, len(a.Rules))
+	for _, r := range a.Rules {
+		id := strings.ToLower(strings.Trim(r.ID, "{}"))
+		byID[id] = strings.TrimSpace(r.XML)
+	}
+	for _, r := range b.Rules {
+		id := strings.ToLower(strings.Trim(r.ID, "{}"))
+		xml, ok := byID[id]
+		if !ok || xml != strings.TrimSpace(r.XML) {
+			return false
+		}
+	}
+	return true
+}
+
 // MergeAppLockerExeXML merges our desired Exe rules into an existing local
 // AppLockerPolicy XML while preserving foreign Exe rules (and other collections).
 // previousIDs are rule GUIDs we owned last time (removed if not in desired).

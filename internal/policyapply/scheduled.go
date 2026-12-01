@@ -60,35 +60,57 @@ func warnKey(sid string, start time.Time) string {
 	return sid + "|" + fmt.Sprintf("%d", start.Unix())
 }
 
-// expandScheduled merges active scheduled AppLocker rules into doc.Machine
-// using the same converter path as builtin:applocker.block_exe.
-func expandScheduled(doc policy.Document, now time.Time) (policy.Document, error) {
-	if len(doc.ScheduledAppBlocks) == 0 {
-		return doc, nil
-	}
-	var extra []policy.RegistryEntry
+// scheduledBlockEval is one block's schedule result for a single tick's now.
+type scheduledBlockEval struct {
+	Block policy.ScheduledAppBlock
+	Ev    schedule.Eval
+}
+
+// evaluateAllScheduled evaluates every scheduled block at the same now.
+func evaluateAllScheduled(doc policy.Document, now time.Time) ([]scheduledBlockEval, error) {
+	out := make([]scheduledBlockEval, 0, len(doc.ScheduledAppBlocks))
 	for _, block := range doc.ScheduledAppBlocks {
 		ev, err := schedule.Evaluate(block.Schedule(), now, block.WarnMinutes)
 		if err != nil {
-			return doc, fmt.Errorf("scheduled_app_blocks.%s: %w", block.SID, err)
+			return nil, fmt.Errorf("scheduled_app_blocks.%s: %w", block.SID, err)
 		}
-		if !ev.Active {
+		out = append(out, scheduledBlockEval{Block: block, Ev: ev})
+	}
+	return out, nil
+}
+
+// expandFromEvals merges AppLocker rules for blocks that are Active in evals.
+func expandFromEvals(doc policy.Document, evals []scheduledBlockEval) (policy.Document, error) {
+	if len(evals) == 0 {
+		return doc, nil
+	}
+	var extra []policy.RegistryEntry
+	for _, be := range evals {
+		if !be.Ev.Active {
 			continue
 		}
-		entries, err := policycatalog.AppLockerEnforceMachineEntries(block.SID, block.Rules)
+		entries, err := policycatalog.AppLockerEnforceMachineEntries(be.Block.SID, be.Block.Rules)
 		if err != nil {
-			return doc, fmt.Errorf("scheduled_app_blocks.%s: %w", block.SID, err)
+			return doc, fmt.Errorf("scheduled_app_blocks.%s: %w", be.Block.SID, err)
 		}
 		extra = append(extra, entries...)
 	}
 	if len(extra) == 0 {
 		return doc, nil
 	}
-	// Merge: document permanent machine[] first, then scheduled. Identical
-	// allow-baseline / EnforcementMode entries are fine for ExtractExePolicy.
 	out := doc
 	out.Machine = append(append([]policy.RegistryEntry{}, doc.Machine...), extra...)
 	return out, nil
+}
+
+// expandScheduled merges active scheduled AppLocker rules into doc.Machine
+// using the same converter path as builtin:applocker.block_exe.
+func expandScheduled(doc policy.Document, now time.Time) (policy.Document, error) {
+	evals, err := evaluateAllScheduled(doc, now)
+	if err != nil {
+		return doc, err
+	}
+	return expandFromEvals(doc, evals)
 }
 
 func (l *Loop) saveAppliedDocument(raw json.RawMessage) error {
@@ -135,8 +157,8 @@ func (l *Loop) ensureSched() *scheduledRuntime {
 
 // safeEnforcePolicy runs the 1-minute product-logic tick: logon-hours logoff
 // and scheduled app-block warn / activate / terminate / deactivate.
-// AppLocker sync holds the apply mutex; warn/terminate (PowerShell identity)
-// run outside it.
+// One Evaluate(now) feeds both AppLocker sync and edges. AppLocker sync holds
+// the apply mutex; warn/terminate (PowerShell identity) run outside it.
 func (l *Loop) safeEnforcePolicy(ctx context.Context) {
 	if err := ctx.Err(); err != nil {
 		return
@@ -144,16 +166,25 @@ func (l *Loop) safeEnforcePolicy(ctx context.Context) {
 	l.mu.Lock()
 	l.safeEnforceLogonHoursLocked(ctx)
 	doc, ok := l.scheduledDocLocked()
+	var (
+		now   time.Time
+		evals []scheduledBlockEval
+		err   error
+	)
 	if ok {
-		if err := l.syncScheduledAppLockerLocked(ctx, doc); err != nil {
+		now = l.now()
+		evals, err = evaluateAllScheduled(doc, now)
+		if err != nil {
+			l.logf("policyapply: scheduled evaluate: %v", err)
+		} else if err = l.syncScheduledAppLockerLocked(ctx, doc, evals); err != nil {
 			l.logf("policyapply: scheduled enforce: %v", err)
 		}
 	}
 	l.mu.Unlock()
-	if !ok {
+	if !ok || err != nil {
 		return
 	}
-	if err := l.scheduledEdges(ctx, doc); err != nil {
+	if err := l.scheduledEdges(ctx, doc, now, evals); err != nil {
 		l.logf("policyapply: scheduled edges: %v", err)
 	}
 }
@@ -184,32 +215,27 @@ func (l *Loop) scheduledDocLocked() (policy.Document, bool) {
 	return doc, true
 }
 
-// syncScheduledAppLockerLocked re-applies expanded AppLocker when any block's
-// active state changed. Caller holds Loop.mu. Does not run warn/terminate.
-func (l *Loop) syncScheduledAppLockerLocked(ctx context.Context, doc policy.Document) error {
-	rt := l.ensureSched()
-	now := l.now()
-	needApply := false
-	rt.mu.Lock()
-	for _, block := range doc.ScheduledAppBlocks {
-		ev, err := schedule.Evaluate(block.Schedule(), now, block.WarnMinutes)
-		if err != nil {
-			rt.mu.Unlock()
-			return err
-		}
-		if rt.lastActive[block.SID] != ev.Active {
-			needApply = true
-		}
-	}
-	rt.mu.Unlock()
-	if !needApply {
-		return nil
-	}
-	version := l.Applied.Get()
-	expanded, err := expandScheduled(doc, now)
+// syncScheduledAppLockerLocked converges owned SrpV2 Exe to expandFromEvals(evals).
+// Idempotent: inactive desired with scheduled denies still owned ⇒ remove them.
+// Does not use lastActive. Caller holds Loop.mu. Does not run warn/terminate.
+func (l *Loop) syncScheduledAppLockerLocked(ctx context.Context, doc policy.Document, evals []scheduledBlockEval) error {
+	expanded, err := expandFromEvals(doc, evals)
 	if err != nil {
 		return err
 	}
+	desiredExe, err := ExtractExePolicy(expanded.Machine)
+	if err != nil {
+		return err
+	}
+	man, err := loadManifest(l.host(), l.paths().ManifestPath())
+	if err != nil {
+		return err
+	}
+	prevExe := ExtractExePolicyFromOwned(man.machineOwned())
+	if exePolicyEqual(desiredExe, prevExe) {
+		return nil
+	}
+	version := l.Applied.Get()
 	errs := l.applyDocument(ctx, version, expanded)
 	if len(errs) > 0 {
 		return fmt.Errorf("%s", formatElementErrors(errs))
@@ -217,17 +243,14 @@ func (l *Loop) syncScheduledAppLockerLocked(ctx context.Context, doc policy.Docu
 	return nil
 }
 
-// scheduledEdges handles warn + terminate and updates lastActive.
+// scheduledEdges handles warn + terminate using a precomputed eval snapshot.
+// lastActive only drives warn/terminate edge behavior — not AppLocker sync.
 // Must not run under Loop.mu (PowerShell identity work).
-func (l *Loop) scheduledEdges(ctx context.Context, doc policy.Document) error {
+func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.Time, evals []scheduledBlockEval) error {
 	rt := l.ensureSched()
-	now := l.now()
 	agentSID, _ := l.host().CurrentProcessSID()
-	for _, block := range doc.ScheduledAppBlocks {
-		ev, err := schedule.Evaluate(block.Schedule(), now, block.WarnMinutes)
-		if err != nil {
-			return err
-		}
+	for _, be := range evals {
+		block, ev := be.Block, be.Ev
 		if !ev.Active && !ev.WarnAt.IsZero() && !ev.NextStart.IsZero() &&
 			!now.Before(ev.WarnAt) && now.Before(ev.NextStart) {
 			key := warnKey(block.SID, ev.NextStart)
@@ -264,6 +287,18 @@ func (l *Loop) scheduledEdges(ctx context.Context, doc policy.Document) error {
 		rt.mu.Unlock()
 	}
 	return nil
+}
+
+// scheduledEvalSnapshotLocked evaluates all scheduled blocks at l.now().
+// Caller holds Loop.mu.
+func (l *Loop) scheduledEvalSnapshotLocked() (time.Time, []scheduledBlockEval, error) {
+	doc, ok := l.scheduledDocLocked()
+	if !ok {
+		return time.Time{}, nil, nil
+	}
+	now := l.now()
+	evals, err := evaluateAllScheduled(doc, now)
+	return now, evals, err
 }
 
 func (l *Loop) warnSessions(ctx context.Context, userSID, title, body string) error {

@@ -121,7 +121,7 @@ func TestScheduledEdges_WarnAndTerminate(t *testing.T) {
 			WarnMinutes: 10,
 		}},
 	}
-	if err := loop.scheduledEdges(context.Background(), doc); err != nil {
+	if err := callScheduledEdges(t, loop, doc); err != nil {
 		t.Fatal(err)
 	}
 	if len(host.terminated) != 1 || host.terminated[0] != 4242 {
@@ -137,7 +137,7 @@ func TestScheduledEdges_WarnAndTerminate(t *testing.T) {
 	loop.Now = func() time.Time {
 		return time.Date(2026, time.March, 2, 19, 50, 0, 0, time.FixedZone("test", 0))
 	}
-	if err := loop.scheduledEdges(context.Background(), doc); err != nil {
+	if err := callScheduledEdges(t, loop, doc); err != nil {
 		t.Fatal(err)
 	}
 	if len(host.notifications) != 1 {
@@ -287,7 +287,7 @@ func TestTerminateMatching_HashCachedAcrossTicks(t *testing.T) {
 			WarnMinutes: 0,
 		}},
 	}
-	if err := loop.scheduledEdges(context.Background(), doc); err != nil {
+	if err := callScheduledEdges(t, loop, doc); err != nil {
 		t.Fatal(err)
 	}
 	host.mu.Lock()
@@ -313,7 +313,7 @@ func TestTerminateMatching_HashCachedAcrossTicks(t *testing.T) {
 		})
 	}
 	host.mu.Unlock()
-	if err := loop.scheduledEdges(context.Background(), doc); err != nil {
+	if err := callScheduledEdges(t, loop, doc); err != nil {
 		t.Fatal(err)
 	}
 	host.mu.Lock()
@@ -322,6 +322,170 @@ func TestTerminateMatching_HashCachedAcrossTicks(t *testing.T) {
 	if secondCalls != 1 {
 		t.Fatalf("sha256Calls after second tick=%d want 1 (cached per image identity)", secondCalls)
 	}
+}
+
+func TestScheduledSync_WindowEndRaceHealedNextTick(t *testing.T) {
+	t.Parallel()
+	// (a) Window ends between sync and edges: sync skipped teardown while
+	// edges set lastActive=false; next tick must still remove denies.
+	doc := scheduledBlockPolicyDoc(t)
+	host := newFakeHost()
+	api := &fakeAPI{body: policyBody(1, doc)}
+	l, _ := testLoop(t, host, api)
+	l.Now = func() time.Time {
+		return time.Date(2026, time.March, 2, 21, 0, 0, 0, time.UTC)
+	}
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(host.appLockerXML, "FileHashRule") {
+		t.Fatalf("expected denies after active apply; xml=%q", truncate(host.appLockerXML, 200))
+	}
+
+	// Race residue: edges saw inactive and cleared lastActive, but sync did
+	// not tear down AppLocker (mutex released before edges Evaluate).
+	rt := l.ensureSched()
+	rt.mu.Lock()
+	rt.lastActive[testChildSID] = false
+	rt.mu.Unlock()
+	l.Now = func() time.Time {
+		return time.Date(2026, time.March, 2, 12, 0, 0, 0, time.UTC)
+	}
+	l.safeEnforcePolicy(context.Background())
+	if strings.Contains(host.appLockerXML, "FileHashRule") {
+		t.Fatalf("next tick must remove denies after window-end race; xml=%q", truncate(host.appLockerXML, 200))
+	}
+	if !strings.Contains(host.appLockerXML, `EnforcementMode="NotConfigured"`) {
+		t.Fatalf("want NotConfigured after teardown, got %s", truncate(host.appLockerXML, 200))
+	}
+}
+
+func TestScheduledSync_StaleLastActiveHealed(t *testing.T) {
+	t.Parallel()
+	// (b) lastActive=false with scheduled rules still applied → heal on next tick.
+	doc := scheduledBlockPolicyDoc(t)
+	host := newFakeHost()
+	api := &fakeAPI{body: policyBody(1, doc)}
+	l, _ := testLoop(t, host, api)
+	l.Now = func() time.Time {
+		return time.Date(2026, time.March, 2, 21, 0, 0, 0, time.UTC)
+	}
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(host.appLockerXML, "FileHashRule") {
+		t.Fatalf("expected denies after active apply; xml=%q", truncate(host.appLockerXML, 200))
+	}
+
+	rt := l.ensureSched()
+	rt.mu.Lock()
+	rt.lastActive[testChildSID] = false
+	rt.mu.Unlock()
+	// Still "outside window" for desired state; sync must not gate on lastActive.
+	l.Now = func() time.Time {
+		return time.Date(2026, time.March, 2, 12, 0, 0, 0, time.UTC)
+	}
+	l.mu.Lock()
+	pol, ok := l.scheduledDocLocked()
+	if !ok {
+		l.mu.Unlock()
+		t.Fatal("expected scheduled document")
+	}
+	now := l.now()
+	evals, err := evaluateAllScheduled(pol, now)
+	if err != nil {
+		l.mu.Unlock()
+		t.Fatal(err)
+	}
+	if err := l.syncScheduledAppLockerLocked(context.Background(), pol, evals); err != nil {
+		l.mu.Unlock()
+		t.Fatal(err)
+	}
+	l.mu.Unlock()
+	if strings.Contains(host.appLockerXML, "FileHashRule") {
+		t.Fatalf("stale lastActive=false must not leave denies; xml=%q", truncate(host.appLockerXML, 200))
+	}
+}
+
+func TestScheduledSync_RestartInactiveRemovesDenies(t *testing.T) {
+	t.Parallel()
+	// (c) Restart with denies applied and window inactive → removed from
+	// actual vs desired (no lastActive memory).
+	doc := scheduledBlockPolicyDoc(t)
+	host := newFakeHost()
+	api := &fakeAPI{body: policyBody(1, doc)}
+	l, _ := testLoop(t, host, api)
+	l.Now = func() time.Time {
+		return time.Date(2026, time.March, 2, 21, 0, 0, 0, time.UTC)
+	}
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(host.appLockerXML, "FileHashRule") {
+		t.Fatalf("expected denies after active apply; xml=%q", truncate(host.appLockerXML, 200))
+	}
+
+	// New Loop = process restart: same host/paths/applied, empty lastActive.
+	l2 := &Loop{
+		Config:    l.Config,
+		Log:       NopLogger{},
+		Queue:     &fakeQueue{},
+		Applied:   l.Applied,
+		Host:      host,
+		Paths:     l.Paths,
+		NewClient: l.NewClient,
+		Zone:      l.Zone,
+		Now: func() time.Time {
+			return time.Date(2026, time.March, 2, 12, 0, 0, 0, time.UTC)
+		},
+		wake: make(chan struct{}, 1),
+	}
+	l2.desired.Store(1)
+	l2.safeEnforcePolicy(context.Background())
+	if strings.Contains(host.appLockerXML, "FileHashRule") {
+		t.Fatalf("restart outside window must remove denies; xml=%q", truncate(host.appLockerXML, 200))
+	}
+	if !strings.Contains(host.appLockerXML, `EnforcementMode="NotConfigured"`) {
+		t.Fatalf("want NotConfigured after restart teardown, got %s", truncate(host.appLockerXML, 200))
+	}
+}
+
+func scheduledBlockPolicyDoc(t *testing.T) map[string]any {
+	t.Helper()
+	hash := "0x" + strings.Repeat("ab", 32)
+	doc := emptyPolicyDoc()
+	doc["extras"] = map[string]any{
+		"scheduled_app_blocks": []any{
+			map[string]any{
+				"sid": testChildSID,
+				"rules": []any{
+					map[string]any{"sha256": hash, "source_file_name": "probe.exe"},
+				},
+				"blocked": []any{
+					map[string]any{
+						"days":  []any{"su", "mo", "tu", "we", "th", "fr", "sa"},
+						"start": "20:00",
+						"end":   "08:00",
+					},
+				},
+				"warn_minutes": 0,
+			},
+		},
+	}
+	return doc
+}
+
+func callScheduledEdges(t *testing.T, loop *Loop, doc policy.Document) error {
+	t.Helper()
+	now := loop.now()
+	evals, err := evaluateAllScheduled(doc, now)
+	if err != nil {
+		return err
+	}
+	return loop.scheduledEdges(context.Background(), doc, now, evals)
 }
 
 func truncate(s string, n int) string {
