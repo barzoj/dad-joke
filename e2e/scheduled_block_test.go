@@ -55,7 +55,11 @@ func TestScheduledBlock_TerminateOnlyTargetUser(t *testing.T) {
 			map[string]any{
 				"sid": sid,
 				"rules": []any{
-					map[string]any{"sha256": hash, "source_file_name": filepath.Base(probe)},
+					map[string]any{
+						"sha256":           hash,
+						"path":             probe,
+						"source_file_name": filepath.Base(probe),
+					},
 				},
 				"blocked": []any{
 					map[string]any{"days": []any{day}, "start": start, "end": end},
@@ -69,7 +73,8 @@ func TestScheduledBlock_TerminateOnlyTargetUser(t *testing.T) {
 	installPolicyAgent(t, mock)
 	mock.waitApplied(t, 1, 180*time.Second)
 
-	deadline := time.Now().Add(90 * time.Second)
+	// Apply runs scheduledEdges immediately; enforce tick retries within ~1m.
+	deadline := time.Now().Add(150 * time.Second)
 	for processAlive(t, pidTarget) {
 		if time.Now().After(deadline) {
 			t.Fatal("target probe still alive after scheduled block apply")

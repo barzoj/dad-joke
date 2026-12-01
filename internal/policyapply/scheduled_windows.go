@@ -23,7 +23,11 @@ func (osHost) EnumerateProcesses(ctx context.Context) ([]HostProcess, error) {
 	for _, p := range procs {
 		path := p.Exe
 		protected := false
+		// Prefer QUERY_LIMITED; fall back to QUERY_INFORMATION for image path.
 		h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, p.PID)
+		if err != nil {
+			h, err = windows.OpenProcess(windows.PROCESS_QUERY_INFORMATION, false, p.PID)
+		}
 		if err != nil {
 			protected = true
 		} else {
@@ -71,7 +75,7 @@ func (osHost) FileSHA256(path string) (string, error) {
 	// AppLocker FileHash Data is not raw content SHA-256; use the same
 	// Get-AppLockerFileInformation hash the policy converter expects.
 	script := fmt.Sprintf(
-		`$ErrorActionPreference='Stop'; $fi=Get-AppLockerFileInformation -Path %s; foreach($h in @($fi.Hash)){ if($h.HashType.ToString() -match 'SHA256'){ Write-Output $h.HashData; break } }`,
+		`$ErrorActionPreference='Stop'; $fi=Get-AppLockerFileInformation -Path %s; foreach($h in @($fi.Hash)){ $d=[string]$h.HashData; if($d){ Write-Output $d; break } }`,
 		powershellQuote(path),
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -83,6 +87,9 @@ func (osHost) FileSHA256(path string) (string, error) {
 	hash := strings.TrimSpace(out)
 	if hash == "" {
 		return "", fmt.Errorf("no AppLocker SHA256 for %s", path)
+	}
+	if idx := strings.IndexAny(hash, "\r\n"); idx >= 0 {
+		hash = strings.TrimSpace(hash[:idx])
 	}
 	if !strings.HasPrefix(strings.ToLower(hash), "0x") {
 		hash = "0x" + hash

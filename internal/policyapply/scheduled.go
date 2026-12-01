@@ -15,13 +15,11 @@ import (
 	"github.com/barzoj/dad-joke/internal/schedule"
 )
 
-// scheduledRuntime tracks warn/terminate edges so we fire once per window.
+// scheduledRuntime tracks warn edges and last active state.
 // Access is serialized by Loop.mu (apply / enforce tick).
 type scheduledRuntime struct {
 	// warnFired keys: sid|unix(nextStart)
 	warnFired map[string]struct{}
-	// termFired keys: sid|unix(windowStart) — terminate once at transition
-	termFired map[string]struct{}
 	// lastActive per sid
 	lastActive map[string]bool
 }
@@ -29,9 +27,6 @@ type scheduledRuntime struct {
 func (r *scheduledRuntime) ensure() {
 	if r.warnFired == nil {
 		r.warnFired = map[string]struct{}{}
-	}
-	if r.termFired == nil {
-		r.termFired = map[string]struct{}{}
 	}
 	if r.lastActive == nil {
 		r.lastActive = map[string]bool{}
@@ -161,7 +156,6 @@ func (l *Loop) scheduledEdges(ctx context.Context, doc policy.Document) error {
 		if err != nil {
 			return err
 		}
-		prev := l.sched.lastActive[block.SID]
 		if !ev.Active && !ev.WarnAt.IsZero() && !ev.NextStart.IsZero() &&
 			!now.Before(ev.WarnAt) && now.Before(ev.NextStart) {
 			key := warnKey(block.SID, ev.NextStart)
@@ -182,13 +176,12 @@ func (l *Loop) scheduledEdges(ctx context.Context, doc policy.Document) error {
 				}
 			}
 		}
-		if ev.Active && !prev {
-			termKey := warnKey(block.SID, now.Truncate(time.Minute))
-			if _, fired := l.sched.termFired[termKey]; !fired {
-				if err := l.terminateMatching(ctx, block, agentSID); err != nil {
-					l.logf("policyapply: scheduled terminate: %v", err)
-				}
-				l.sched.termFired[termKey] = struct{}{}
+		// While active, terminate matching processes every tick (idempotent:
+		// already-dead PIDs disappear). Do not gate on rising edge only — a
+		// failed first match (hash/path resolution) must recover on the next tick.
+		if ev.Active {
+			if err := l.terminateMatching(ctx, block, agentSID); err != nil {
+				l.logf("policyapply: scheduled terminate: %v", err)
 			}
 		}
 		l.sched.lastActive[block.SID] = ev.Active
@@ -327,7 +320,12 @@ func ruleMatchesProcess(h Host, p HostProcess, r policy.AppLockerRule) bool {
 func pathsEqualFold(a, b string) bool {
 	a = filepath.Clean(strings.ReplaceAll(a, "/", `\`))
 	b = filepath.Clean(strings.ReplaceAll(b, "/", `\`))
-	return strings.EqualFold(a, b)
+	if strings.EqualFold(a, b) {
+		return true
+	}
+	// Basename fallback when enumeration only yielded an image name.
+	return strings.EqualFold(filepath.Base(a), filepath.Base(b)) &&
+		(strings.EqualFold(a, filepath.Base(a)) || strings.EqualFold(b, filepath.Base(b)))
 }
 
 func hashesEqual(a, b string) bool {

@@ -62,7 +62,11 @@ func TestScheduledBlockPro_WarnTerminateDenyThenAllow(t *testing.T) {
 			map[string]any{
 				"sid": sid,
 				"rules": []any{
-					map[string]any{"sha256": hash, "source_file_name": filepath.Base(probe)},
+					map[string]any{
+						"sha256":           hash,
+						"path":             probe,
+						"source_file_name": filepath.Base(probe),
+					},
 				},
 				"blocked":      blocked,
 				"warn_minutes": 1,
