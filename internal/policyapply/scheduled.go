@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"time"
@@ -356,7 +357,11 @@ func (l *Loop) emitTerminateFact(userSID string, p HostProcess) {
 	ok := true
 	sess := fmt.Sprintf("%d", p.SessionID)
 	exe := filepath.Base(p.Path)
-	pid := int32(p.PID)
+	pidU := p.PID
+	if pidU > math.MaxInt32 {
+		pidU = math.MaxInt32
+	}
+	pid := int32(pidU) // #nosec G115 -- clamped to int32 range above
 	l.enqueueFact(cfg, agentapi.FactItem{
 		Ts:      l.now().UTC(),
 		Kind:    agentapi.PolicyResult,
