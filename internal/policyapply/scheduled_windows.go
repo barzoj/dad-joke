@@ -153,6 +153,7 @@ $n.Dispose()
 	waitCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	_ = child.Wait(waitCtx)
+	e2eRecordNotify(sessionID, title, body)
 	return nil
 }
 

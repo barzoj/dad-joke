@@ -3,33 +3,54 @@
 package e2e_test
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/barzoj/dad-joke/internal/schedule"
+	"golang.org/x/sys/windows"
 )
+
+const e2eLastNotifyPath = `C:\ProgramData\DadJoke\e2e-last-notify.json`
 
 // Windows 11 Pro interactive scheduled-block cases.
 //
-//	$env:DAD_JOKE_E2E_WIN11_PRO='1'
-//	$env:DAD_JOKE_E2E_CONSOLE_USER='child'
-//	$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
-//	go test -tags=e2e -timeout 30m ./e2e -run 'TestScheduledBlockPro_'
+// Requires an e2ediag-built dad-joke.exe (same as CI Windows E2E): the agent
+// service launches the probe into the console session via WTSQueryUserToken +
+// CreateProcessAsUser (elevated remote shells lack SeTcbPrivilege).
 //
-// Asserts: running probe terminated at window start, new launch denied
-// (Win32 1260 / blocked by group policy), after window end launch exit=0,
-// console session never logged off. Uses throwaway standard user +
-// CreateProcessWithLogonW helpers (same as TestAppLockerPro_* / T-32).
+//	$env:DAD_JOKE_E2E_WIN11_PRO='1'
+//	$env:DAD_JOKE_E2E_CONSOLE_USER='consoleuser'
+//	$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
+//	go test -v -count=1 -tags=e2e -timeout 30m ./e2e -run 'TestScheduledBlockPro_'
+//
+// Asserts, in order: warn toast in the console session before the window;
+// probe terminated at window start with policy.result naming that pid;
+// while active, relaunch into the same session denied (1260 / 8004 only);
+// after the window ends a launch exits 0; console user never logged off.
 func TestScheduledBlockPro_WarnTerminateDenyThenAllow(t *testing.T) {
 	win11ProInteractive(t)
-	consoleUser, _, _ := requireActiveConsoleUser(t)
+	consoleUser, sid, sessionID := requireActiveConsoleUser(t)
+	if sessionID == 0 {
+		t.Fatal("console session id must be non-zero")
+	}
 
 	backupLocalGPO(t)
 	backupAppLocker(t)
+	_ = os.Remove(e2eLastNotifyPath)
+	t.Cleanup(func() {
+		_ = os.Remove(e2eLastNotifyPath)
+		killProbeLeftovers(t)
+		// Tear down any scheduled AppLocker via empty document if agent still up.
+		clearAppLockerE2E(t)
+	})
 
-	user, pass := createStandardUser(t, "djsbp_")
-	sid := userSID(t, user)
 	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
 	hash := extractAppLockerHashData(t, denyXML)
 
@@ -47,15 +68,6 @@ func TestScheduledBlockPro_WarnTerminateDenyThenAllow(t *testing.T) {
 		},
 	}
 
-	pid, err := startAsUserAsync(t, user, pass, probe, []string{"-n", "600", "127.0.0.1"})
-	if err != nil {
-		t.Fatalf("pre-start probe: %v", err)
-	}
-	time.Sleep(500 * time.Millisecond)
-	if !processAlive(t, pid) {
-		t.Fatal("probe exited before scheduled window")
-	}
-
 	doc := e2eEmptyDoc()
 	doc["extras"] = map[string]any{
 		"scheduled_app_blocks": []any{
@@ -68,8 +80,9 @@ func TestScheduledBlockPro_WarnTerminateDenyThenAllow(t *testing.T) {
 						"source_file_name": filepath.Base(probe),
 					},
 				},
-				"blocked":      blocked,
-				"warn_minutes": 1,
+				"blocked": blocked,
+				// Large enough that install time is already inside the warn window.
+				"warn_minutes": 5,
 			},
 		},
 	}
@@ -78,45 +91,273 @@ func TestScheduledBlockPro_WarnTerminateDenyThenAllow(t *testing.T) {
 	installPolicyAgent(t, mock)
 	mock.waitApplied(t, 1, 180*time.Second)
 
-	// Wait for window start + terminate.
+	// (1) Warn toast must land in the console session before the window.
+	waitScheduledWarnNotify(t, sessionID, 90*time.Second)
+
+	// Launch probe into the console session (non-zero) via the agent service.
+	pid, err := e2eLaunchInSessionAsync(t, sessionID, probe, []string{"-n", "600", "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("pre-window console-session probe launch: %v", err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if !processAlive(t, pid) {
+		t.Fatal("probe exited before scheduled window")
+	}
+	gotSess := processSessionID(t, pid)
+	if gotSess == 0 {
+		t.Fatalf("probe pid=%d is in session 0; product correctly skips session 0 — launch must be interactive", pid)
+	}
+	if gotSess != sessionID {
+		t.Fatalf("probe session=%d want console session=%d", gotSess, sessionID)
+	}
+
+	// (2) At window start: agent terminates the probe; fact names that pid.
 	if d := time.Until(startAt); d > 0 {
 		time.Sleep(d + 5*time.Second)
 	}
 	deadline := time.Now().Add(90 * time.Second)
 	for processAlive(t, pid) {
 		if time.Now().After(deadline) {
-			t.Fatal("probe still alive after scheduled window start")
+			t.Fatalf("probe still alive after scheduled window start (pid=%d sess=%d)", pid, gotSess)
 		}
 		time.Sleep(time.Second)
 	}
-	if !mock.hasScheduledTerminateFact() {
-		t.Fatal("expected scheduled_block terminate fact")
+	if !mock.hasScheduledTerminateFactForPID(pid) {
+		t.Fatalf("expected scheduled_block terminate policy.result naming pid=%d; facts=%v", pid, mock.factsSnapshot())
 	}
 
-	assertProUserDeniedByAppLocker(t, user, pass, probe)
+	// (3) While active: relaunch into the same session denied (1260 / 8004 only).
+	assertConsoleSessionDeniedByAppLocker(t, sessionID, probe)
 
-	// After window end: launch must succeed (created + exit=0).
+	// (4) After window end: launch created with exit=0.
 	if d := time.Until(endAt); d > 0 {
 		time.Sleep(d + 5*time.Second)
 	}
 	deadline = time.Now().Add(3 * time.Minute)
-	var lastCode int
 	var lastErr error
 	for {
-		code, err := runAsUserCreateProcess(t, user, pass, probe, []string{"-n", "1", "127.0.0.1"}, 20*time.Second)
-		if err == nil && code == 0 {
-			// Console session still Active — never logged off by scheduled block.
-			still, _, _ := requireActiveConsoleUser(t)
-			if still != consoleUser {
-				t.Fatalf("console user changed from %s to %s (must never log off)", consoleUser, still)
+		_, exitCode, err := e2eLaunchInSessionWait(t, sessionID, probe, []string{"-n", "1", "127.0.0.1"}, 20*time.Second)
+		if err == nil && exitCode == 0 {
+			// (5) Console session still Active — never logged off.
+			still, _, stillSess := requireActiveConsoleUser(t)
+			if still != consoleUser || stillSess != sessionID {
+				t.Fatalf("console user/session changed from %s/%d to %s/%d (must never log off)", consoleUser, sessionID, still, stillSess)
 			}
-			t.Logf("post-window launch ok exit=0; console user %s still Active", consoleUser)
+			t.Logf("post-window launch ok exit=0; console user %s session %d still Active", consoleUser, sessionID)
+			// Cleanup: remove scheduled rules via empty document.
+			mock.SetDocument(2, e2eEmptyDoc())
+			mock.waitApplied(t, 2, 180*time.Second)
 			return
 		}
-		lastCode, lastErr = code, err
+		lastErr = err
 		if time.Now().After(deadline) {
-			t.Fatalf("post-window launch still failing: exit=%d err=%v", lastCode, lastErr)
+			t.Fatalf("post-window launch still failing: err=%v", lastErr)
 		}
 		time.Sleep(5 * time.Second)
 	}
+}
+
+func (m *mockPolicyAPI) hasScheduledTerminateFactForPID(pid uint32) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	want := fmt.Sprintf("scheduled_block terminate pid=%d", pid)
+	for _, f := range m.facts {
+		if strings.Contains(f, want) && strings.Contains(f, `"kind":"policy.result"`) {
+			return true
+		}
+	}
+	return false
+}
+
+type e2eLastNotify struct {
+	SessionID uint32 `json:"session_id"`
+	Title     string `json:"title"`
+	Body      string `json:"body"`
+}
+
+func waitScheduledWarnNotify(t *testing.T, sessionID uint32, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		raw, err := os.ReadFile(e2eLastNotifyPath)
+		if err == nil {
+			var n e2eLastNotify
+			if json.Unmarshal(raw, &n) == nil &&
+				n.SessionID == sessionID &&
+				strings.Contains(strings.ToLower(n.Body), "close in") {
+				t.Logf("warn notify ok session=%d title=%q body=%q", n.SessionID, n.Title, n.Body)
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected scheduled warn toast in console session %d before window; notify=%s", sessionID, string(raw))
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+type e2eLaunchControl struct {
+	Action       string           `json:"action"`
+	SessionID    uint32           `json:"session_id"`
+	Exe          string           `json:"exe"`
+	Args         []string         `json:"args"`
+	WaitMS       int              `json:"wait_ms"`
+	LaunchResult *e2eLaunchResult `json:"launch_result"`
+}
+
+type e2eLaunchResult struct {
+	OK        bool   `json:"ok"`
+	PID       uint32 `json:"pid"`
+	ExitCode  *int   `json:"exit_code"`
+	Err       string `json:"err"`
+	SessionID uint32 `json:"session_id"`
+}
+
+func e2eLaunchInSessionAsync(t *testing.T, sessionID uint32, exe string, args []string) (uint32, error) {
+	t.Helper()
+	res, err := e2eLaunchInSession(t, sessionID, exe, args, 0)
+	if err != nil {
+		return 0, err
+	}
+	if res.PID == 0 {
+		return 0, fmt.Errorf("launch returned no pid: %+v", res)
+	}
+	return res.PID, nil
+}
+
+func e2eLaunchInSessionWait(t *testing.T, sessionID uint32, exe string, args []string, wait time.Duration) (pid uint32, exitCode int, err error) {
+	t.Helper()
+	res, err := e2eLaunchInSession(t, sessionID, exe, args, wait)
+	if err != nil {
+		return 0, 0, err
+	}
+	code := 0
+	if res.ExitCode != nil {
+		code = *res.ExitCode
+	}
+	if !res.OK {
+		return res.PID, code, errors.New(res.Err)
+	}
+	return res.PID, code, nil
+}
+
+func e2eLaunchInSession(t *testing.T, sessionID uint32, exe string, args []string, wait time.Duration) (*e2eLaunchResult, error) {
+	t.Helper()
+	if sessionID == 0 {
+		return nil, fmt.Errorf("refuse test launch into session 0")
+	}
+	req := e2eLaunchControl{
+		Action:    "launch_as_session",
+		SessionID: sessionID,
+		Exe:       exe,
+		Args:      args,
+		WaitMS:    int(wait / time.Millisecond),
+	}
+	writeIPCControl(t, req)
+
+	deadline := time.Now().Add(wait + 45*time.Second)
+	if wait <= 0 {
+		deadline = time.Now().Add(45 * time.Second)
+	}
+	for {
+		raw, err := os.ReadFile(ipcControlPath)
+		if err == nil {
+			var ctrl e2eLaunchControl
+			if json.Unmarshal(raw, &ctrl) == nil && ctrl.Action == "" && ctrl.LaunchResult != nil {
+				res := ctrl.LaunchResult
+				if res.Err != "" && !res.OK {
+					return res, errors.New(res.Err)
+				}
+				if !res.OK {
+					return res, fmt.Errorf("launch not ok: %+v", res)
+				}
+				return res, nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for launch_as_session result; control=%s", string(raw))
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func processSessionID(t *testing.T, pid uint32) uint32 {
+	t.Helper()
+	out, err := powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='Stop'
+$p = Get-CimInstance Win32_Process -Filter "ProcessId=%d"
+if (-not $p) { throw 'gone' }
+[uint32]$p.SessionId
+`, pid))
+	if err != nil {
+		t.Fatalf("process session for pid=%d: %v\n%s", pid, err, out)
+	}
+	var sess uint32
+	if _, err := fmt.Sscanf(strings.TrimSpace(out), "%d", &sess); err != nil {
+		t.Fatalf("parse session id %q: %v", out, err)
+	}
+	return sess
+}
+
+func assertConsoleSessionDeniedByAppLocker(t *testing.T, sessionID uint32, exe string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	var lastErr error
+	for {
+		_, _, err := e2eLaunchInSessionWait(t, sessionID, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
+		if isAppLockerCreateDenied(err) || isAppLockerCreateDeniedString(err) {
+			t.Logf("console-session CreateProcessAsUser blocked by AppLocker as required: %v", err)
+			assertAppLocker8004(t)
+			return
+		}
+		lastErr = err
+		if err == nil {
+			if time.Now().After(deadline) {
+				t.Fatal("new launch in console session must be blocked by AppLocker/group policy (1260); got exit=0")
+			}
+			time.Sleep(500 * time.Millisecond)
+			continue
+		}
+		// Non-AppLocker create errors are not a pass.
+		if time.Now().After(deadline) {
+			t.Fatalf("new launch in console session must be blocked by AppLocker/group policy (1260); got err=%v", lastErr)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+func isAppLockerCreateDeniedString(err error) bool {
+	if err == nil {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) && errno == windows.ERROR_ACCESS_DISABLED_BY_POLICY {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "blocked by group policy") ||
+		strings.Contains(msg, "access is disabled") ||
+		strings.Contains(msg, "1260")
+}
+
+func assertAppLocker8004(t *testing.T) {
+	t.Helper()
+	out, err := powershell(t, `
+$ErrorActionPreference='SilentlyContinue'
+Get-WinEvent -LogName 'Microsoft-Windows-AppLocker/EXE and DLL' -MaxEvents 40 |
+  Where-Object { $_.Id -eq 8004 } | Select-Object -First 1 |
+  ForEach-Object { 'hit' }
+`)
+	if err != nil || !strings.Contains(out, "hit") {
+		t.Fatalf("expected AppLocker event 8004 after blocked launch; out=%q err=%v", out, err)
+	}
+}
+
+func killProbeLeftovers(t *testing.T) {
+	t.Helper()
+	exe := filepath.Join(probeExeDir(), "probe.exe")
+	_, _ = powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='SilentlyContinue'
+Get-Process | Where-Object { $_.Path -eq %s } | Stop-Process -Force
+`, quotePS(exe)))
 }

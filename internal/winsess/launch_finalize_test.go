@@ -25,6 +25,15 @@ func (c *fakeFinalizeChild) Wait(ctx context.Context) error {
 	}
 }
 
+func (c *fakeFinalizeChild) ExitCode() (uint32, error) {
+	select {
+	case <-c.exit:
+		return 0, nil
+	default:
+		return 0, errors.New("still active")
+	}
+}
+
 func (c *fakeFinalizeChild) Terminate() error {
 	c.term.Add(1)
 	select {

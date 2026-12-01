@@ -76,20 +76,36 @@ func (s *Supervisor) writeStatus(path string) {
 	_ = acl.Apply(path)
 }
 
+type e2eLaunchResult struct {
+	OK        bool   `json:"ok"`
+	PID       uint32 `json:"pid,omitempty"`
+	ExitCode  *int   `json:"exit_code,omitempty"`
+	Err       string `json:"err,omitempty"`
+	SessionID uint32 `json:"session_id,omitempty"`
+}
+
+type ipcControlFile struct {
+	Action        string           `json:"action"`
+	DropSessionID uint32           `json:"drop_session_id"`
+	ForceProtocol int              `json:"force_protocol"`
+	SessionID     uint32           `json:"session_id,omitempty"`
+	Exe           string           `json:"exe,omitempty"`
+	Args          []string         `json:"args,omitempty"`
+	WaitMS        int              `json:"wait_ms,omitempty"`
+	LaunchResult  *e2eLaunchResult `json:"launch_result,omitempty"`
+}
+
 func (s *Supervisor) pollControl(path string) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return
 	}
-	var ctrl struct {
-		Action        string `json:"action"`
-		DropSessionID uint32 `json:"drop_session_id"`
-		ForceProtocol int    `json:"force_protocol"`
-	}
+	var ctrl ipcControlFile
 	if json.Unmarshal(raw, &ctrl) != nil {
 		return
 	}
-	if ctrl.Action == "drop" {
+	switch ctrl.Action {
+	case "drop":
 		s.mu.Lock()
 		var ids []uint32
 		if ctrl.DropSessionID != 0 {
@@ -105,10 +121,23 @@ func (s *Supervisor) pollControl(path string) {
 		}
 		// Clear action so we do not loop-drop.
 		ctrl.Action = ""
-		out, _ := json.Marshal(ctrl)
-		_ = os.WriteFile(path, out, 0o600)
-		_ = acl.Apply(path)
+		ctrl.LaunchResult = nil
+		writeControl(path, ctrl)
+	case "launch_as_session":
+		res := e2eLaunchAsSession(ctrl.SessionID, ctrl.Exe, ctrl.Args, ctrl.WaitMS)
+		ctrl.Action = ""
+		ctrl.LaunchResult = &res
+		writeControl(path, ctrl)
 	}
+}
+
+func writeControl(path string, ctrl ipcControlFile) {
+	out, err := json.Marshal(ctrl)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(path, out, 0o600)
+	_ = acl.Apply(path)
 }
 
 func itoa(v uint32) string {

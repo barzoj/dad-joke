@@ -9,6 +9,9 @@ type Child interface {
 	PID() uint32
 	// Wait blocks until the process exits or ctx is cancelled.
 	Wait(ctx context.Context) error
+	// ExitCode returns the process exit code after Wait observed exit.
+	// Before exit, implementations may return an error.
+	ExitCode() (uint32, error)
 	// Terminate requests process termination via the owned handle.
 	Terminate() error
 	// Close releases the process handle. Safe to call after Wait/Terminate.
