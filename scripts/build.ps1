@@ -1,6 +1,9 @@
 # Shared Windows build helper for CI and Release.
 # Documents the canonical -ldflags injection for compile-time metadata:
 #   Version, Commit, ReleaseAPIURL in package internal/buildinfo.
+# Also generates a Windows VERSIONINFO resource (via go-winres) from -Version
+# before linking so Explorer / Task Manager show FileDescription, ProductName,
+# CompanyName, FileVersion, etc. Generated *.syso files are not committed.
 #
 # Usage:
 #   .\scripts\build.ps1 [-Version <ver>] [-Commit <sha>] [-Output <path>] [-ReleaseAPIURL <url>]
@@ -20,6 +23,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 $pkg = "github.com/barzoj/dad-joke/internal/buildinfo"
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$cmdDir = Join-Path $repoRoot "cmd\dad-joke"
 
 if ([string]::IsNullOrWhiteSpace($Commit)) {
     try {
@@ -46,6 +51,24 @@ $ldflags = @(
 $env:CGO_ENABLED = "0"
 $env:GOOS = "windows"
 $env:GOARCH = "amd64"
+
+# Generate rsrc_windows_amd64.syso next to main.go (gitignored). go build links it
+# only for windows/amd64; omitting this step still allows plain go build/tests.
+Write-Host "Generating VERSIONINFO (Version=$Version)"
+Push-Location $cmdDir
+try {
+    & go tool go-winres make `
+        --in "winres\winres.json" `
+        --out "rsrc" `
+        --arch "amd64" `
+        --file-version $Version `
+        --product-version $Version
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+} finally {
+    Pop-Location
+}
 
 $tagArgs = @()
 if (-not [string]::IsNullOrWhiteSpace($Tags)) {

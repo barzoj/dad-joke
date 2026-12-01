@@ -76,6 +76,12 @@ jobs:
             throw "version output mismatch"
           }
 
+      - name: Verify VERSIONINFO resource
+        run: |
+          .\scripts\verify-versioninfo.ps1 `
+            -Exe ".\dist\dad-joke-windows-amd64.exe" `
+            -Version "${{ steps.meta.outputs.version }}"
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2.5.0
         with:
