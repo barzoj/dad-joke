@@ -91,10 +91,34 @@ func ValidateSetting(s store.ProfileSetting) error {
 		return err
 	}
 	params := substitutePlaceholders(s.Params)
+	// builtin:games_evening omits rules (parent fills at assignment). Profile
+	// validation injects a fixture rule so catalog Emit can still run.
+	if s.DefinitionID == policycatalog.IDAppLockerBlockAppsScheduled {
+		params = withFixtureScheduledRules(params)
+	}
 	if _, err := policycatalog.Emit(s.DefinitionID, params); err != nil {
 		return mapEmitErr(err)
 	}
 	return nil
+}
+
+func withFixtureScheduledRules(params map[string]any) map[string]any {
+	if params == nil {
+		params = map[string]any{}
+	}
+	if rules, ok := params["rules"]; ok {
+		if slice, ok := rules.([]any); ok && len(slice) > 0 {
+			return params
+		}
+	}
+	out := make(map[string]any, len(params)+1)
+	for k, v := range params {
+		out[k] = v
+	}
+	out["rules"] = []any{
+		map[string]any{"sha256": FixtureExeSHA256},
+	}
+	return out
 }
 
 // rejectRawRegistryKey ensures a setting cannot carry a registry key.

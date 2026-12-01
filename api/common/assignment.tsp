@@ -13,8 +13,9 @@ using TypeSpec.OpenAPI;
  *
  * Placeholder values for `$CHILD_SID` / `$EXE_SHA256` live in `vars`.
  * Overrides use the same `{definition_id, state, params}` shape as profile
- * settings — never raw registry keys. Schedules, quotas, and plugin gates
- * are out of scope.
+ * settings — never raw registry keys. Weekly app-block schedules ride in
+ * compiled `extras.scheduled_app_blocks` (agent-local evaluation). Quotas
+ * and plugin gates are out of scope.
  */
 namespace DadJoke.Common;
 
@@ -148,6 +149,33 @@ model PolicyStatus {
 
   /** Latest `policy.drift` fact summary when present. */
   last_drift?: PolicyFactSummary;
+
+  /**
+   * Scheduled app-block status derived from the compiled document and the
+   * machine's latest heartbeat time zone (empty when no scheduled blocks).
+   */
+  scheduled_blocks?: ScheduledBlockStatus[];
+}
+
+/**
+ * One scheduled app block's active/next-transition view for policy-status.
+ */
+@friendlyName("ScheduledBlockStatus")
+model ScheduledBlockStatus {
+  /** Target child SID. */
+  sid: string;
+
+  /** Whether a blocked window covers "now" in the machine's local zone. */
+  active: boolean;
+
+  /** Next active↔inactive boundary (RFC 3339 UTC) when known. */
+  next_transition_at?: utcDateTime;
+
+  /** Next window start (RFC 3339 UTC) when known. */
+  next_start_at?: utcDateTime;
+
+  /** Warning instant (next_start_at - warn_minutes) when in the future. */
+  warn_at?: utcDateTime;
 }
 
 /** Compact view of a policy.result / policy.drift fact. */

@@ -13,11 +13,11 @@ import (
 // values we replaced, so removal from the document rolls back only ours.
 // LogonHours records per-SID SAM masks we own and the previous mask to restore.
 type Manifest struct {
-	Schema         int                         `json:"schema"`
-	AppliedVersion int32                       `json:"applied_version"`
-	Machine        []ownedJSON                 `json:"machine"`
-	Users          map[string][]ownedJSON      `json:"users"`
-	LogonHours     map[string]logonHoursOwned  `json:"logon_hours,omitempty"`
+	Schema         int                        `json:"schema"`
+	AppliedVersion int32                      `json:"applied_version"`
+	Machine        []ownedJSON                `json:"machine"`
+	Users          map[string][]ownedJSON     `json:"users"`
+	LogonHours     map[string]logonHoursOwned `json:"logon_hours,omitempty"`
 }
 
 // logonHoursOwned is one SID's owned SAM mask plus the captured previous mask.

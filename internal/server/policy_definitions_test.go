@@ -44,6 +44,7 @@ func TestPolicyDefinitions_ListGetSearchAuth(t *testing.T) {
 	}
 	sort.Strings(gotIDs)
 	wantIDs := []string{
+		"builtin:applocker.block_apps_scheduled",
 		"builtin:applocker.block_exe",
 		"builtin:disable_taskmgr",
 		"builtin:logon_hours",

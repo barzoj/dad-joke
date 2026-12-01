@@ -89,7 +89,7 @@ func (s *Server) registerTools(srv *mcpsdk.Server) {
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "get_policy_status",
-		Description: "Get desired vs applied policy status for a machine",
+		Description: "Get desired vs applied policy status for a machine, including scheduled app-block active/next-transition when assigned",
 	}, s.getPolicyStatus)
 }
 

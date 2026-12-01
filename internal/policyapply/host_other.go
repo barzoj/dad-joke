@@ -74,3 +74,23 @@ func (osHost) LogoffSession(context.Context, uint32) error {
 func (osHost) CurrentProcessSID() (string, error) {
 	return "", fmt.Errorf("policyapply: process SID is not available on this OS")
 }
+
+func (osHost) EnumerateProcesses(context.Context) ([]HostProcess, error) {
+	return nil, fmt.Errorf("policyapply: process enumeration is not available on this OS")
+}
+
+func (osHost) TerminateProcess(context.Context, uint32) error {
+	return fmt.Errorf("policyapply: process terminate is not available on this OS")
+}
+
+func (osHost) FileSHA256(string) (string, error) {
+	return "", fmt.Errorf("policyapply: file hash is not available on this OS")
+}
+
+func (osHost) FilePublisher(string) (string, error) {
+	return "", fmt.Errorf("policyapply: file publisher is not available on this OS")
+}
+
+func (osHost) NotifySession(context.Context, uint32, string, string) error {
+	return fmt.Errorf("policyapply: session notify is not available on this OS")
+}

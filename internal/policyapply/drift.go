@@ -161,12 +161,27 @@ func (l *Loop) applyDesiredLocked(ctx context.Context) error {
 	if version <= 0 {
 		version = desired
 	}
-	errs := l.applyDocument(ctx, version, doc)
+	l.rememberDocument(doc, raw)
+	if err := l.saveAppliedDocument(raw); err != nil {
+		l.emitResult(cfg, applied, false, "persist document: "+err.Error())
+		return nil
+	}
+	expanded, err := expandScheduled(doc, l.now())
+	if err != nil {
+		l.emitResult(cfg, applied, false, err.Error())
+		return nil
+	}
+	errs := l.applyDocument(ctx, version, expanded)
 	if len(errs) > 0 {
 		l.emitResult(cfg, applied, false, formatElementErrors(errs))
 		return nil
 	}
 	l.Applied.Set(version)
+	// Rising-edge warn/terminate for windows already active at apply time
+	// (AppLocker already expanded above; do not re-apply here).
+	if err := l.scheduledEdges(ctx, doc); err != nil {
+		l.logf("policyapply: scheduled edges after apply: %v", err)
+	}
 	l.emitResult(cfg, version, true, "")
 	l.logf("policyapply: applied version %d", version)
 	return nil

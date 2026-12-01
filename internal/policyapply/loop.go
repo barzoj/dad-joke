@@ -16,6 +16,7 @@ import (
 	"github.com/barzoj/dad-joke/internal/config"
 	"github.com/barzoj/dad-joke/internal/factsq"
 	"github.com/barzoj/dad-joke/internal/installer"
+	"github.com/barzoj/dad-joke/internal/policy"
 	"github.com/barzoj/dad-joke/internal/tzmap"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
@@ -102,6 +103,11 @@ type Loop struct {
 	desired atomic.Int32
 	wake    chan struct{}
 	logoffs *logoffOnce
+	sched   *scheduledRuntime
+
+	lastDoc    policy.Document
+	lastDocRaw json.RawMessage
+	lastDocOK  bool
 }
 
 // New returns a production policy apply loop sharing the facts queue and
@@ -157,7 +163,7 @@ func (l *Loop) Run(ctx context.Context) error {
 			l.safeDrift(ctx)
 			driftTimer = l.clock().After(l.driftInterval())
 		case <-enforceTimer:
-			l.safeEnforceLogonHours(ctx)
+			l.safeEnforcePolicy(ctx)
 			enforceTimer = l.clock().After(logonHoursEnforceInterval)
 		}
 	}

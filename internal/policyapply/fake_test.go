@@ -64,6 +64,15 @@ type fakeHost struct {
 	logoffErr     error
 	processSID    string
 	processSIDErr error
+
+	procs         []HostProcess
+	procsErr      error
+	terminated    []uint32
+	terminateErr  error
+	fileHashes    map[string]string
+	filePubs      map[string]string
+	notifications []string
+	notifyErr     error
 }
 
 func newFakeHost() *fakeHost {
@@ -311,6 +320,66 @@ func (h *fakeHost) CurrentProcessSID() (string, error) {
 		return "", h.processSIDErr
 	}
 	return h.processSID, nil
+}
+
+func (h *fakeHost) EnumerateProcesses(context.Context) ([]HostProcess, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.procsErr != nil {
+		return nil, h.procsErr
+	}
+	out := make([]HostProcess, len(h.procs))
+	copy(out, h.procs)
+	return out, nil
+}
+
+func (h *fakeHost) TerminateProcess(_ context.Context, pid uint32) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.terminateErr != nil {
+		return h.terminateErr
+	}
+	h.terminated = append(h.terminated, pid)
+	kept := h.procs[:0]
+	for _, p := range h.procs {
+		if p.PID != pid {
+			kept = append(kept, p)
+		}
+	}
+	h.procs = kept
+	return nil
+}
+
+func (h *fakeHost) FileSHA256(path string) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.fileHashes != nil {
+		if v, ok := h.fileHashes[strings.ToLower(path)]; ok {
+			return v, nil
+		}
+	}
+	return "", fmt.Errorf("no hash for %s", path)
+}
+
+func (h *fakeHost) FilePublisher(path string) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.filePubs != nil {
+		if v, ok := h.filePubs[strings.ToLower(path)]; ok {
+			return v, nil
+		}
+	}
+	return "", nil
+}
+
+func (h *fakeHost) NotifySession(_ context.Context, sessionID uint32, title, body string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.notifyErr != nil {
+		return h.notifyErr
+	}
+	h.notifications = append(h.notifications, fmt.Sprintf("%d|%s|%s", sessionID, title, body))
+	return nil
 }
 
 type fakeAPI struct {

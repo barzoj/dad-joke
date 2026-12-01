@@ -935,6 +935,7 @@ func assertExactCatalogIDs(t *testing.T, defs []any) {
 	}
 	sort.Strings(got)
 	want := []string{
+		"builtin:applocker.block_apps_scheduled",
 		"builtin:applocker.block_exe",
 		"builtin:disable_taskmgr",
 		"builtin:logon_hours",
