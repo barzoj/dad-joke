@@ -91,6 +91,14 @@ func (osHost) FilePublisher(string) (string, error) {
 	return "", fmt.Errorf("policyapply: file publisher is not available on this OS")
 }
 
+func (osHost) FileIdent(path string) (FileIdent, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return FileIdent{}, err
+	}
+	return FileIdent{Size: st.Size(), ModTime: st.ModTime()}, nil
+}
+
 func (osHost) NotifySession(context.Context, uint32, string, string) error {
 	return fmt.Errorf("policyapply: session notify is not available on this OS")
 }

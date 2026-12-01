@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/barzoj/dad-joke/internal/gpreg"
 )
@@ -42,9 +43,17 @@ type Host interface {
 	FileSHA256(path string) (string, error)
 	// FilePublisher returns the Authenticode publisher subject, or "".
 	FilePublisher(path string) (string, error)
+	// FileIdent returns size + mtime for identity-cache keys (cheap Stat).
+	FileIdent(path string) (FileIdent, error)
 	// NotifySession shows a toast/balloon in the target interactive session
 	// via WTSQueryUserToken + CreateProcessAsUser (never LogonUser).
 	NotifySession(ctx context.Context, sessionID uint32, title, body string) error
+}
+
+// FileIdent is a cheap on-disk identity for caching AppLocker hash/publisher.
+type FileIdent struct {
+	Size    int64
+	ModTime time.Time
 }
 
 // HostSession is one interactive WTS session (Session 0 omitted by EnumerateSessions).

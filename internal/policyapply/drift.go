@@ -58,66 +58,102 @@ func (l *Loop) safeDrift(ctx context.Context) {
 
 // reconcileDrift compares live effective state for our owned entries against
 // the manifest (and AppLocker / SAM). On drift it re-applies the current
-// desired document via the same serialized apply path. Holds l.mu for the
-// whole tick so desired-version apply and drift never write .pol concurrently.
+// desired document via the same expanded (scheduled-aware) path as normal
+// apply. Holds l.mu for the write; warn/terminate run outside the mutex.
 func (l *Loop) reconcileDrift(ctx context.Context) error {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 
 	desired := l.desired.Load()
 	applied := l.Applied.Get()
 	if desired > applied {
 		// Desired bump wins this tick: one serialized apply of the new document.
-		return l.applyDesiredLocked(ctx)
+		err := l.applyDesiredLocked(ctx)
+		doc, runEdges := l.scheduledDocLocked()
+		l.mu.Unlock()
+		if err == nil && runEdges {
+			if e := l.scheduledEdges(ctx, doc); e != nil {
+				l.logf("policyapply: scheduled edges after desired apply: %v", e)
+			}
+		}
+		return err
 	}
 	if applied == 0 {
+		l.mu.Unlock()
 		return nil
 	}
 
 	man, err := loadManifest(l.host(), l.paths().ManifestPath())
 	if err != nil {
+		l.mu.Unlock()
 		return err
 	}
 	reasons := l.detectDrift(ctx, man)
 	if len(reasons) == 0 {
+		l.mu.Unlock()
 		return nil
 	}
 
 	cfg, err := l.loadConfig()
 	if err != nil {
+		l.mu.Unlock()
 		return err
 	}
 	backend := strings.TrimSpace(cfg.BackendURL)
 	if backend == "" {
+		l.mu.Unlock()
 		return nil
 	}
 	client, err := l.NewClient(backend)
 	if err != nil {
+		l.mu.Unlock()
 		return err
 	}
 	raw, version, status, err := fetchPolicy(ctx, client, cfg)
 	if err != nil {
+		l.mu.Unlock()
 		return err
 	}
 	if status == http.StatusNotFound {
+		l.mu.Unlock()
 		return fmt.Errorf("GET /v1/policy: 404 during drift restore")
 	}
 	if status != http.StatusOK {
+		l.mu.Unlock()
 		return fmt.Errorf("GET /v1/policy: HTTP %d during drift restore", status)
 	}
 	doc, err := policy.Decode(raw)
 	if err != nil {
+		l.mu.Unlock()
 		return err
 	}
 	if version <= 0 {
 		version = applied
 	}
-	if errs := l.applyDocument(ctx, version, doc); len(errs) > 0 {
+	l.rememberDocument(doc, raw)
+	if err := l.saveAppliedDocument(raw); err != nil {
+		l.mu.Unlock()
+		return fmt.Errorf("drift persist document: %w", err)
+	}
+	// Same expand path as applyDesiredLocked — never strip active scheduled rules.
+	expanded, err := expandScheduled(doc, l.now())
+	if err != nil {
+		l.mu.Unlock()
+		return err
+	}
+	if errs := l.applyDocument(ctx, version, expanded); len(errs) > 0 {
+		l.mu.Unlock()
 		return fmt.Errorf("drift re-apply: %s", formatElementErrors(errs))
 	}
 	l.Applied.Set(version)
 	l.emitDrift(cfg, version, reasons)
 	l.logf("policyapply: drift restored version %d (%s)", version, strings.Join(reasons, "; "))
+	runEdges := len(doc.ScheduledAppBlocks) > 0
+	l.mu.Unlock()
+	if runEdges {
+		if e := l.scheduledEdges(ctx, doc); e != nil {
+			l.logf("policyapply: scheduled edges after drift restore: %v", e)
+		}
+	}
 	return nil
 }
 
@@ -177,11 +213,7 @@ func (l *Loop) applyDesiredLocked(ctx context.Context) error {
 		return nil
 	}
 	l.Applied.Set(version)
-	// Rising-edge warn/terminate for windows already active at apply time
-	// (AppLocker already expanded above; do not re-apply here).
-	if err := l.scheduledEdges(ctx, doc); err != nil {
-		l.logf("policyapply: scheduled edges after apply: %v", err)
-	}
+	// Warn/terminate run outside Loop.mu (see reconcile / safeEnforcePolicy).
 	l.emitResult(cfg, version, true, "")
 	l.logf("policyapply: applied version %d", version)
 	return nil

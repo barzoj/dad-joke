@@ -111,6 +111,14 @@ func (osHost) FilePublisher(path string) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
+func (osHost) FileIdent(path string) (FileIdent, error) {
+	st, err := os.Stat(path) // #nosec G304 -- process image path
+	if err != nil {
+		return FileIdent{}, err
+	}
+	return FileIdent{Size: st.Size(), ModTime: st.ModTime()}, nil
+}
+
 func (osHost) NotifySession(ctx context.Context, sessionID uint32, title, body string) error {
 	if sessionID == 0 {
 		return fmt.Errorf("refuse notify session 0")

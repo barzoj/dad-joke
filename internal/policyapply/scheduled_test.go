@@ -182,6 +182,155 @@ func TestRestartInsideWindow_ConvergesActive(t *testing.T) {
 	}
 }
 
+func TestDrift_ActiveScheduledBlockRestoresExpanded(t *testing.T) {
+	t.Parallel()
+	hash := "0x" + strings.Repeat("ab", 32)
+	doc := emptyPolicyDoc()
+	doc["extras"] = map[string]any{
+		"scheduled_app_blocks": []any{
+			map[string]any{
+				"sid": testChildSID,
+				"rules": []any{
+					map[string]any{"sha256": hash, "source_file_name": "probe.exe"},
+				},
+				"blocked": []any{
+					map[string]any{
+						"days":  []any{"su", "mo", "tu", "we", "th", "fr", "sa"},
+						"start": "20:00",
+						"end":   "08:00",
+					},
+				},
+				"warn_minutes": 0,
+			},
+		},
+	}
+	host := newFakeHost()
+	api := &fakeAPI{body: policyBody(1, doc)}
+	l, q := testLoop(t, host, api)
+	// Monday 21:00 — inside the evening window.
+	l.Now = func() time.Time {
+		return time.Date(2026, time.March, 2, 21, 0, 0, 0, time.UTC)
+	}
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(host.appLockerXML, "FileHashRule") {
+		t.Fatalf("expected scheduled AppLocker after apply; xml=%q", truncate(host.appLockerXML, 200))
+	}
+
+	// Simulate AppLocker drift while lastActive already matches (no sync heal).
+	host.appLockerXML = `<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode="NotConfigured"></RuleCollection></AppLockerPolicy>`
+	rt := l.ensureSched()
+	rt.mu.Lock()
+	rt.lastActive[testChildSID] = true
+	rt.mu.Unlock()
+
+	if err := l.reconcileDrift(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if q.countKind(agentapi.PolicyDrift) != 1 {
+		t.Fatalf("drift facts=%d want 1", q.countKind(agentapi.PolicyDrift))
+	}
+	if !strings.Contains(host.appLockerXML, "FileHashRule") {
+		t.Fatalf("drift restore must keep active scheduled AppLocker rules; xml=%q", truncate(host.appLockerXML, 200))
+	}
+}
+
+func TestTerminateMatching_HashCachedAcrossTicks(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	host := newFakeHost()
+	host.processSID = "S-1-5-18"
+	probe := `C:\Program Files\Games\probe.exe`
+	other := `C:\Program Files\Games\other.exe`
+	hash := "0x" + strings.Repeat("cd", 32)
+	host.fileHashes = map[string]string{
+		strings.ToLower(probe): hash,
+		strings.ToLower(other): "0x" + strings.Repeat("ee", 32),
+	}
+	// N unchanged processes sharing one image + decoys with other basenames.
+	const n = 8
+	for i := 0; i < n; i++ {
+		host.procs = append(host.procs, HostProcess{
+			PID: uint32(1000 + i), SessionID: 2, OwnerSID: testChildSID, Path: probe,
+		})
+		host.procs = append(host.procs, HostProcess{
+			PID: uint32(2000 + i), SessionID: 2, OwnerSID: testChildSID, Path: other,
+		})
+	}
+	cfg := testCfg()
+	loop := &Loop{
+		Host:   host,
+		Paths:  Paths{DataDir: dir},
+		Queue:  &fakeQueue{},
+		Config: &cfg,
+		Zone:   func() (string, int32) { return "UTC", 0 },
+		Now:    func() time.Time { return time.Date(2026, time.March, 2, 20, 0, 0, 0, time.FixedZone("test", 0)) },
+		Log:    NopLogger{},
+	}
+	doc := policy.Document{
+		ScheduledAppBlocks: []policy.ScheduledAppBlock{{
+			SID: testChildSID,
+			Rules: []policy.AppLockerRule{{
+				SHA256:         hash,
+				SourceFileName: "probe.exe",
+			}},
+			Blocked: []policy.BlockedWindow{{
+				Days: []time.Weekday{
+					time.Sunday, time.Monday, time.Tuesday, time.Wednesday,
+					time.Thursday, time.Friday, time.Saturday,
+				},
+				Start: mustMin(t, "20:00"),
+				End:   mustMin(t, "08:00"),
+			}},
+			WarnMinutes: 0,
+		}},
+	}
+	if err := loop.scheduledEdges(context.Background(), doc); err != nil {
+		t.Fatal(err)
+	}
+	host.mu.Lock()
+	firstCalls := host.sha256Calls
+	host.mu.Unlock()
+	if firstCalls != 1 {
+		t.Fatalf("sha256Calls after first tick=%d want 1 (one image; decoys prefiltered)", firstCalls)
+	}
+	if len(host.terminated) != n {
+		t.Fatalf("terminated=%d want %d", len(host.terminated), n)
+	}
+
+	// Respawn same images; second tick must use the identity cache.
+	host.mu.Lock()
+	host.terminated = nil
+	host.procs = nil
+	for i := 0; i < n; i++ {
+		host.procs = append(host.procs, HostProcess{
+			PID: uint32(3000 + i), SessionID: 2, OwnerSID: testChildSID, Path: probe,
+		})
+		host.procs = append(host.procs, HostProcess{
+			PID: uint32(4000 + i), SessionID: 2, OwnerSID: testChildSID, Path: other,
+		})
+	}
+	host.mu.Unlock()
+	if err := loop.scheduledEdges(context.Background(), doc); err != nil {
+		t.Fatal(err)
+	}
+	host.mu.Lock()
+	secondCalls := host.sha256Calls
+	host.mu.Unlock()
+	if secondCalls != 1 {
+		t.Fatalf("sha256Calls after second tick=%d want 1 (cached per image identity)", secondCalls)
+	}
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}
+
 func mustMin(t *testing.T, s string) int {
 	t.Helper()
 	m, err := schedule.ParseHHMM(s)

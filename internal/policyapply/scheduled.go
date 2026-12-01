@@ -7,6 +7,7 @@ import (
 	"math"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/barzoj/dad-joke/gen/go/agentapi"
@@ -15,21 +16,43 @@ import (
 	"github.com/barzoj/dad-joke/internal/schedule"
 )
 
-// scheduledRuntime tracks warn edges and last active state.
-// Access is serialized by Loop.mu (apply / enforce tick).
+// scheduledRuntime tracks warn edges, last active state, and file-identity cache.
+// sched.mu serializes cache / edge maps; apply mutex (Loop.mu) must not be held
+// across PowerShell hash/publisher work.
 type scheduledRuntime struct {
+	mu sync.Mutex
 	// warnFired keys: sid|unix(nextStart)
 	warnFired map[string]struct{}
 	// lastActive per sid
 	lastActive map[string]bool
+	// identCache keys: lower(clean path) → cached AppLocker hash/publisher
+	identCache map[string]cachedFileIdent
+}
+
+type cachedFileIdent struct {
+	size    int64
+	modNano int64
+	hash    string
+	hasHash bool
+	pub     string
+	hasPub  bool
 }
 
 func (r *scheduledRuntime) ensure() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ensureLocked()
+}
+
+func (r *scheduledRuntime) ensureLocked() {
 	if r.warnFired == nil {
 		r.warnFired = map[string]struct{}{}
 	}
 	if r.lastActive == nil {
 		r.lastActive = map[string]bool{}
+	}
+	if r.identCache == nil {
+		r.identCache = map[string]cachedFileIdent{}
 	}
 }
 
@@ -102,16 +125,37 @@ func (l *Loop) rememberDocument(doc policy.Document, raw json.RawMessage) {
 	l.lastDocOK = true
 }
 
+func (l *Loop) ensureSched() *scheduledRuntime {
+	if l.sched == nil {
+		l.sched = &scheduledRuntime{}
+	}
+	l.sched.ensure()
+	return l.sched
+}
+
 // safeEnforcePolicy runs the 1-minute product-logic tick: logon-hours logoff
 // and scheduled app-block warn / activate / terminate / deactivate.
+// AppLocker sync holds the apply mutex; warn/terminate (PowerShell identity)
+// run outside it.
 func (l *Loop) safeEnforcePolicy(ctx context.Context) {
 	if err := ctx.Err(); err != nil {
 		return
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.safeEnforceLogonHoursLocked(ctx)
-	l.enforceScheduledLocked(ctx)
+	doc, ok := l.scheduledDocLocked()
+	if ok {
+		if err := l.syncScheduledAppLockerLocked(ctx, doc); err != nil {
+			l.logf("policyapply: scheduled enforce: %v", err)
+		}
+	}
+	l.mu.Unlock()
+	if !ok {
+		return
+	}
+	if err := l.scheduledEdges(ctx, doc); err != nil {
+		l.logf("policyapply: scheduled edges: %v", err)
+	}
 }
 
 func (l *Loop) safeEnforceLogonHoursLocked(ctx context.Context) {
@@ -124,7 +168,7 @@ func (l *Loop) safeEnforceLogonHoursLocked(ctx context.Context) {
 	}
 }
 
-func (l *Loop) enforceScheduledLocked(ctx context.Context) {
+func (l *Loop) scheduledDocLocked() (policy.Document, bool) {
 	doc := l.lastDoc
 	ok := l.lastDocOK
 	if !ok {
@@ -135,20 +179,48 @@ func (l *Loop) enforceScheduledLocked(ctx context.Context) {
 		}
 	}
 	if !ok || len(doc.ScheduledAppBlocks) == 0 {
-		return
+		return policy.Document{}, false
 	}
-	if err := l.syncScheduled(ctx, doc); err != nil {
-		l.logf("policyapply: scheduled enforce: %v", err)
-	}
+	return doc, true
 }
 
-// scheduledEdges handles warn + terminate rising edges and updates lastActive.
-// It does not re-apply AppLocker (caller already did, or syncScheduled will).
-func (l *Loop) scheduledEdges(ctx context.Context, doc policy.Document) error {
-	if l.sched == nil {
-		l.sched = &scheduledRuntime{}
+// syncScheduledAppLockerLocked re-applies expanded AppLocker when any block's
+// active state changed. Caller holds Loop.mu. Does not run warn/terminate.
+func (l *Loop) syncScheduledAppLockerLocked(ctx context.Context, doc policy.Document) error {
+	rt := l.ensureSched()
+	now := l.now()
+	needApply := false
+	rt.mu.Lock()
+	for _, block := range doc.ScheduledAppBlocks {
+		ev, err := schedule.Evaluate(block.Schedule(), now, block.WarnMinutes)
+		if err != nil {
+			rt.mu.Unlock()
+			return err
+		}
+		if rt.lastActive[block.SID] != ev.Active {
+			needApply = true
+		}
 	}
-	l.sched.ensure()
+	rt.mu.Unlock()
+	if !needApply {
+		return nil
+	}
+	version := l.Applied.Get()
+	expanded, err := expandScheduled(doc, now)
+	if err != nil {
+		return err
+	}
+	errs := l.applyDocument(ctx, version, expanded)
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", formatElementErrors(errs))
+	}
+	return nil
+}
+
+// scheduledEdges handles warn + terminate and updates lastActive.
+// Must not run under Loop.mu (PowerShell identity work).
+func (l *Loop) scheduledEdges(ctx context.Context, doc policy.Document) error {
+	rt := l.ensureSched()
 	now := l.now()
 	agentSID, _ := l.host().CurrentProcessSID()
 	for _, block := range doc.ScheduledAppBlocks {
@@ -159,7 +231,10 @@ func (l *Loop) scheduledEdges(ctx context.Context, doc policy.Document) error {
 		if !ev.Active && !ev.WarnAt.IsZero() && !ev.NextStart.IsZero() &&
 			!now.Before(ev.WarnAt) && now.Before(ev.NextStart) {
 			key := warnKey(block.SID, ev.NextStart)
-			if _, fired := l.sched.warnFired[key]; !fired {
+			rt.mu.Lock()
+			_, fired := rt.warnFired[key]
+			rt.mu.Unlock()
+			if !fired {
 				mins := block.WarnMinutes
 				if mins <= 0 {
 					mins = int(ev.NextStart.Sub(now).Round(time.Minute) / time.Minute)
@@ -172,54 +247,21 @@ func (l *Loop) scheduledEdges(ctx context.Context, doc policy.Document) error {
 				if err := l.warnSessions(ctx, block.SID, title, body); err != nil {
 					l.logf("policyapply: scheduled warn: %v", err)
 				} else {
-					l.sched.warnFired[key] = struct{}{}
+					rt.mu.Lock()
+					rt.warnFired[key] = struct{}{}
+					rt.mu.Unlock()
 				}
 			}
 		}
-		// While active, terminate matching processes every tick (idempotent:
-		// already-dead PIDs disappear). Do not gate on rising edge only — a
-		// failed first match (hash/path resolution) must recover on the next tick.
+		// While active, terminate matching processes every tick (idempotent).
 		if ev.Active {
-			if err := l.terminateMatching(ctx, block, agentSID); err != nil {
+			if err := l.terminateMatching(ctx, rt, block, agentSID); err != nil {
 				l.logf("policyapply: scheduled terminate: %v", err)
 			}
 		}
-		l.sched.lastActive[block.SID] = ev.Active
-	}
-	return nil
-}
-
-// syncScheduled runs edges then re-applies when any block's active state changed.
-func (l *Loop) syncScheduled(ctx context.Context, doc policy.Document) error {
-	if l.sched == nil {
-		l.sched = &scheduledRuntime{}
-	}
-	l.sched.ensure()
-	now := l.now()
-	needApply := false
-	for _, block := range doc.ScheduledAppBlocks {
-		ev, err := schedule.Evaluate(block.Schedule(), now, block.WarnMinutes)
-		if err != nil {
-			return err
-		}
-		if l.sched.lastActive[block.SID] != ev.Active {
-			needApply = true
-		}
-	}
-	if err := l.scheduledEdges(ctx, doc); err != nil {
-		return err
-	}
-	if !needApply {
-		return nil
-	}
-	version := l.Applied.Get()
-	expanded, err := expandScheduled(doc, now)
-	if err != nil {
-		return err
-	}
-	errs := l.applyDocument(ctx, version, expanded)
-	if len(errs) > 0 {
-		return fmt.Errorf("%s", formatElementErrors(errs))
+		rt.mu.Lock()
+		rt.lastActive[block.SID] = ev.Active
+		rt.mu.Unlock()
 	}
 	return nil
 }
@@ -246,33 +288,34 @@ func (l *Loop) warnSessions(ctx context.Context, userSID, title, body string) er
 	return first
 }
 
-func (l *Loop) terminateMatching(ctx context.Context, block policy.ScheduledAppBlock, agentSID string) error {
+func (l *Loop) terminateMatching(ctx context.Context, rt *scheduledRuntime, block policy.ScheduledAppBlock, agentSID string) error {
 	procs, err := l.host().EnumerateProcesses(ctx)
 	if err != nil {
 		return err
 	}
+	h := l.host()
 	var first error
 	for _, p := range procs {
 		if p.Protected || p.PID == 0 {
 			continue
 		}
-		// Scope by process owner SID (never other users / the agent).
 		if !strings.EqualFold(p.OwnerSID, block.SID) {
 			continue
 		}
 		if agentSID != "" && strings.EqualFold(p.OwnerSID, agentSID) {
 			continue
 		}
-		// Never touch session 0 (services). Owner SID already excludes other
-		// users; CreateProcessWithLogonW probes may run in a shared interactive
-		// session whose WTS user is not the child.
 		if p.SessionID == 0 {
 			continue
 		}
-		if !processMatchesRules(l.host(), p, block.Rules) {
+		path := strings.TrimSpace(p.Path)
+		if path == "" || !processMayMatchRules(path, block.Rules) {
 			continue
 		}
-		if err := l.host().TerminateProcess(ctx, p.PID); err != nil {
+		if !processMatchesRulesCached(h, rt, p, block.Rules) {
+			continue
+		}
+		if err := h.TerminateProcess(ctx, p.PID); err != nil {
 			if first == nil {
 				first = err
 			}
@@ -283,16 +326,43 @@ func (l *Loop) terminateMatching(ctx context.Context, block policy.ScheduledAppB
 	return first
 }
 
-func processMatchesRules(h Host, p HostProcess, rules []policy.AppLockerRule) bool {
+// processMayMatchRules is a cheap prefilter before AppLocker hash/publisher I/O.
+// Path matches and SourceFileName basename gates avoid hashing unrelated images.
+func processMayMatchRules(path string, rules []policy.AppLockerRule) bool {
+	base := winImageBase(path)
 	for _, r := range rules {
-		if ruleMatchesProcess(h, p, r) {
+		if rp := strings.TrimSpace(r.Path); rp != "" {
+			if pathsEqualFold(path, rp) {
+				return true
+			}
+		}
+		hasHash := strings.TrimSpace(r.SHA256) != ""
+		hasPub := strings.TrimSpace(r.Publisher) != ""
+		if !hasHash && !hasPub {
+			continue
+		}
+		if src := strings.TrimSpace(r.SourceFileName); src != "" {
+			if strings.EqualFold(base, src) {
+				return true
+			}
+			continue
+		}
+		// Hash/publisher without SourceFileName: must consider this image.
+		return true
+	}
+	return false
+}
+
+func processMatchesRulesCached(h Host, rt *scheduledRuntime, p HostProcess, rules []policy.AppLockerRule) bool {
+	for _, r := range rules {
+		if ruleMatchesProcessCached(h, rt, p, r) {
 			return true
 		}
 	}
 	return false
 }
 
-func ruleMatchesProcess(h Host, p HostProcess, r policy.AppLockerRule) bool {
+func ruleMatchesProcessCached(h Host, rt *scheduledRuntime, p HostProcess, r policy.AppLockerRule) bool {
 	path := strings.TrimSpace(p.Path)
 	if path == "" {
 		return false
@@ -302,14 +372,22 @@ func ruleMatchesProcess(h Host, p HostProcess, r policy.AppLockerRule) bool {
 			return true
 		}
 	}
+	if src := strings.TrimSpace(r.SourceFileName); src != "" {
+		if !strings.EqualFold(winImageBase(path), src) {
+			// Name gate: do not hash/publisher-check unrelated basenames.
+			if strings.TrimSpace(r.SHA256) != "" || strings.TrimSpace(r.Publisher) != "" {
+				return false
+			}
+		}
+	}
 	if want := strings.TrimSpace(r.SHA256); want != "" {
-		got, err := h.FileSHA256(path)
+		got, err := cachedFileSHA256(h, rt, path)
 		if err == nil && hashesEqual(got, want) {
 			return true
 		}
 	}
 	if want := strings.TrimSpace(r.Publisher); want != "" {
-		got, err := h.FilePublisher(path)
+		got, err := cachedFilePublisher(h, rt, path)
 		if err == nil && strings.EqualFold(strings.TrimSpace(got), want) {
 			return true
 		}
@@ -317,15 +395,99 @@ func ruleMatchesProcess(h Host, p HostProcess, r policy.AppLockerRule) bool {
 	return false
 }
 
+func ruleMatchesProcess(h Host, p HostProcess, r policy.AppLockerRule) bool {
+	// Test helper path without a runtime cache.
+	rt := &scheduledRuntime{}
+	rt.ensure()
+	return ruleMatchesProcessCached(h, rt, p, r)
+}
+
+func cachedFileSHA256(h Host, rt *scheduledRuntime, path string) (string, error) {
+	id, err := h.FileIdent(path)
+	if err != nil {
+		return "", err
+	}
+	key := strings.ToLower(winCleanPath(path))
+	mod := id.ModTime.UnixNano()
+	rt.mu.Lock()
+	rt.ensureLocked()
+	if ent, ok := rt.identCache[key]; ok && ent.hasHash && ent.size == id.Size && ent.modNano == mod {
+		hash := ent.hash
+		rt.mu.Unlock()
+		return hash, nil
+	}
+	rt.mu.Unlock()
+
+	hash, err := h.FileSHA256(path)
+	if err != nil {
+		return "", err
+	}
+	rt.mu.Lock()
+	ent := rt.identCache[key]
+	ent.size = id.Size
+	ent.modNano = mod
+	ent.hash = hash
+	ent.hasHash = true
+	rt.identCache[key] = ent
+	rt.mu.Unlock()
+	return hash, nil
+}
+
+func cachedFilePublisher(h Host, rt *scheduledRuntime, path string) (string, error) {
+	id, err := h.FileIdent(path)
+	if err != nil {
+		return "", err
+	}
+	key := strings.ToLower(winCleanPath(path))
+	mod := id.ModTime.UnixNano()
+	rt.mu.Lock()
+	rt.ensureLocked()
+	if ent, ok := rt.identCache[key]; ok && ent.hasPub && ent.size == id.Size && ent.modNano == mod {
+		pub := ent.pub
+		rt.mu.Unlock()
+		return pub, nil
+	}
+	rt.mu.Unlock()
+
+	pub, err := h.FilePublisher(path)
+	if err != nil {
+		return "", err
+	}
+	rt.mu.Lock()
+	ent := rt.identCache[key]
+	ent.size = id.Size
+	ent.modNano = mod
+	ent.pub = pub
+	ent.hasPub = true
+	rt.identCache[key] = ent
+	rt.mu.Unlock()
+	return pub, nil
+}
+
 func pathsEqualFold(a, b string) bool {
-	a = filepath.Clean(strings.ReplaceAll(a, "/", `\`))
-	b = filepath.Clean(strings.ReplaceAll(b, "/", `\`))
+	a = winCleanPath(a)
+	b = winCleanPath(b)
 	if strings.EqualFold(a, b) {
 		return true
 	}
 	// Basename fallback when enumeration only yielded an image name.
-	return strings.EqualFold(filepath.Base(a), filepath.Base(b)) &&
-		(strings.EqualFold(a, filepath.Base(a)) || strings.EqualFold(b, filepath.Base(b)))
+	ab, bb := winImageBase(a), winImageBase(b)
+	return strings.EqualFold(ab, bb) && (strings.EqualFold(a, ab) || strings.EqualFold(b, bb))
+}
+
+func winCleanPath(p string) string {
+	p = strings.ReplaceAll(p, "/", `\`)
+	return filepath.Clean(p)
+}
+
+// winImageBase returns the final path component using Windows separators so
+// unit tests on Linux still match AppLocker SourceFileName gates.
+func winImageBase(p string) string {
+	p = strings.ReplaceAll(strings.TrimSpace(p), "/", `\`)
+	if i := strings.LastIndex(p, `\`); i >= 0 {
+		return p[i+1:]
+	}
+	return p
 }
 
 func hashesEqual(a, b string) bool {
@@ -346,7 +508,7 @@ func (l *Loop) emitTerminateFact(userSID string, p HostProcess) {
 	title := truncateRunes(fmt.Sprintf("scheduled_block terminate pid=%d path=%s", p.PID, p.Path), 256)
 	ok := true
 	sess := fmt.Sprintf("%d", p.SessionID)
-	exe := filepath.Base(p.Path)
+	exe := winImageBase(p.Path)
 	pidU := p.PID
 	if pidU > math.MaxInt32 {
 		pidU = math.MaxInt32

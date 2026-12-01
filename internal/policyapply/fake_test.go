@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/barzoj/dad-joke/gen/go/agentapi"
 	"github.com/barzoj/dad-joke/internal/factsq"
@@ -71,6 +72,9 @@ type fakeHost struct {
 	terminateErr  error
 	fileHashes    map[string]string
 	filePubs      map[string]string
+	fileIdents    map[string]FileIdent
+	sha256Calls   int
+	publisherCalls int
 	notifications []string
 	notifyErr     error
 }
@@ -353,6 +357,7 @@ func (h *fakeHost) TerminateProcess(_ context.Context, pid uint32) error {
 func (h *fakeHost) FileSHA256(path string) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.sha256Calls++
 	if h.fileHashes != nil {
 		if v, ok := h.fileHashes[strings.ToLower(path)]; ok {
 			return v, nil
@@ -364,12 +369,25 @@ func (h *fakeHost) FileSHA256(path string) (string, error) {
 func (h *fakeHost) FilePublisher(path string) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.publisherCalls++
 	if h.filePubs != nil {
 		if v, ok := h.filePubs[strings.ToLower(path)]; ok {
 			return v, nil
 		}
 	}
 	return "", nil
+}
+
+func (h *fakeHost) FileIdent(path string) (FileIdent, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.fileIdents != nil {
+		if v, ok := h.fileIdents[strings.ToLower(path)]; ok {
+			return v, nil
+		}
+	}
+	// Stable default so cache hits across ticks when tests omit FileIdent.
+	return FileIdent{Size: 1, ModTime: time.Unix(1, 0).UTC()}, nil
 }
 
 func (h *fakeHost) NotifySession(_ context.Context, sessionID uint32, title, body string) error {
