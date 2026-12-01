@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/barzoj/dad-joke/gen/go/agentapi"
@@ -16,8 +15,8 @@ import (
 )
 
 // scheduledRuntime tracks warn/terminate edges so we fire once per window.
+// Access is serialized by Loop.mu (apply / enforce tick).
 type scheduledRuntime struct {
-	mu sync.Mutex
 	// warnFired keys: sid|unix(nextStart)
 	warnFired map[string]struct{}
 	// termFired keys: sid|unix(windowStart) — terminate once at transition

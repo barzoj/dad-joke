@@ -157,16 +157,6 @@ func (l *Loop) restoreLogonHours(sid string, man *Manifest) error {
 	return nil
 }
 
-func (l *Loop) safeEnforceLogonHours(ctx context.Context) {
-	// Kept for tests that call the logon-hours tick directly.
-	if err := ctx.Err(); err != nil {
-		return
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.safeEnforceLogonHoursLocked(ctx)
-}
-
 func (l *Loop) enforceOwnedLogonHours(ctx context.Context, man *Manifest) error {
 	if len(man.LogonHours) == 0 {
 		return nil
