@@ -132,6 +132,12 @@ jobs:
             throw "version output mismatch"
           }
 
+      - name: Verify VERSIONINFO resource (smoke)
+        run: |
+          .\scripts\verify-versioninfo.ps1 `
+            -Exe ".\dad-joke.exe" `
+            -Version "${{ steps.meta.outputs.version }}"
+
       - name: Package release artifacts (dry-run for AC-03)
         run: |
           .\scripts\package-release.ps1 `

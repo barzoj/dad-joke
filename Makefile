@@ -9,7 +9,7 @@ RELEASE_API_URL ?= https://api.github.com/repos/barzoj/dad-joke/releases/latest
 
 LDFLAGS := -X $(PKG).Version=$(VERSION) -X $(PKG).Commit=$(COMMIT) -X $(PKG).ReleaseAPIURL=$(RELEASE_API_URL)
 
-.PHONY: test cover build build-windows build-server vet generate
+.PHONY: test cover build build-windows build-server vet generate winres
 
 # TypeSpec → OpenAPI 3.0.0 → oapi-codegen. Output under gen/ (gitignored).
 generate:
@@ -17,6 +17,15 @@ generate:
 	npm run generate:typespec
 	mkdir -p gen/go/agentapi gen/go/controlapi
 	go generate ./api
+
+# Windows VERSIONINFO .syso for cmd/dad-joke (gitignored; from VERSION / release tag).
+winres:
+	go tool go-winres make \
+		--in cmd/dad-joke/winres/winres.json \
+		--out cmd/dad-joke/rsrc \
+		--arch amd64 \
+		--file-version "$(VERSION)" \
+		--product-version "$(VERSION)"
 
 test:
 	CGO_ENABLED=0 go test ./...
@@ -33,7 +42,7 @@ vet:
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o dad-joke ./cmd/dad-joke
 
-build-windows:
+build-windows: winres
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o dad-joke.exe ./cmd/dad-joke
 
 build-server:

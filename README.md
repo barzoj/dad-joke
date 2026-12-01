@@ -360,9 +360,12 @@ make generate   # TypeSpec → OpenAPI → oapi-codegen (gen/ is gitignored)
 make test       # go test ./...
 make vet
 make build      # local dad-joke binary
+make build-windows  # windows/amd64 exe + VERSIONINFO (go-winres from VERSION)
 make build-server
 make cover      # race + coverage floor (needs CGO; set DAD_JOKE_MONGODB_URI for DAL tests)
 ```
+
+Windows agent builds (`scripts/build.ps1`, `make build-windows`, CI/release) embed a PE `VERSIONINFO` resource via pinned `go tool go-winres` so Explorer / Task Manager show `FileDescription` (`Dad Joke Parental Control Agent`), `ProductName` (`Dad Joke`), `CompanyName` / `LegalCopyright` (`Barzoj B.V.`), `OriginalFilename` (`dad-joke.exe`), and `FileVersion` / `ProductVersion` from the same build version as `-ldflags` (dev default `0.0.1-dev`; release tags strip a leading `v`). Generated `*.syso` files are gitignored and produced at build time; plain `go build` / `go test` without the generator still work (including non-Windows targets).
 
 Agent and review guidance: [`AGENTS.md`](AGENTS.md). Canonical architecture: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 

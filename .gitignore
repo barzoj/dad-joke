@@ -5,6 +5,10 @@
 /server
 /dist/
 
+# Per-build Windows resources (VERSIONINFO from go-winres; regenerate via scripts/build.ps1)
+*.syso
+
+
 # Generated API artifacts (TypeSpec → OpenAPI → oapi-codegen)
 /gen/
 /node_modules/

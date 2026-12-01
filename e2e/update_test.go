@@ -145,12 +145,14 @@ func buildVersionedExe(t *testing.T, version, outPath string) {
 			t.Fatal(err)
 		}
 	}
-	pkg := "github.com/barzoj/dad-joke/internal/buildinfo"
-	ldflags := fmt.Sprintf("-X %s.Version=%s -X %s.Commit=e2e -X %s.ReleaseAPIURL=http://127.0.0.1/unused",
-		pkg, version, pkg, pkg)
-	cmd := exec.Command("go", "build", "-trimpath", "-ldflags", ldflags, "-o", outPath, "./cmd/dad-joke")
+	// Use scripts/build.ps1 so VERSIONINFO matches -Version (same path as CI/release).
+	script := filepath.Join(modRoot, "scripts", "build.ps1")
+	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-File", script,
+		"-Version", version,
+		"-Commit", "e2e",
+		"-ReleaseAPIURL", "http://127.0.0.1/unused",
+		"-Output", outPath)
 	cmd.Dir = modRoot
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=windows", "GOARCH=amd64")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("build %s: %v\n%s", version, err, out)
