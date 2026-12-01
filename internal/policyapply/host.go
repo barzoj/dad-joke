@@ -37,7 +37,8 @@ type Host interface {
 	EnumerateProcesses(ctx context.Context) ([]HostProcess, error)
 	// TerminateProcess terminates pid; must refuse protected / self.
 	TerminateProcess(ctx context.Context, pid uint32) error
-	// FileSHA256 returns the SHA-256 hex (optional 0x prefix) of path.
+	// FileSHA256 returns the AppLocker FileHash SHA256 Data for path
+	// (optional 0x prefix), matching Get-AppLockerFileInformation.
 	FileSHA256(path string) (string, error)
 	// FilePublisher returns the Authenticode publisher subject, or "".
 	FilePublisher(path string) (string, error)

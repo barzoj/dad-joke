@@ -258,30 +258,22 @@ func (l *Loop) terminateMatching(ctx context.Context, block policy.ScheduledAppB
 	if err != nil {
 		return err
 	}
-	sessions, err := l.host().EnumerateSessions(ctx)
-	if err != nil {
-		return err
-	}
-	sessionOf := map[uint32]string{}
-	for _, s := range sessions {
-		sessionOf[s.ID] = s.UserSID
-	}
 	var first error
 	for _, p := range procs {
 		if p.Protected || p.PID == 0 {
 			continue
 		}
+		// Scope by process owner SID (never other users / the agent).
 		if !strings.EqualFold(p.OwnerSID, block.SID) {
 			continue
 		}
 		if agentSID != "" && strings.EqualFold(p.OwnerSID, agentSID) {
 			continue
 		}
-		// Only the target SID's interactive sessions (never session 0).
+		// Never touch session 0 (services). Owner SID already excludes other
+		// users; CreateProcessWithLogonW probes may run in a shared interactive
+		// session whose WTS user is not the child.
 		if p.SessionID == 0 {
-			continue
-		}
-		if sid, ok := sessionOf[p.SessionID]; ok && !strings.EqualFold(sid, block.SID) {
 			continue
 		}
 		if !processMatchesRules(l.host(), p, block.Rules) {

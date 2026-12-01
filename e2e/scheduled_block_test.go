@@ -26,11 +26,12 @@ func TestScheduledBlock_TerminateOnlyTargetUser(t *testing.T) {
 	hash := extractAppLockerHashData(t, denyXML)
 
 	// Start probes for both users before the window applies.
-	pidTarget, err := startAsUserAsync(t, user, pass, probe, []string{"-n", "120", "127.0.0.1"})
+	// Long-lived ping so natural exit cannot race apply+terminate (~minutes).
+	pidTarget, err := startAsUserAsync(t, user, pass, probe, []string{"-n", "600", "127.0.0.1"})
 	if err != nil {
 		t.Fatalf("start target probe: %v", err)
 	}
-	pidOther, err := startAsUserAsync(t, other, otherPass, probe, []string{"-n", "120", "127.0.0.1"})
+	pidOther, err := startAsUserAsync(t, other, otherPass, probe, []string{"-n", "600", "127.0.0.1"})
 	if err != nil {
 		t.Fatalf("start other probe: %v", err)
 	}

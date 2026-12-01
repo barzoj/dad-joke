@@ -4,8 +4,6 @@ package policyapply
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"strings"
@@ -70,12 +68,26 @@ func (osHost) TerminateProcess(_ context.Context, pid uint32) error {
 }
 
 func (osHost) FileSHA256(path string) (string, error) {
-	raw, err := os.ReadFile(path) // #nosec G304 -- process image path
+	// AppLocker FileHash Data is not raw content SHA-256; use the same
+	// Get-AppLockerFileInformation hash the policy converter expects.
+	script := fmt.Sprintf(
+		`$ErrorActionPreference='Stop'; $fi=Get-AppLockerFileInformation -Path %s; foreach($h in @($fi.Hash)){ if($h.HashType.ToString() -match 'SHA256'){ Write-Output $h.HashData; break } }`,
+		powershellQuote(path),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := runHiddenPowerShell(ctx, script)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(raw)
-	return "0x" + hex.EncodeToString(sum[:]), nil
+	hash := strings.TrimSpace(out)
+	if hash == "" {
+		return "", fmt.Errorf("no AppLocker SHA256 for %s", path)
+	}
+	if !strings.HasPrefix(strings.ToLower(hash), "0x") {
+		hash = "0x" + hash
+	}
+	return hash, nil
 }
 
 func (osHost) FilePublisher(path string) (string, error) {

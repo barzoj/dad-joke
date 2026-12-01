@@ -73,7 +73,11 @@ func TestScheduledEdges_WarnAndTerminate(t *testing.T) {
 	dir := t.TempDir()
 	host := newFakeHost()
 	host.processSID = "S-1-5-18"
-	host.sessions = []HostSession{{ID: 2, UserSID: testChildSID, State: "active"}}
+	// CPWL hosted-runner shape: process token is the child, WTS session user is not.
+	host.sessions = []HostSession{
+		{ID: 2, UserSID: "S-1-5-21-9-9-9-500", State: "active"},
+		{ID: 4, UserSID: testChildSID, State: "active"},
+	}
 	probe := `C:\Program Files\Games\probe.exe`
 	host.procs = []HostProcess{{
 		PID: 4242, SessionID: 2, OwnerSID: testChildSID, Path: probe,
@@ -84,6 +88,10 @@ func TestScheduledEdges_WarnAndTerminate(t *testing.T) {
 	// Other user's matching process must not be touched.
 	host.procs = append(host.procs, HostProcess{
 		PID: 99, SessionID: 3, OwnerSID: "S-1-5-21-9-9-9-1001", Path: probe,
+	})
+	// Session 0 service-like process with matching owner must not be touched.
+	host.procs = append(host.procs, HostProcess{
+		PID: 7, SessionID: 0, OwnerSID: testChildSID, Path: probe,
 	})
 
 	q := &fakeQueue{}
@@ -123,7 +131,7 @@ func TestScheduledEdges_WarnAndTerminate(t *testing.T) {
 		t.Fatal("expected terminate fact")
 	}
 
-	// Warn path: 10 minutes before start.
+	// Warn path: 10 minutes before start (toast goes to the child's session).
 	host.terminated = nil
 	loop.sched = nil
 	loop.Now = func() time.Time {

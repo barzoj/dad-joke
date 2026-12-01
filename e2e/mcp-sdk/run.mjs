@@ -207,10 +207,11 @@ async function main() {
 
     res = await callTool(client, "manage_profile", { action: "list" });
     payload = structuredPayload(res);
-    const profiles = assertArrayField(payload, "profiles", 3);
+    const profiles = assertArrayField(payload, "profiles", 4);
     const gotProfileIDs = profiles.map((p) => p.id).sort();
     const wantProfileIDs = [
       "builtin:block_exe",
+      "builtin:games_evening",
       "builtin:lockdown_ui",
       "builtin:school_hours",
     ];
