@@ -147,13 +147,14 @@ func (l *Loop) reconcileDrift(ctx context.Context) error {
 		l.mu.Unlock()
 		return err
 	}
-	appliedAt := l.now()
+	// Stamp only when this apply writes scheduled block rules; never on inactive
+	// install/drift (that must not let a converter 8001 satisfy confirm later).
+	if anyScheduledActive(evals) {
+		l.markScheduledRulesApplied(time.Now())
+	}
 	if errs := l.applyDocument(ctx, version, expanded); len(errs) > 0 {
 		l.mu.Unlock()
 		return fmt.Errorf("drift re-apply: %s", formatElementErrors(errs))
-	}
-	if anyScheduledActive(evals) {
-		l.markScheduledRulesApplied(appliedAt)
 	}
 	l.Applied.Set(version)
 	l.emitDrift(cfg, version, reasons)
@@ -229,14 +230,15 @@ func (l *Loop) applyDesiredLocked(ctx context.Context) (time.Time, []scheduledBl
 		l.emitResult(cfg, applied, false, err.Error())
 		return time.Time{}, nil, nil
 	}
-	appliedAt := l.now()
+	// Stamp only when this apply writes scheduled block rules (active window).
+	// Inactive install must not stamp — converter 8001s then must not confirm.
+	if anyScheduledActive(evals) {
+		l.markScheduledRulesApplied(time.Now())
+	}
 	errs := l.applyDocument(ctx, version, expanded)
 	if len(errs) > 0 {
 		l.emitResult(cfg, applied, false, formatElementErrors(errs))
 		return time.Time{}, nil, nil
-	}
-	if anyScheduledActive(evals) {
-		l.markScheduledRulesApplied(appliedAt)
 	}
 	l.Applied.Set(version)
 	// Warn/terminate run outside Loop.mu (see reconcile / safeEnforcePolicy).

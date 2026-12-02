@@ -19,9 +19,6 @@ import (
 const (
 	defaultEnforceConfirmTimeout = 45 * time.Second
 	defaultEnforceConfirmPoll    = 500 * time.Millisecond
-	// When no apply was observed this process (restart inside a window), look
-	// for a recent 8001 as the equivalent verified check.
-	enforceConfirmLookback = 2 * time.Minute
 )
 
 // scheduledRuntime tracks warn edges, last active state, and file-identity cache.
@@ -35,11 +32,12 @@ type scheduledRuntime struct {
 	lastActive map[string]bool
 	// identCache keys: lower(clean path) → cached AppLocker hash/publisher
 	identCache map[string]cachedFileIdent
-	// rulesAppliedAt is when we last wrote AppLocker for scheduled activation
-	// (zero → no apply this process; confirm uses lookback).
+	// rulesAppliedAt is wall-clock time stamped immediately before the apply
+	// that writes scheduled block rules for this activation. Zero means no such
+	// apply yet — confirm must not fall back to a lookback (stale install 8001).
 	rulesAppliedAt time.Time
 	// enforceConfirmed is true once 8001 newer than rulesAppliedAt was seen
-	// for the current rules generation (cleared on each new apply).
+	// and effective policy still contains the scheduled deny rules.
 	enforceConfirmed bool
 	// unconfirmedFactEmitted avoids repeating the unconfirmed fact every tick.
 	unconfirmedFactEmitted bool
@@ -234,6 +232,10 @@ func (l *Loop) scheduledDocLocked() (policy.Document, bool) {
 // syncScheduledAppLockerLocked converges owned SrpV2 Exe to expandFromEvals(evals).
 // Idempotent: inactive desired with scheduled denies still owned ⇒ remove them.
 // Does not use lastActive. Caller holds Loop.mu. Does not run warn/terminate.
+//
+// When the window is active but this process has no activation stamp yet (restart
+// inside a window / equal desired), forces a re-apply so confirmation can wait on
+// an 8001 strictly after that write — never a lookback over install-time events.
 func (l *Loop) syncScheduledAppLockerLocked(ctx context.Context, doc policy.Document, evals []scheduledBlockEval) error {
 	expanded, err := expandFromEvals(doc, evals)
 	if err != nil {
@@ -248,22 +250,35 @@ func (l *Loop) syncScheduledAppLockerLocked(ctx context.Context, doc policy.Docu
 		return err
 	}
 	prevExe := ExtractExePolicyFromOwned(man.machineOwned())
-	if exePolicyEqual(desiredExe, prevExe) {
+	active := anyScheduledActive(evals)
+	force := active && !l.hasActivationStamp()
+	if exePolicyEqual(desiredExe, prevExe) && !force {
 		return nil
 	}
-	appliedAt := l.now()
+	// Stamp immediately before the write that adds/refreshes scheduled block rules.
+	// Wall clock (not Loop.Now) so Event Log TimeCreated compares correctly.
+	if active {
+		l.markScheduledRulesApplied(time.Now())
+	}
 	version := l.Applied.Get()
 	errs := l.applyDocument(ctx, version, expanded)
 	if len(errs) > 0 {
 		return fmt.Errorf("%s", formatElementErrors(errs))
 	}
-	l.markScheduledRulesApplied(appliedAt)
 	return nil
 }
 
-// markScheduledRulesApplied records that AppLocker was written for scheduled
-// activation. Clears enforcement confirmation so terminate waits for a fresh 8001.
-// Caller may hold Loop.mu; only touches sched.mu.
+// hasActivationStamp reports whether rulesAppliedAt is set for this activation.
+func (l *Loop) hasActivationStamp() bool {
+	rt := l.ensureSched()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return !rt.rulesAppliedAt.IsZero()
+}
+
+// markScheduledRulesApplied records wall-clock time immediately before the apply
+// that writes scheduled block rules. Clears enforcement confirmation so terminate
+// waits for a fresh 8001 after this stamp. Caller may hold Loop.mu; only touches sched.mu.
 func (l *Loop) markScheduledRulesApplied(appliedAt time.Time) {
 	rt := l.ensureSched()
 	rt.mu.Lock()
@@ -292,10 +307,10 @@ func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.T
 	agentSID, _ := l.host().CurrentProcessSID()
 
 	// Terminate only after confirm success or the documented timeout (nil error).
-	// Any other ensure error (e.g. ctx cancel) skips terminate this tick.
+	// Any other ensure error (e.g. ctx cancel, missing activation stamp) skips terminate.
 	canTerminate := true
 	if anyScheduledActive(evals) {
-		if err := l.ensureEnforcementBeforeTerminate(ctx); err != nil {
+		if err := l.ensureEnforcementBeforeTerminate(ctx, evals); err != nil {
 			l.logf("policyapply: scheduled enforce confirm: %v", err)
 			canTerminate = false
 		}
@@ -342,11 +357,13 @@ func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.T
 	return nil
 }
 
-// ensureEnforcementBeforeTerminate waits for AppLocker 8001 newer than the last
-// scheduled rules apply. On timeout it still returns nil (caller terminates),
+// ensureEnforcementBeforeTerminate waits for AppLocker 8001 newer than the
+// activation-apply stamp and checks effective policy still contains the
+// scheduled deny rules. On timeout it still returns nil (caller terminates),
 // emits one unconfirmed fact, and leaves enforceConfirmed false so the next
-// tick retries confirmation. Must not run under Loop.mu.
-func (l *Loop) ensureEnforcementBeforeTerminate(ctx context.Context) error {
+// tick retries confirmation. Missing activation stamp or ctx cancel → error
+// (caller skips terminate). Must not run under Loop.mu.
+func (l *Loop) ensureEnforcementBeforeTerminate(ctx context.Context, evals []scheduledBlockEval) error {
 	rt := l.ensureSched()
 	rt.mu.Lock()
 	if rt.enforceConfirmed {
@@ -356,7 +373,8 @@ func (l *Loop) ensureEnforcementBeforeTerminate(ctx context.Context) error {
 	since := rt.rulesAppliedAt
 	rt.mu.Unlock()
 	if since.IsZero() {
-		since = l.now().Add(-enforceConfirmLookback)
+		// No lookback: an install-time 8001 must never satisfy confirm.
+		return fmt.Errorf("scheduled AppLocker activation apply not stamped")
 	}
 
 	timeout := l.EnforceConfirmTimeout
@@ -374,16 +392,20 @@ func (l *Loop) ensureEnforcementBeforeTerminate(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ok, err := l.host().AppLockerPolicyAppliedSince(ctx, since)
+		ok, err := l.enforcementConfirmsNewRules(ctx, since, evals)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			l.logf("policyapply: AppLocker 8001 poll: %v", err)
+			l.logf("policyapply: AppLocker enforce confirm poll: %v", err)
 		} else if ok {
+			confirmedAt := time.Now()
 			rt.mu.Lock()
 			rt.enforceConfirmed = true
 			rt.mu.Unlock()
+			l.emitEnforcementConfirmedFact(since, confirmedAt)
+			l.logf("policyapply: scheduled enforcement confirmed since=%s at=%s",
+				since.UTC().Format(time.RFC3339Nano), confirmedAt.UTC().Format(time.RFC3339Nano))
 			return nil
 		}
 		if !time.Now().Before(deadline) {
@@ -405,18 +427,93 @@ func (l *Loop) ensureEnforcementBeforeTerminate(ctx context.Context) error {
 	}
 	rt.mu.Unlock()
 	if emit {
-		l.emitEnforcementUnconfirmedFact()
+		l.emitEnforcementUnconfirmedFact(since)
 	}
 	return nil
 }
 
-func (l *Loop) emitEnforcementUnconfirmedFact() {
+// enforcementConfirmsNewRules is true when an 8001 exists strictly after since
+// and effective AppLocker XML still contains the active scheduled deny rules.
+func (l *Loop) enforcementConfirmsNewRules(ctx context.Context, since time.Time, evals []scheduledBlockEval) (bool, error) {
+	ok, err := l.host().AppLockerPolicyAppliedSince(ctx, since)
+	if err != nil || !ok {
+		return false, err
+	}
+	xml, err := l.host().GetAppLockerPolicyXML(ctx)
+	if err != nil {
+		return false, err
+	}
+	if !xmlContainsScheduledRules(xml, evals) {
+		return false, nil
+	}
+	return true, nil
+}
+
+// xmlContainsScheduledRules reports whether effective AppLocker XML includes
+// evidence of the active scheduled deny rules (hash / path / publisher).
+func xmlContainsScheduledRules(xml string, evals []scheduledBlockEval) bool {
+	lower := strings.ToLower(xml)
+	for _, be := range evals {
+		if !be.Ev.Active {
+			continue
+		}
+		for _, r := range be.Block.Rules {
+			if h := strings.TrimSpace(r.SHA256); h != "" {
+				norm := strings.ToLower(strings.TrimPrefix(h, "0x"))
+				if norm != "" && strings.Contains(lower, norm) {
+					return true
+				}
+			}
+			if p := strings.TrimSpace(r.Path); p != "" {
+				if strings.Contains(lower, strings.ToLower(p)) {
+					return true
+				}
+			}
+			if pub := strings.TrimSpace(r.Publisher); pub != "" {
+				if strings.Contains(lower, strings.ToLower(pub)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (l *Loop) emitEnforcementConfirmedFact(since, confirmedAt time.Time) {
+	cfg, err := l.loadConfig()
+	if err != nil {
+		l.logf("policyapply: skip confirmed fact (config): %v", err)
+		return
+	}
+	title := truncateRunes(fmt.Sprintf(
+		"scheduled_block enforcement confirmed since=%s at=%s",
+		since.UTC().Format(time.RFC3339Nano),
+		confirmedAt.UTC().Format(time.RFC3339Nano),
+	), 256)
+	ok := true
+	l.enqueueFact(cfg, agentapi.FactItem{
+		Ts:     confirmedAt.UTC(),
+		Kind:   agentapi.PolicyResult,
+		Plugin: pluginName,
+		DurS:   0,
+		Data: agentapi.FactData{
+			Ok:    &ok,
+			Title: &title,
+		},
+	})
+}
+
+func (l *Loop) emitEnforcementUnconfirmedFact(since time.Time) {
 	cfg, err := l.loadConfig()
 	if err != nil {
 		l.logf("policyapply: skip unconfirmed fact (config): %v", err)
 		return
 	}
-	title := "scheduled_block enforcement unconfirmed; terminated anyway"
+	title := truncateRunes(fmt.Sprintf(
+		"scheduled_block enforcement unconfirmed; terminated anyway since=%s at=%s",
+		since.UTC().Format(time.RFC3339Nano),
+		time.Now().UTC().Format(time.RFC3339Nano),
+	), 256)
 	ok := false
 	l.enqueueFact(cfg, agentapi.FactItem{
 		Ts:     l.now().UTC(),
@@ -681,7 +778,11 @@ func (l *Loop) emitTerminateFact(userSID string, p HostProcess) {
 		l.logf("policyapply: skip terminate fact (config): %v", err)
 		return
 	}
-	title := truncateRunes(fmt.Sprintf("scheduled_block terminate pid=%d path=%s", p.PID, p.Path), 256)
+	title := truncateRunes(fmt.Sprintf(
+		"scheduled_block terminate pid=%d path=%s at=%s",
+		p.PID, p.Path, l.now().UTC().Format(time.RFC3339Nano),
+	), 256)
+	l.logf("policyapply: %s", title)
 	ok := true
 	sess := fmt.Sprintf("%d", p.SessionID)
 	exe := winImageBase(p.Path)

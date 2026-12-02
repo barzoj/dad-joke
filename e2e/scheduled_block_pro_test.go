@@ -87,6 +87,11 @@ func TestScheduledBlockPro_WarnTerminateDenyThenAllow(t *testing.T) {
 		},
 	}
 	mock := startMockPolicyAPI(t)
+	t.Cleanup(func() {
+		if t.Failed() {
+			dumpScheduledBlockDiagnostics(t, mock, startAt)
+		}
+	})
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
 	mock.waitApplied(t, 1, 180*time.Second)
@@ -118,10 +123,12 @@ func TestScheduledBlockPro_WarnTerminateDenyThenAllow(t *testing.T) {
 	deadline := time.Now().Add(90 * time.Second)
 	for processAlive(t, pid) {
 		if time.Now().After(deadline) {
+			dumpScheduledBlockDiagnostics(t, mock, startAt)
 			t.Fatalf("probe still alive after scheduled window start (pid=%d sess=%d)", pid, gotSess)
 		}
 		time.Sleep(time.Second)
 	}
+	dumpScheduledBlockDiagnostics(t, mock, startAt)
 	if !mock.hasScheduledTerminateFactForPID(pid) {
 		t.Fatalf("expected scheduled_block terminate policy.result naming pid=%d; facts=%v", pid, mock.factsSnapshot())
 	}
@@ -323,6 +330,30 @@ func assertConsoleSessionDeniedByAppLocker(t *testing.T, sessionID uint32, exe s
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+}
+
+// dumpScheduledBlockDiagnostics logs agent facts and AppLocker 8001/8004 so a
+// failed Pro run can quote confirm time, terminate time, and unconfirmed facts.
+func dumpScheduledBlockDiagnostics(t *testing.T, mock *mockPolicyAPI, windowStart time.Time) {
+	t.Helper()
+	t.Logf("scheduled-block facts=%v", mock.factsSnapshot())
+	since := windowStart.Add(-5 * time.Minute).UTC().Format(time.RFC3339Nano)
+	out, err := powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='SilentlyContinue'
+$since = [datetime]::Parse(%s, [cultureinfo]::InvariantCulture).ToLocalTime()
+Get-WinEvent -FilterHashtable @{
+  LogName = 'Microsoft-Windows-AppLocker/EXE and DLL'
+  Id = 8001,8004
+  StartTime = $since
+} -MaxEvents 30 -ErrorAction SilentlyContinue |
+  Sort-Object TimeCreated |
+  ForEach-Object { '{0:o} id={1} {2}' -f $_.TimeCreated.ToUniversalTime(), $_.Id, ($_.Message -replace '\s+',' ').Substring(0, [Math]::Min(120, $_.Message.Length)) }
+`, quotePS(since)))
+	if err != nil {
+		t.Logf("AppLocker 8001/8004 dump err=%v out=%s", err, out)
+		return
+	}
+	t.Logf("AppLocker 8001/8004 since %s:\n%s", since, out)
 }
 
 func isAppLockerCreateDeniedString(err error) bool {

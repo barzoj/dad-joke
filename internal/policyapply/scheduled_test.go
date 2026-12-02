@@ -14,6 +14,125 @@ import (
 
 const testChildSID = "S-1-5-21-1-2-3-1001"
 
+func scheduledXMLWithHash(hash string) string {
+	norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(hash)), "0x")
+	return `<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode="Enabled"><FileHashRule Id="{x}" Name="deny" UserOrGroupSid="S-1-1-0" Action="Deny"><Conditions><FileHashCondition><FileHash Type="SHA256" Data="0x` + norm + `" SourceFileName="probe.exe" /></FileHashCondition></Conditions></FileHashRule></RuleCollection></AppLockerPolicy>`
+}
+
+func TestScheduledTerminate_Install8001DoesNotConfirmActivation(t *testing.T) {
+	t.Parallel()
+	// Reproduces the Pro E2E failure: converter 8001 from inactive install must
+	// not satisfy confirm; terminate waits for an 8001 after the activation apply.
+	host := newFakeHost()
+	host.processSID = "S-1-5-18"
+	host.appIDAlreadyRunning = true
+	install8001 := time.Now().Add(-90 * time.Second)
+	host.confirmEventAt = install8001
+
+	hash := "0x" + strings.Repeat("ab", 32)
+	doc := scheduledBlockPolicyDoc(t)
+	api := &fakeAPI{body: policyBody(1, doc)}
+	l, q := testLoop(t, host, api)
+	l.EnforceConfirmTimeout = 1500 * time.Millisecond
+	l.EnforceConfirmPoll = 15 * time.Millisecond
+
+	// (1) Install / apply while window inactive — may produce an 8001, must not stamp.
+	l.Now = func() time.Time {
+		return time.Date(2026, time.March, 2, 12, 0, 0, 0, time.UTC)
+	}
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if l.hasActivationStamp() {
+		t.Fatal("inactive install must not stamp rulesAppliedAt")
+	}
+	if strings.Contains(host.appLockerXML, "FileHashRule") {
+		t.Fatal("inactive install must not write scheduled deny rules")
+	}
+
+	probe := `C:\Program Files\Games\probe.exe`
+	host.fileHashes = map[string]string{strings.ToLower(probe): hash}
+	host.procs = []HostProcess{{
+		PID: 4242, SessionID: 2, OwnerSID: testChildSID, Path: probe,
+	}}
+
+	// (2) Window becomes active: sync stamps then applies; install 8001 is stale.
+	l.Now = func() time.Time {
+		return time.Date(2026, time.March, 2, 21, 0, 0, 0, time.UTC)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.safeEnforcePolicy(context.Background())
+	}()
+
+	deadline := time.Now().Add(800 * time.Millisecond)
+	for {
+		host.mu.Lock()
+		calls := host.confirmCalls
+		terminated := len(host.terminated)
+		host.mu.Unlock()
+		if calls > 0 && terminated == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected confirm polls with no terminate while only install 8001 exists; calls=%d terminated=%d", calls, terminated)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	rt := l.ensureSched()
+	rt.mu.Lock()
+	stamp := rt.rulesAppliedAt
+	rt.mu.Unlock()
+	if stamp.IsZero() {
+		t.Fatal("activation apply must stamp rulesAppliedAt")
+	}
+	if !stamp.After(install8001) {
+		t.Fatalf("activation stamp %s must be after install 8001 %s", stamp, install8001)
+	}
+	ok, err := host.AppLockerPolicyAppliedSince(context.Background(), stamp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("install-time 8001 must not confirm against activation stamp")
+	}
+	host.mu.Lock()
+	if len(host.terminated) != 0 {
+		host.mu.Unlock()
+		t.Fatal("terminate must wait for 8001 after activation apply")
+	}
+	// (3) Real block-apply 8001 arrives after the stamp.
+	host.confirmEventAt = stamp.Add(5 * time.Millisecond)
+	host.mu.Unlock()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("safeEnforcePolicy did not finish after post-activation 8001")
+	}
+	host.mu.Lock()
+	terminated := append([]uint32(nil), host.terminated...)
+	host.mu.Unlock()
+	if len(terminated) != 1 || terminated[0] != 4242 {
+		t.Fatalf("terminated=%v want [4242] after post-activation 8001", terminated)
+	}
+	rt.mu.Lock()
+	confirmed := rt.enforceConfirmed
+	rt.mu.Unlock()
+	if !confirmed {
+		t.Fatal("must mark enforcement confirmed after post-activation 8001")
+	}
+	if q.hasTitleContaining("enforcement unconfirmed") {
+		t.Fatal("must not take unconfirmed path when activation 8001 arrives")
+	}
+	if !q.hasTitleContaining("enforcement confirmed") {
+		t.Fatal("expected enforcement confirmed fact")
+	}
+}
+
 func TestScheduledTerminate_SkipOnConfirmCtxCancel(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -54,6 +173,7 @@ func TestScheduledTerminate_SkipOnConfirmCtxCancel(t *testing.T) {
 			WarnMinutes: 0,
 		}},
 	}
+	host.appLockerXML = scheduledXMLWithHash(hash)
 	loop.markScheduledRulesApplied(loop.now().Add(-time.Second))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -149,6 +269,7 @@ func TestAppLockerPolicyAppliedSince_RejectsStaleEvent(t *testing.T) {
 			WarnMinutes: 0,
 		}},
 	}
+	host2.appLockerXML = scheduledXMLWithHash(hash)
 	loop.markScheduledRulesApplied(applyAt)
 	if err := callScheduledEdges(t, loop, doc); err != nil {
 		t.Fatal(err)
@@ -174,6 +295,7 @@ func TestScheduledTerminate_NeverBeforeEnforcementConfirm(t *testing.T) {
 	probe := `C:\Program Files\Games\probe.exe`
 	hash := "0x" + strings.Repeat("cd", 32)
 	host.fileHashes = map[string]string{strings.ToLower(probe): hash}
+	host.appLockerXML = scheduledXMLWithHash(hash)
 	host.procs = []HostProcess{{
 		PID: 4242, SessionID: 2, OwnerSID: testChildSID, Path: probe,
 	}}
@@ -253,6 +375,7 @@ func TestScheduledTerminate_UnconfirmedTimeoutStillTerminates(t *testing.T) {
 	probe := `C:\Program Files\Games\probe.exe`
 	hash := "0x" + strings.Repeat("cd", 32)
 	host.fileHashes = map[string]string{strings.ToLower(probe): hash}
+	host.appLockerXML = scheduledXMLWithHash(hash)
 	host.procs = []HostProcess{{
 		PID: 4242, SessionID: 2, OwnerSID: testChildSID, Path: probe,
 	}}
@@ -309,6 +432,7 @@ func TestScheduledTerminate_UnconfirmedTimeoutStillTerminates(t *testing.T) {
 	host.confirmCalls = 0
 	host.eventLog = nil
 	host.terminated = nil
+	host.appLockerXML = scheduledXMLWithHash(hash)
 	host.procs = []HostProcess{{
 		PID: 4243, SessionID: 2, OwnerSID: testChildSID, Path: probe,
 	}}
@@ -408,12 +532,14 @@ func TestScheduledEdges_WarnAndTerminate(t *testing.T) {
 		{ID: 4, UserSID: testChildSID, State: "active"},
 	}
 	probe := `C:\Program Files\Games\probe.exe`
+	hash := "0x" + strings.Repeat("cd", 32)
 	host.procs = []HostProcess{{
 		PID: 4242, SessionID: 2, OwnerSID: testChildSID, Path: probe,
 	}}
 	host.fileHashes = map[string]string{
-		strings.ToLower(probe): "0x" + strings.Repeat("cd", 32),
+		strings.ToLower(probe): hash,
 	}
+	host.appLockerXML = scheduledXMLWithHash(hash)
 	// Other user's matching process must not be touched.
 	host.procs = append(host.procs, HostProcess{
 		PID: 99, SessionID: 3, OwnerSID: "S-1-5-21-9-9-9-1001", Path: probe,
@@ -434,7 +560,6 @@ func TestScheduledEdges_WarnAndTerminate(t *testing.T) {
 		Now:    func() time.Time { return time.Date(2026, time.March, 2, 20, 0, 0, 0, time.FixedZone("test", 0)) },
 		Log:    NopLogger{},
 	}
-	hash := "0x" + strings.Repeat("cd", 32)
 	doc := policy.Document{
 		ScheduledAppBlocks: []policy.ScheduledAppBlock{{
 			SID:   testChildSID,
@@ -450,6 +575,7 @@ func TestScheduledEdges_WarnAndTerminate(t *testing.T) {
 			WarnMinutes: 10,
 		}},
 	}
+	loop.markScheduledRulesApplied(loop.now().Add(-time.Second))
 	if err := callScheduledEdges(t, loop, doc); err != nil {
 		t.Fatal(err)
 	}
@@ -578,6 +704,7 @@ func TestTerminateMatching_HashCachedAcrossTicks(t *testing.T) {
 		strings.ToLower(probe): hash,
 		strings.ToLower(other): "0x" + strings.Repeat("ee", 32),
 	}
+	host.appLockerXML = scheduledXMLWithHash(hash)
 	// N unchanged processes sharing one image + decoys with other basenames.
 	const n = 8
 	for i := 0; i < n; i++ {
@@ -616,6 +743,7 @@ func TestTerminateMatching_HashCachedAcrossTicks(t *testing.T) {
 			WarnMinutes: 0,
 		}},
 	}
+	loop.markScheduledRulesApplied(loop.now().Add(-time.Second))
 	if err := callScheduledEdges(t, loop, doc); err != nil {
 		t.Fatal(err)
 	}
