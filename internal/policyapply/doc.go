@@ -6,9 +6,10 @@
 // also reconciled into effective AppLocker on Pro/Server (AppIDSvc +
 // Set-AppLockerPolicy), with a mandatory flush on teardown. extras.logon_hours
 // is applied to the local SAM via NetUserGetInfo/NetUserSetInfo (single API for
-// read and write; removal always writes) and Active/Disc sessions outside
-// the mask are ended with WTSLogoffSession (never WTSDisconnectSession; never
-// AutoLogon / LogonUser to create a session).
+// read and write; Host converts local↔GMT at that boundary; removal always
+// writes) and Active/Disc sessions outside the mask are ended with
+// WTSLogoffSession (never WTSDisconnectSession; never AutoLogon / LogonUser
+// to create a session).
 //
 // On a fixed interval (default 5 minutes; override via Loop.DriftInterval or
 // DAD_JOKE_POLICY_DRIFT_INTERVAL_SECONDS) the same serialized apply path

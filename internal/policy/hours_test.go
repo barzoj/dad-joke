@@ -185,3 +185,175 @@ func TestHours_NetUserTimesSpec(t *testing.T) {
 		t.Fatal("nil mask must error")
 	}
 }
+
+func hourBitOn(mask []byte, day time.Weekday, hour int) bool {
+	bit := int(day)*24 + hour
+	return mask[bit/8]&(1<<uint(bit%8)) != 0
+}
+
+// TestHours_LocalToGMT_CETOffset proves NetUser wire bits are GMT: denying the
+// current local hour on CET (UTC+1) must clear the previous GMT hour, not the
+// same civil hour. Writing local bits unconverted (fbe8cae) fails this and
+// leaves LogonUser succeeding at the denied local hour on a CET machine.
+func TestHours_LocalToGMT_CETOffset(t *testing.T) {
+	t.Parallel()
+	cet := time.FixedZone("CET", 3600)
+	now := time.Date(2026, 12, 2, 15, 30, 0, 0, cet) // Wednesday 15:30 CET = 14:30 UTC
+
+	local := AllAllowedHours()
+	SetHourBit(local, time.Wednesday, 15, false) // deny local Wed 15 only
+
+	gmt, err := LocalHoursToGMT(local, cet, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hourBitOn(gmt, time.Wednesday, 15) {
+		t.Fatal("GMT Wed 15 must stay allowed (local Wed 15 is CET=UTC+1 → GMT Wed 14)")
+	}
+	if hourBitOn(gmt, time.Wednesday, 14) {
+		t.Fatal("GMT Wed 14 must be denied (maps from local Wed 15)")
+	}
+	// Identity (no conversion) would wrongly deny GMT Wed 15 — that is the
+	// fbe8cae bug on CET Pro (MidnightWrapStored LogonUser succeeded).
+	if HoursEqual(gmt, local) {
+		t.Fatal("GMT mask must differ from local under non-zero offset")
+	}
+
+	back, err := GMTHoursToLocal(gmt, cet, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !HoursEqual(back, local) {
+		t.Fatalf("round-trip local→GMT→local: got %x want %x", back, local)
+	}
+
+	// Sunday 00:00 CET → Saturday 23:00 GMT (crosses weekday).
+	sun := AllDeniedHours()
+	SetHourBit(sun, time.Sunday, 0, true)
+	sunGMT, err := LocalHoursToGMT(sun, cet, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hourBitOn(sunGMT, time.Sunday, 0) {
+		t.Fatal("local Sunday 00 CET must not set GMT Sunday 00")
+	}
+	if !hourBitOn(sunGMT, time.Saturday, 23) {
+		t.Fatal("local Sunday 00 CET must set GMT Saturday 23")
+	}
+}
+
+func TestHours_LocalToGMT_UTCIdentity(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)
+	local := AllAllowedHours()
+	SetHourBit(local, time.Wednesday, 15, false)
+	gmt, err := LocalHoursToGMT(local, time.UTC, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !HoursEqual(gmt, local) {
+		t.Fatalf("UTC local and GMT masks must match; got %x want %x", gmt, local)
+	}
+}
+
+func TestHours_LocalToGMT_DSTSpringAndFall(t *testing.T) {
+	t.Parallel()
+	loc, err := time.LoadLocation("Europe/Amsterdam")
+	if err != nil {
+		t.Skip(err)
+	}
+
+	// After spring-forward 2026-03-29: CEST = UTC+2.
+	springNow := time.Date(2026, 3, 30, 12, 0, 0, 0, loc) // Monday
+	springLocal := AllDeniedHours()
+	SetHourBit(springLocal, time.Monday, 10, true) // 10:00 CEST → 08:00 UTC
+	springGMT, err := LocalHoursToGMT(springLocal, loc, springNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hourBitOn(springGMT, time.Monday, 8) {
+		t.Fatalf("spring CEST Mon 10 → GMT Mon 8; gmt=%x", springGMT)
+	}
+	if hourBitOn(springGMT, time.Monday, 10) {
+		t.Fatal("spring: must not leave unconverted local Mon 10 in GMT mask")
+	}
+	springBack, err := GMTHoursToLocal(springGMT, loc, springNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !HoursEqual(springBack, springLocal) {
+		t.Fatalf("spring round-trip: got %x want %x", springBack, springLocal)
+	}
+
+	// After fall-back 2026-10-25: CET = UTC+1.
+	fallNow := time.Date(2026, 10, 26, 12, 0, 0, 0, loc) // Monday
+	fallLocal := AllDeniedHours()
+	SetHourBit(fallLocal, time.Monday, 10, true) // 10:00 CET → 09:00 UTC
+	fallGMT, err := LocalHoursToGMT(fallLocal, loc, fallNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hourBitOn(fallGMT, time.Monday, 9) {
+		t.Fatalf("fall CET Mon 10 → GMT Mon 9; gmt=%x", fallGMT)
+	}
+	if hourBitOn(fallGMT, time.Monday, 8) {
+		t.Fatal("fall: must not use the summer (UTC+2) offset")
+	}
+	fallBack, err := GMTHoursToLocal(fallGMT, loc, fallNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !HoursEqual(fallBack, fallLocal) {
+		t.Fatalf("fall round-trip: got %x want %x", fallBack, fallLocal)
+	}
+
+	// All-allowed / all-denied stay invariant across DST.
+	for _, now := range []time.Time{springNow, fallNow} {
+		all, err := LocalHoursToGMT(AllAllowedHours(), loc, now)
+		if err != nil || !HoursEqual(all, AllAllowedHours()) {
+			t.Fatalf("all-allowed invariant: err=%v", err)
+		}
+		none, err := LocalHoursToGMT(AllDeniedHours(), loc, now)
+		if err != nil || !HoursEqual(none, AllDeniedHours()) {
+			t.Fatalf("all-denied invariant: err=%v", err)
+		}
+	}
+}
+
+func TestHours_LocalToGMT_SingleBitRoundTripCET(t *testing.T) {
+	t.Parallel()
+	// Every local bit must round-trip under UTC+1. Identity (fbe8cae) would
+	// leave GMT==local for every single-bit mask and fail the shift check.
+	cet := time.FixedZone("CET", 3600)
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, cet)
+	for day := time.Sunday; day <= time.Saturday; day++ {
+		for hour := 0; hour < 24; hour++ {
+			local := AllDeniedHours()
+			SetHourBit(local, day, hour, true)
+			gmt, err := LocalHoursToGMT(local, cet, now)
+			if err != nil {
+				t.Fatalf("%v %02d: %v", day, hour, err)
+			}
+			if HoursEqual(gmt, local) {
+				t.Fatalf("%v %02d: GMT==local under CET (missing local→GMT shift)", day, hour)
+			}
+			// local H → GMT H-1 (previous weekday when H==0).
+			wantDay := day
+			wantHour := hour - 1
+			if wantHour < 0 {
+				wantHour = 23
+				wantDay = time.Weekday((int(day) + 6) % 7)
+			}
+			if !hourBitOn(gmt, wantDay, wantHour) {
+				t.Fatalf("%v %02d: expected GMT %v %02d set; gmt=%x", day, hour, wantDay, wantHour, gmt)
+			}
+			back, err := GMTHoursToLocal(gmt, cet, now)
+			if err != nil {
+				t.Fatalf("%v %02d back: %v", day, hour, err)
+			}
+			if !HoursEqual(back, local) {
+				t.Fatalf("%v %02d round-trip failed: gmt=%x back=%x", day, hour, gmt, back)
+			}
+		}
+	}
+}

@@ -5,6 +5,7 @@ package policyapply
 import (
 	"context"
 	"fmt"
+	"time"
 	"unsafe"
 
 	"github.com/barzoj/dad-joke/internal/policy"
@@ -78,9 +79,15 @@ func (osHost) GetLogonHours(sid string) ([]byte, error) {
 		// Null hours means no restriction (/times:all).
 		return policy.AllAllowedHours(), nil
 	}
-	out := make([]byte, policy.LogonHoursBytes)
-	copy(out, unsafe.Slice(info.LogonHours, policy.LogonHoursBytes))
-	return out, nil
+	gmt := make([]byte, policy.LogonHoursBytes)
+	copy(gmt, unsafe.Slice(info.LogonHours, policy.LogonHoursBytes))
+	// NetUser bits are GMT; product masks are local wall-clock (same as the
+	// old `net user /times:` write path, which accepted local hour strings).
+	local, err := policy.GMTHoursToLocal(gmt, time.Local, time.Now())
+	if err != nil {
+		return nil, fmt.Errorf("GetLogonHours(%s): GMT→local: %w", name, err)
+	}
+	return local, nil
 }
 
 func (osHost) SetLogonHours(sid string, hours []byte) error {
@@ -95,8 +102,12 @@ func (osHost) SetLogonHours(sid string, hours []byte) error {
 	if err != nil {
 		return fmt.Errorf("SetLogonHours(%s): %w", name, err)
 	}
+	gmt, err := policy.LocalHoursToGMT(hours, time.Local, time.Now())
+	if err != nil {
+		return fmt.Errorf("SetLogonHours(%s): local→GMT: %w", name, err)
+	}
 	// Pin the mask for the duration of NetUserSetInfo.
-	mask := append([]byte(nil), hours...)
+	mask := append([]byte(nil), gmt...)
 	info := userInfo1020{
 		UnitsPerWeek: unitsPerWeek,
 		LogonHours:   &mask[0],
