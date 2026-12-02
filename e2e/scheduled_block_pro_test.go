@@ -116,7 +116,7 @@ func TestScheduledBlockPro_WarnTerminateDenyThenAllow(t *testing.T) {
 		t.Fatalf("probe session=%d want console session=%d", gotSess, sessionID)
 	}
 
-	// (2) At window start: agent terminates the probe; fact names that pid.
+	// (2) At window start: agent terminates the probe.
 	if d := time.Until(startAt); d > 0 {
 		time.Sleep(d + 5*time.Second)
 	}
@@ -128,14 +128,15 @@ func TestScheduledBlockPro_WarnTerminateDenyThenAllow(t *testing.T) {
 		}
 		time.Sleep(time.Second)
 	}
-	dumpScheduledBlockDiagnostics(t, mock, startAt)
-	if !mock.hasScheduledTerminateFactForPID(pid) {
-		t.Fatalf("expected scheduled_block terminate policy.result naming pid=%d; facts=%v", pid, mock.factsSnapshot())
-	}
 
-	// (3) While active: relaunch immediately after terminate (product must already
-	// have AppLocker enforcement in effect — do not wait for 8001 in the test).
+	// (3) While active: relaunch immediately after the probe is gone (do not wait
+	// for fact upload — product must already be enforcing; no-gap check).
 	assertConsoleSessionDeniedByAppLocker(t, sessionID, probe, startAt)
+
+	// Facts upload asynchronously; poll the mock (same assertions, bounded wait).
+	waitScheduledTerminateFactForPID(t, mock, pid, startAt, 15*time.Second)
+	waitScheduledConfirmFact(t, mock, startAt, 15*time.Second)
+	dumpScheduledBlockDiagnostics(t, mock, startAt)
 
 	// (4) After window end: launch created with exit=0.
 	if d := time.Until(endAt); d > 0 {
@@ -175,6 +176,52 @@ func (m *mockPolicyAPI) hasScheduledTerminateFactForPID(pid uint32) bool {
 		}
 	}
 	return false
+}
+
+func (m *mockPolicyAPI) hasScheduledConfirmFact() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, f := range m.facts {
+		if strings.Contains(f, "scheduled_block enforcement confirmed") &&
+			strings.Contains(f, `"kind":"policy.result"`) {
+			return true
+		}
+	}
+	return false
+}
+
+func waitScheduledTerminateFactForPID(t *testing.T, mock *mockPolicyAPI, pid uint32, windowStart time.Time, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if mock.hasScheduledTerminateFactForPID(pid) {
+			t.Logf("terminate fact ok for pid=%d", pid)
+			return
+		}
+		if time.Now().After(deadline) {
+			dumpScheduledBlockDiagnostics(t, mock, windowStart)
+			t.Fatalf("expected scheduled_block terminate policy.result naming pid=%d within %s; facts=%v",
+				pid, timeout, mock.factsSnapshot())
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func waitScheduledConfirmFact(t *testing.T, mock *mockPolicyAPI, windowStart time.Time, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if mock.hasScheduledConfirmFact() {
+			t.Logf("enforcement confirmed fact ok")
+			return
+		}
+		if time.Now().After(deadline) {
+			dumpScheduledBlockDiagnostics(t, mock, windowStart)
+			t.Fatalf("expected scheduled_block enforcement confirmed policy.result within %s; facts=%v",
+				timeout, mock.factsSnapshot())
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 type e2eLastNotify struct {
