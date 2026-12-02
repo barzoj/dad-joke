@@ -12,8 +12,9 @@ import (
 // At assignment (later ticket) ResolveParams replaces them with the
 // child's real SID/hash. No schedule, quota, plugin, or trainer fields.
 //
-// builtin:games_blocked was dropped: there is no real install root to
-// target by path; blocking a game by hash goes through builtin:block_exe.
+// builtin:games_evening is an example blueprint only: schedule + warn, with
+// rules left for the parent to supply via assignment overrides. Assigning it
+// without rules is refused (Emit requires rules).
 func Builtins() []store.Profile {
 	return []store.Profile{
 		{
@@ -76,6 +77,32 @@ func Builtins() []store.Profile {
 					DefinitionID: policycatalog.IDNoControlPanel,
 					State:        store.ProfileSettingEnabled,
 					Params:       map[string]any{"sid": PlaceholderChildSID},
+				},
+			},
+		},
+		{
+			ID:          IDGamesEvening,
+			Source:      store.ProfileSourceBuiltin,
+			Name:        "Games evening block",
+			Description: "Example schedule-only blueprint: every day 20:00–08:00 local wall-clock, warn 10 minutes before start. Rules (publisher/hash/path) must be supplied at assignment via an override; assigning without rules returns 400.",
+			Version:     1,
+			ImportRev:   ImportRev,
+			Settings: []store.ProfileSetting{
+				{
+					DefinitionID: policycatalog.IDAppLockerBlockAppsScheduled,
+					State:        store.ProfileSettingEnabled,
+					Params: map[string]any{
+						"sid": PlaceholderChildSID,
+						"blocked": []any{
+							map[string]any{
+								"days":  []any{"su", "mo", "tu", "we", "th", "fr", "sa"},
+								"start": "20:00",
+								"end":   "08:00",
+							},
+						},
+						"warn_minutes": 10,
+						// rules intentionally omitted — parent fills via override
+					},
 				},
 			},
 		},

@@ -53,6 +53,13 @@ func TestSeeded_EachValidatesAndEmits(t *testing.T) {
 				t.Fatalf("validate: %v", err)
 			}
 			for i, s := range p.Settings {
+				// builtin:games_evening intentionally omits rules (parent fills via
+				// override). ValidateProfile already emit-checks with a fixture rule.
+				if s.DefinitionID == policycatalog.IDAppLockerBlockAppsScheduled {
+					if _, hasRules := s.Params["rules"]; !hasRules {
+						continue
+					}
+				}
 				resolved := policyprofile.ResolveParams(s.Params, policyprofile.FixtureChildSID, policyprofile.FixtureExeSHA256)
 				raw, err := policycatalog.Emit(s.DefinitionID, resolved)
 				if err != nil {

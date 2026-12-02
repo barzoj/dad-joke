@@ -207,31 +207,60 @@ func checkExtras(raw json.RawMessage) error {
 		return fail("document.extras", "must be an object")
 	}
 	for k := range probe {
-		if k != "logon_hours" {
+		switch k {
+		case "logon_hours", "scheduled_app_blocks":
+		default:
 			return fail("document.extras", "unknown field")
 		}
 	}
-	hoursRaw, ok := probe["logon_hours"]
-	if !ok {
-		return nil
+	if hoursRaw, ok := probe["logon_hours"]; ok {
+		hoursRaw = bytes.TrimSpace(hoursRaw)
+		if len(hoursRaw) == 0 || hoursRaw[0] != '[' {
+			return fail("document.extras.logon_hours", "must be an array")
+		}
+		dec := json.NewDecoder(bytes.NewReader(hoursRaw))
+		dec.DisallowUnknownFields()
+		var entries []logonHoursEntry
+		if err := dec.Decode(&entries); err != nil {
+			return fail("document.extras.logon_hours", "invalid JSON")
+		}
+		for i, e := range entries {
+			sidField := fmt.Sprintf("document.extras.logon_hours[%d].sid", i)
+			if err := CheckSID(e.SID, sidField); err != nil {
+				return err
+			}
+			hoursField := fmt.Sprintf("document.extras.logon_hours[%d].hours", i)
+			if err := CheckHours(e.Hours, hoursField); err != nil {
+				return err
+			}
+		}
 	}
-	hoursRaw = bytes.TrimSpace(hoursRaw)
-	if len(hoursRaw) == 0 || hoursRaw[0] != '[' {
-		return fail("document.extras.logon_hours", "must be an array")
-	}
-	dec := json.NewDecoder(bytes.NewReader(hoursRaw))
-	dec.DisallowUnknownFields()
-	var entries []logonHoursEntry
-	if err := dec.Decode(&entries); err != nil {
-		return fail("document.extras.logon_hours", "invalid JSON")
-	}
-	for i, e := range entries {
-		sidField := fmt.Sprintf("document.extras.logon_hours[%d].sid", i)
-		if err := CheckSID(e.SID, sidField); err != nil {
+	if blocksRaw, ok := probe["scheduled_app_blocks"]; ok {
+		if err := checkScheduledAppBlocks(blocksRaw); err != nil {
 			return err
 		}
-		hoursField := fmt.Sprintf("document.extras.logon_hours[%d].hours", i)
-		if err := CheckHours(e.Hours, hoursField); err != nil {
+	}
+	return nil
+}
+
+func checkScheduledAppBlocks(raw json.RawMessage) error {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '[' {
+		return fail("document.extras.scheduled_app_blocks", "must be an array")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var entries []scheduledAppBlockJSON
+	if err := dec.Decode(&entries); err != nil {
+		return fail("document.extras.scheduled_app_blocks", "invalid JSON")
+	}
+	for i, e := range entries {
+		field := fmt.Sprintf("document.extras.scheduled_app_blocks[%d]", i)
+		block, err := parseScheduledAppBlockJSON(e, field)
+		if err != nil {
+			return err
+		}
+		if err := CheckScheduledAppBlock(block, field); err != nil {
 			return err
 		}
 	}

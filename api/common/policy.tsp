@@ -8,9 +8,10 @@ using TypeSpec.OpenAPI;
  * Shared low-level policy document shapes for AgentAPI and ControlAPI.
  * Each service imports this file; OpenAPI outputs remain independent.
  *
- * The document is Windows desired state only (registry policy entries plus
- * SAM logon hours). Product logic (schedules, quotas, interactive flows) is
- * not part of it. Additional properties are forbidden on every object.
+ * The document is desired state for the agent: registry policy entries, SAM
+ * logon hours, and optional scheduled AppLocker block contracts the agent
+ * evaluates locally. Quotas and interactive product flows stay out of it.
+ * Additional properties are forbidden on every object.
  *
  * Registry keys use backslash separators only (not forward slashes). Matching
  * against the allowlist is case-insensitive; keys are stored as sent.
@@ -102,13 +103,76 @@ model LogonHoursEntry {
 }
 
 /**
+ * One AppLocker Exe condition set (hash and/or publisher and/or path).
+ * At least one of sha256, publisher, path is required. Path-only under a
+ * user-writable root is rejected (same rules as builtin:applocker.block_exe).
+ */
+@friendlyName("AppLockerExeRule")
+model AppLockerExeRule {
+  /** SHA256 FileHash Data (optional 0x + 64 hex). */
+  sha256?: string;
+
+  /** AppLocker PublisherName (Authenticode subject). */
+  publisher?: string;
+
+  /** Optional FilePathCondition; must not be user-writable as the only condition. */
+  path?: string;
+
+  /** Optional SourceFileName for hash rules. */
+  source_file_name?: string;
+}
+
+/**
+ * One weekly blocked window in machine-local wall-clock time (minute precision).
+ * `start`/`end` are `HH:MM`. When start > end the window crosses midnight onto
+ * the next calendar day. Days use su|mo|tu|we|th|fr|sa.
+ */
+@friendlyName("ScheduledBlockWindow")
+model ScheduledBlockWindow {
+  /** Weekdays this window starts on. */
+  days: string[];
+
+  /** Local start time HH:MM (inclusive). */
+  start: string;
+
+  /** Local end time HH:MM (exclusive). */
+  end: string;
+}
+
+/**
+ * Scheduled AppLocker Exe block contract. The agent evaluates `blocked` in
+ * machine-local time, applies the same SrpV2 Exe rules as block_exe while a
+ * window is active (with the T-27 allow baseline), warns `warn_minutes` before
+ * start, and terminates matching processes in the target SID's session at start.
+ */
+@friendlyName("ScheduledAppBlock")
+model ScheduledAppBlock {
+  /** Target standard-user SID. */
+  sid: string;
+
+  /** AppLocker Exe conditions to deny while a window is active. */
+  rules: AppLockerExeRule[];
+
+  /** Weekly blocked windows (local wall-clock). */
+  blocked: ScheduledBlockWindow[];
+
+  /** Minutes before window start to show a session warning (default 10). */
+  @minValue(0)
+  warn_minutes?: int32;
+}
+
+/**
  * Extra desired-state that is not a Policies registry key.
- * Only `logon_hours` is defined (SAM attribute).
+ * `logon_hours` is a SAM attribute; `scheduled_app_blocks` is an agent-local
+ * schedule contract that synthesizes AppLocker Exe while active.
  */
 @friendlyName("PolicyExtras")
 model PolicyExtras {
   /** Per-SID logon-hour bitfields. */
   logon_hours?: LogonHoursEntry[];
+
+  /** Scheduled AppLocker Exe blocks (evaluated on the agent). */
+  scheduled_app_blocks?: ScheduledAppBlock[];
 }
 
 /** Registry instructions for one user SID. */
@@ -130,7 +194,7 @@ model PolicyDocument {
   /** Per-user (HKU SID) registry instructions, keyed by SID. */
   users: Record<PolicyUserEntries>;
 
-  /** Non-registry extras (currently logon hours only). */
+  /** Non-registry extras (logon hours and scheduled app blocks). */
   extras?: PolicyExtras;
 }
 

@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/barzoj/dad-joke/gen/go/agentapi"
 	"github.com/barzoj/dad-joke/internal/factsq"
@@ -55,6 +56,16 @@ type fakeHost struct {
 	flushCount          int
 	flushErr            error
 
+	// AppLocker 8001 confirmation seam for scheduled terminate ordering tests.
+	confirmCalls       int
+	confirmAfterN      int  // return true once confirmCalls >= confirmAfterN (0 → always true)
+	confirmAlwaysFalse bool
+	confirmErr         error
+	// confirmEventAt is the fake 8001 TimeCreated. Zero = fresh enough when
+	// otherwise returning true; a non-zero value must be strictly After(since).
+	confirmEventAt time.Time
+	eventLog       []string // "confirm" / "terminate" order
+
 	logonHours    map[string][]byte
 	logonHoursErr map[string]error
 	setHoursCalls []string
@@ -64,6 +75,18 @@ type fakeHost struct {
 	logoffErr     error
 	processSID    string
 	processSIDErr error
+
+	procs         []HostProcess
+	procsErr      error
+	terminated    []uint32
+	terminateErr  error
+	fileHashes    map[string]string
+	filePubs      map[string]string
+	fileIdents    map[string]FileIdent
+	sha256Calls   int
+	publisherCalls int
+	notifications []string
+	notifyErr     error
 }
 
 func newFakeHost() *fakeHost {
@@ -245,6 +268,31 @@ func (h *fakeHost) FlushAppLockerCache(context.Context) error {
 	return h.flushErr
 }
 
+func (h *fakeHost) AppLockerPolicyAppliedSince(ctx context.Context, since time.Time) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.confirmCalls++
+	h.eventLog = append(h.eventLog, "confirm")
+	if h.confirmErr != nil {
+		return false, h.confirmErr
+	}
+	if h.confirmAlwaysFalse {
+		return false, nil
+	}
+	// Default (confirmAfterN==0): already enforced — existing unit tests keep working.
+	if h.confirmAfterN > 0 && h.confirmCalls < h.confirmAfterN {
+		return false, nil
+	}
+	// Strictly after apply: a stale 8001 at or before since must not confirm.
+	if !h.confirmEventAt.IsZero() && !h.confirmEventAt.After(since) {
+		return false, nil
+	}
+	return true, nil
+}
+
 func (h *fakeHost) GetLogonHours(sid string) ([]byte, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -311,6 +359,81 @@ func (h *fakeHost) CurrentProcessSID() (string, error) {
 		return "", h.processSIDErr
 	}
 	return h.processSID, nil
+}
+
+func (h *fakeHost) EnumerateProcesses(context.Context) ([]HostProcess, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.procsErr != nil {
+		return nil, h.procsErr
+	}
+	out := make([]HostProcess, len(h.procs))
+	copy(out, h.procs)
+	return out, nil
+}
+
+func (h *fakeHost) TerminateProcess(_ context.Context, pid uint32) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.terminateErr != nil {
+		return h.terminateErr
+	}
+	h.eventLog = append(h.eventLog, "terminate")
+	h.terminated = append(h.terminated, pid)
+	kept := h.procs[:0]
+	for _, p := range h.procs {
+		if p.PID != pid {
+			kept = append(kept, p)
+		}
+	}
+	h.procs = kept
+	return nil
+}
+
+func (h *fakeHost) FileSHA256(path string) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.sha256Calls++
+	if h.fileHashes != nil {
+		if v, ok := h.fileHashes[strings.ToLower(path)]; ok {
+			return v, nil
+		}
+	}
+	return "", fmt.Errorf("no hash for %s", path)
+}
+
+func (h *fakeHost) FilePublisher(path string) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.publisherCalls++
+	if h.filePubs != nil {
+		if v, ok := h.filePubs[strings.ToLower(path)]; ok {
+			return v, nil
+		}
+	}
+	return "", nil
+}
+
+func (h *fakeHost) FileIdent(path string) (FileIdent, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.fileIdents != nil {
+		if v, ok := h.fileIdents[strings.ToLower(path)]; ok {
+			return v, nil
+		}
+	}
+	// Stable default so cache hits across ticks when tests omit FileIdent.
+	return FileIdent{Size: 1, ModTime: time.Unix(1, 0).UTC()}, nil
+}
+
+func (h *fakeHost) NotifySession(_ context.Context, sessionID uint32, title, body string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.notifyErr != nil {
+		return h.notifyErr
+	}
+	h.notifications = append(h.notifications, fmt.Sprintf("%d|%s|%s", sessionID, title, body))
+	return nil
 }
 
 type fakeAPI struct {
@@ -394,6 +517,28 @@ func (q *fakeQueue) countKind(kind agentapi.DadJokeCommonFactKind) int {
 		}
 		for _, f := range body.Facts {
 			if f.Kind == kind {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func (q *fakeQueue) hasTitleContaining(substr string) bool {
+	return q.countTitleContaining(substr) > 0
+}
+
+func (q *fakeQueue) countTitleContaining(substr string) int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n := 0
+	for _, raw := range q.batches {
+		var body agentapi.PostFactsRequest
+		if err := json.Unmarshal(raw, &body); err != nil {
+			continue
+		}
+		for _, f := range body.Facts {
+			if f.Data.Title != nil && strings.Contains(*f.Data.Title, substr) {
 				n++
 			}
 		}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/barzoj/dad-joke/internal/acl"
 	"github.com/barzoj/dad-joke/internal/gpreg"
@@ -55,6 +56,10 @@ func (osHost) FlushAppLockerCache(context.Context) error {
 	return fmt.Errorf("policyapply: AppLocker flush is not available on this OS")
 }
 
+func (osHost) AppLockerPolicyAppliedSince(context.Context, time.Time) (bool, error) {
+	return false, fmt.Errorf("policyapply: AppLocker events are not available on this OS")
+}
+
 func (osHost) GetLogonHours(string) ([]byte, error) {
 	return nil, fmt.Errorf("policyapply: logon hours are not available on this OS")
 }
@@ -73,4 +78,32 @@ func (osHost) LogoffSession(context.Context, uint32) error {
 
 func (osHost) CurrentProcessSID() (string, error) {
 	return "", fmt.Errorf("policyapply: process SID is not available on this OS")
+}
+
+func (osHost) EnumerateProcesses(context.Context) ([]HostProcess, error) {
+	return nil, fmt.Errorf("policyapply: process enumeration is not available on this OS")
+}
+
+func (osHost) TerminateProcess(context.Context, uint32) error {
+	return fmt.Errorf("policyapply: process terminate is not available on this OS")
+}
+
+func (osHost) FileSHA256(string) (string, error) {
+	return "", fmt.Errorf("policyapply: file hash is not available on this OS")
+}
+
+func (osHost) FilePublisher(string) (string, error) {
+	return "", fmt.Errorf("policyapply: file publisher is not available on this OS")
+}
+
+func (osHost) FileIdent(path string) (FileIdent, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return FileIdent{}, err
+	}
+	return FileIdent{Size: st.Size(), ModTime: st.ModTime()}, nil
+}
+
+func (osHost) NotifySession(context.Context, uint32, string, string) error {
+	return fmt.Errorf("policyapply: session notify is not available on this OS")
 }

@@ -82,6 +82,63 @@ func Builtins() []store.PolicyDefinition {
 			ImportRev: ImportRev,
 		},
 		{
+			ID:          IDAppLockerBlockAppsScheduled,
+			Source:      store.PolicyDefinitionSourceBuiltin,
+			Class:       store.PolicyDefinitionClassBoth,
+			DisplayName: "Scheduled AppLocker app block",
+			Explain:     "Block listed executables for a standard user only during weekly local-wall-clock windows. The agent evaluates the schedule offline, applies the same AppLocker Exe path as block_exe (with the T-27 allow baseline) while active, warns in the child's session warn_minutes before start, and terminates matching processes in that session at window start. Assigning without rules is refused.",
+			ParamsSchema: mustJSON(map[string]any{
+				"type":                 "object",
+				"required":             []string{"sid", "rules", "blocked"},
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"sid": map[string]any{"type": "string", "description": "Target user SID (non-privileged)"},
+					"rules": map[string]any{
+						"type":     "array",
+						"minItems": 1,
+						"items": map[string]any{
+							"type":                 "object",
+							"additionalProperties": false,
+							"properties": map[string]any{
+								"sha256":           map[string]any{"type": "string"},
+								"publisher":        map[string]any{"type": "string"},
+								"path":             map[string]any{"type": "string"},
+								"source_file_name": map[string]any{"type": "string"},
+							},
+						},
+					},
+					"blocked": map[string]any{
+						"type":     "array",
+						"minItems": 1,
+						"items": map[string]any{
+							"type":                 "object",
+							"required":             []string{"days", "start", "end"},
+							"additionalProperties": false,
+							"properties": map[string]any{
+								"days": map[string]any{
+									"type": "array",
+									"items": map[string]any{
+										"type": "string",
+										"enum": []string{"su", "mo", "tu", "we", "th", "fr", "sa"},
+									},
+									"minItems": 1,
+								},
+								"start": map[string]any{"type": "string", "description": "HH:MM local start (inclusive)"},
+								"end":   map[string]any{"type": "string", "description": "HH:MM local end (exclusive); may be earlier than start for midnight wrap"},
+							},
+						},
+					},
+					"warn_minutes": map[string]any{
+						"type":        "integer",
+						"minimum":     0,
+						"description": "Minutes before window start to show a session warning (default 10)",
+					},
+				},
+			}),
+			Emits:     []string{"extras.scheduled_app_blocks"},
+			ImportRev: ImportRev,
+		},
+		{
 			ID:          IDDisableTaskMgr,
 			Source:      store.PolicyDefinitionSourceBuiltin,
 			Class:       store.PolicyDefinitionClassUser,

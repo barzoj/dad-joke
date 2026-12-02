@@ -88,6 +88,15 @@ func (c *fakeChild) Wait(ctx context.Context) error {
 	}
 }
 
+func (c *fakeChild) ExitCode() (uint32, error) {
+	select {
+	case <-c.exitCh:
+		return 0, nil
+	default:
+		return 0, errors.New("still active")
+	}
+}
+
 func (c *fakeChild) Terminate() error {
 	select {
 	case c.termCh <- struct{}{}:

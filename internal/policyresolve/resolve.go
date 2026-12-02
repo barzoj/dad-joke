@@ -94,8 +94,46 @@ func Resolve(in Input) (*Result, error) {
 		})
 	}
 
-	slots := map[string]slotEntry{}
+	// When an override targets a definition_id, skip profile settings for that
+	// id and emit the override with profile params as a base (overlay). This
+	// lets builtin:games_evening omit rules while the parent override supplies
+	// them without losing the blueprint schedule.
+	overrideDefs := map[string]store.ProfileSetting{}
 	for _, it := range items {
+		if it.override {
+			overrideDefs[it.setting.DefinitionID] = it.setting
+		}
+	}
+	baseParams := map[string]map[string]any{}
+	for _, it := range items {
+		if it.override {
+			continue
+		}
+		if _, ok := overrideDefs[it.setting.DefinitionID]; ok {
+			baseParams[it.setting.DefinitionID] = cloneParams(it.setting.Params)
+		}
+	}
+
+	slots := map[string]slotEntry{}
+	emittedOverride := map[string]struct{}{}
+	for _, it := range items {
+		id := it.setting.DefinitionID
+		if !it.override {
+			if _, ok := overrideDefs[id]; ok {
+				continue // handled when we reach the override
+			}
+		} else {
+			if _, done := emittedOverride[id]; done {
+				// Multiple overrides for same definition: emit each in order
+				// with normal claimSlot override semantics below.
+			} else {
+				emittedOverride[id] = struct{}{}
+				base := baseParams[id]
+				setting := it.setting
+				setting.Params = overlayParams(base, it.setting.Params)
+				it.setting = setting
+			}
+		}
 		if err := rejectRawKey(it.setting, it.src); err != nil {
 			return nil, err
 		}
@@ -286,18 +324,19 @@ func mapEmit(err error, src string) error {
 }
 
 type slotEntry struct {
-	side    string // machine | user | logon_hours
+	side    string // machine | user | logon_hours | scheduled_app_block
 	sid     string
 	key     string
 	value   string
-	payload any // registry entry map or hours string
+	payload any // registry entry map, hours string, or scheduled block map
 	from    string
 }
 
 type fragment struct {
-	machine []map[string]any
-	users   map[string][]map[string]any
-	hours   map[string]string // sid → hours b64
+	machine   []map[string]any
+	users     map[string][]map[string]any
+	hours     map[string]string         // sid → hours b64
+	scheduled map[string]map[string]any // sid → scheduled_app_block object
 }
 
 func parseFragment(raw json.RawMessage) (fragment, error) {
@@ -309,15 +348,17 @@ func parseFragment(raw json.RawMessage) (fragment, error) {
 				SID   string `json:"sid"`
 				Hours string `json:"hours"`
 			} `json:"logon_hours"`
+			ScheduledAppBlocks []map[string]any `json:"scheduled_app_blocks"`
 		} `json:"extras"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return fragment{}, fmt.Errorf("invalid emit fragment")
 	}
 	out := fragment{
-		machine: doc.Machine,
-		users:   doc.Users,
-		hours:   map[string]string{},
+		machine:   doc.Machine,
+		users:     doc.Users,
+		hours:     map[string]string{},
+		scheduled: map[string]map[string]any{},
 	}
 	if out.machine == nil {
 		out.machine = []map[string]any{}
@@ -328,6 +369,13 @@ func parseFragment(raw json.RawMessage) (fragment, error) {
 	if doc.Extras != nil {
 		for _, e := range doc.Extras.LogonHours {
 			out.hours[e.SID] = e.Hours
+		}
+		for _, e := range doc.Extras.ScheduledAppBlocks {
+			sid, _ := e["sid"].(string)
+			if sid == "" {
+				continue
+			}
+			out.scheduled[sid] = e
 		}
 	}
 	return out, nil
@@ -369,6 +417,18 @@ func mergeFragment(slots map[string]slotEntry, frag fragment, override bool, src
 			return err
 		}
 	}
+	ss := make([]string, 0, len(frag.scheduled))
+	for sid := range frag.scheduled {
+		ss = append(ss, sid)
+	}
+	sort.Strings(ss)
+	for _, sid := range ss {
+		if err := claimSlot(slots, slotEntry{
+			side: "scheduled_app_block", sid: sid, payload: frag.scheduled[sid], from: src,
+		}, override); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -397,6 +457,8 @@ func slotID(e slotEntry) string {
 	switch e.side {
 	case "logon_hours":
 		return "logon_hours|" + e.sid
+	case "scheduled_app_block":
+		return "scheduled_app_block|" + e.sid
 	case "user":
 		return "user|" + e.sid + "|" + strings.ToLower(e.key) + "|" + e.value
 	default:
@@ -425,6 +487,7 @@ func buildDocument(slots map[string]slotEntry) map[string]any {
 	machine := []any{}
 	users := map[string][]any{}
 	var hours []any
+	var scheduled []any
 
 	ids := make([]string, 0, len(slots))
 	for id := range slots {
@@ -442,6 +505,8 @@ func buildDocument(slots map[string]slotEntry) map[string]any {
 			hours = append(hours, map[string]any{
 				"sid": e.sid, "hours": e.payload,
 			})
+		case "scheduled_app_block":
+			scheduled = append(scheduled, e.payload)
 		}
 	}
 	doc["machine"] = machine
@@ -450,8 +515,15 @@ func buildDocument(slots map[string]slotEntry) map[string]any {
 		u[sid] = entries
 	}
 	doc["users"] = u
+	extras := map[string]any{}
 	if len(hours) > 0 {
-		doc["extras"] = map[string]any{"logon_hours": hours}
+		extras["logon_hours"] = hours
+	}
+	if len(scheduled) > 0 {
+		extras["scheduled_app_blocks"] = scheduled
+	}
+	if len(extras) > 0 {
+		doc["extras"] = extras
 	}
 	return doc
 }
@@ -459,4 +531,23 @@ func buildDocument(slots map[string]slotEntry) map[string]any {
 func str(v any) string {
 	s, _ := v.(string)
 	return s
+}
+
+func cloneParams(in map[string]any) map[string]any {
+	if in == nil {
+		return map[string]any{}
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func overlayParams(base, over map[string]any) map[string]any {
+	out := cloneParams(base)
+	for k, v := range over {
+		out[k] = v
+	}
+	return out
 }

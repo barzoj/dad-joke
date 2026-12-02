@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/barzoj/dad-joke/internal/gpreg"
 )
@@ -28,11 +29,35 @@ type Host interface {
 	GetAppLockerPolicyXML(ctx context.Context) (string, error)
 	SetAppLockerPolicyXML(ctx context.Context, xml string) error
 	FlushAppLockerCache(ctx context.Context) error
+	// AppLockerPolicyAppliedSince reports whether an AppLocker policy-applied
+	// event (EXE/DLL channel id 8001) exists with timestamp strictly after since.
+	// Used by scheduled app-block to confirm kernel enforcement before terminate.
+	AppLockerPolicyAppliedSince(ctx context.Context, since time.Time) (bool, error)
 	GetLogonHours(sid string) ([]byte, error)
 	SetLogonHours(sid string, hours []byte) error
 	EnumerateSessions(ctx context.Context) ([]HostSession, error)
 	LogoffSession(ctx context.Context, sessionID uint32) error
 	CurrentProcessSID() (string, error)
+	// EnumerateProcesses lists processes with session/owner/path metadata.
+	EnumerateProcesses(ctx context.Context) ([]HostProcess, error)
+	// TerminateProcess terminates pid; must refuse protected / self.
+	TerminateProcess(ctx context.Context, pid uint32) error
+	// FileSHA256 returns the AppLocker FileHash SHA256 Data for path
+	// (optional 0x prefix), matching Get-AppLockerFileInformation.
+	FileSHA256(path string) (string, error)
+	// FilePublisher returns the Authenticode publisher subject, or "".
+	FilePublisher(path string) (string, error)
+	// FileIdent returns size + mtime for identity-cache keys (cheap Stat).
+	FileIdent(path string) (FileIdent, error)
+	// NotifySession shows a toast/balloon in the target interactive session
+	// via WTSQueryUserToken + CreateProcessAsUser (never LogonUser).
+	NotifySession(ctx context.Context, sessionID uint32, title, body string) error
+}
+
+// FileIdent is a cheap on-disk identity for caching AppLocker hash/publisher.
+type FileIdent struct {
+	Size    int64
+	ModTime time.Time
 }
 
 // HostSession is one interactive WTS session (Session 0 omitted by EnumerateSessions).
@@ -40,6 +65,15 @@ type HostSession struct {
 	ID      uint32
 	UserSID string
 	State   string // active | locked | disconnected
+}
+
+// HostProcess is one process snapshot for scheduled-block matching.
+type HostProcess struct {
+	PID       uint32
+	SessionID uint32
+	OwnerSID  string
+	Path      string
+	Protected bool // critical / protected process — never terminate
 }
 
 // LiveScope selects HKLM vs HKU\<SID>.

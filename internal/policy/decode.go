@@ -3,13 +3,15 @@ package policy
 import (
 	"bytes"
 	"encoding/json"
+	"strconv"
 )
 
-// Document is a validated PolicyDocument including optional logon-hours extras.
+// Document is a validated PolicyDocument including optional extras.
 type Document struct {
-	Machine     []RegistryEntry
-	Users       map[string][]RegistryEntry
-	LogonHours  []LogonHoursEntry
+	Machine            []RegistryEntry
+	Users              map[string][]RegistryEntry
+	LogonHours         []LogonHoursEntry
+	ScheduledAppBlocks []ScheduledAppBlock
 }
 
 // RegistryEntry is one MS-GPREG instruction from the document.
@@ -45,55 +47,78 @@ func Decode(raw json.RawMessage) (Document, error) {
 		return Document{}, err
 	}
 	out := Document{
-		Machine:    toExported(machine),
-		Users:      make(map[string][]RegistryEntry, len(users)),
-		LogonHours: nil,
+		Machine:            toExported(machine),
+		Users:              make(map[string][]RegistryEntry, len(users)),
+		LogonHours:         nil,
+		ScheduledAppBlocks: nil,
 	}
 	for sid, entries := range users {
 		out.Users[sid] = toExported(entries)
 	}
 	if extrasRaw, ok := probe["extras"]; ok {
-		hours, err := decodeLogonHours(extrasRaw)
+		hours, blocks, err := decodeExtras(extrasRaw)
 		if err != nil {
 			return Document{}, err
 		}
 		out.LogonHours = hours
+		out.ScheduledAppBlocks = blocks
 	}
 	return out, nil
 }
 
-func decodeLogonHours(extrasRaw json.RawMessage) ([]LogonHoursEntry, error) {
+func decodeExtras(extrasRaw json.RawMessage) ([]LogonHoursEntry, []ScheduledAppBlock, error) {
 	extrasRaw = bytes.TrimSpace(extrasRaw)
 	if len(extrasRaw) == 0 || string(extrasRaw) == "null" {
-		return nil, fail("document.extras", "must be an object")
+		return nil, nil, fail("document.extras", "must be an object")
 	}
 	var probe map[string]json.RawMessage
 	if err := json.Unmarshal(extrasRaw, &probe); err != nil {
-		return nil, fail("document.extras", "must be an object")
+		return nil, nil, fail("document.extras", "must be an object")
 	}
-	hoursRaw, ok := probe["logon_hours"]
-	if !ok {
-		return nil, nil
-	}
-	hoursRaw = bytes.TrimSpace(hoursRaw)
-	if len(hoursRaw) == 0 || hoursRaw[0] != '[' {
-		return nil, fail("document.extras.logon_hours", "must be an array")
-	}
-	dec := json.NewDecoder(bytes.NewReader(hoursRaw))
-	dec.DisallowUnknownFields()
-	var entries []logonHoursEntry
-	if err := dec.Decode(&entries); err != nil {
-		return nil, fail("document.extras.logon_hours", "invalid JSON")
-	}
-	out := make([]LogonHoursEntry, 0, len(entries))
-	for _, e := range entries {
-		mask, err := DecodeHoursMask(e.Hours)
-		if err != nil {
-			return nil, fail("document.extras.logon_hours", err.Error())
+	var hours []LogonHoursEntry
+	if hoursRaw, ok := probe["logon_hours"]; ok {
+		hoursRaw = bytes.TrimSpace(hoursRaw)
+		if len(hoursRaw) == 0 || hoursRaw[0] != '[' {
+			return nil, nil, fail("document.extras.logon_hours", "must be an array")
 		}
-		out = append(out, LogonHoursEntry{SID: e.SID, Hours: mask})
+		dec := json.NewDecoder(bytes.NewReader(hoursRaw))
+		dec.DisallowUnknownFields()
+		var entries []logonHoursEntry
+		if err := dec.Decode(&entries); err != nil {
+			return nil, nil, fail("document.extras.logon_hours", "invalid JSON")
+		}
+		hours = make([]LogonHoursEntry, 0, len(entries))
+		for _, e := range entries {
+			mask, err := DecodeHoursMask(e.Hours)
+			if err != nil {
+				return nil, nil, fail("document.extras.logon_hours", err.Error())
+			}
+			hours = append(hours, LogonHoursEntry{SID: e.SID, Hours: mask})
+		}
 	}
-	return out, nil
+	var blocks []ScheduledAppBlock
+	if blocksRaw, ok := probe["scheduled_app_blocks"]; ok {
+		blocksRaw = bytes.TrimSpace(blocksRaw)
+		if len(blocksRaw) == 0 || blocksRaw[0] != '[' {
+			return nil, nil, fail("document.extras.scheduled_app_blocks", "must be an array")
+		}
+		dec := json.NewDecoder(bytes.NewReader(blocksRaw))
+		dec.DisallowUnknownFields()
+		var entries []scheduledAppBlockJSON
+		if err := dec.Decode(&entries); err != nil {
+			return nil, nil, fail("document.extras.scheduled_app_blocks", "invalid JSON")
+		}
+		blocks = make([]ScheduledAppBlock, 0, len(entries))
+		for i, e := range entries {
+			field := "document.extras.scheduled_app_blocks[" + strconv.Itoa(i) + "]"
+			b, err := parseScheduledAppBlockJSON(e, field)
+			if err != nil {
+				return nil, nil, err
+			}
+			blocks = append(blocks, b)
+		}
+	}
+	return hours, blocks, nil
 }
 
 func toExported(in []registryEntry) []RegistryEntry {

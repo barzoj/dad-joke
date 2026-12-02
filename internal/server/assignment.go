@@ -10,8 +10,10 @@ import (
 	"github.com/barzoj/dad-joke/gen/go/controlapi"
 	"github.com/barzoj/dad-joke/internal/authctx"
 	"github.com/barzoj/dad-joke/internal/config"
+	"github.com/barzoj/dad-joke/internal/policy"
 	"github.com/barzoj/dad-joke/internal/policyassign"
 	"github.com/barzoj/dad-joke/internal/policyresolve"
+	"github.com/barzoj/dad-joke/internal/schedule"
 	"github.com/barzoj/dad-joke/internal/store"
 	"github.com/google/uuid"
 )
@@ -164,7 +166,63 @@ func (c *ControlAPI) GetMachinePolicyStatus(ctx context.Context, req controlapi.
 
 	out.LastResult = c.latestPolicyFact(ctx, tenantID, machineID, "policy.result")
 	out.LastDrift = c.latestPolicyFact(ctx, tenantID, machineID, "policy.drift")
+	if pol != nil {
+		out.ScheduledBlocks = scheduledBlockStatus(pol.Document, machineZone(m), c.now())
+	}
 	return controlapi.GetMachinePolicyStatus200JSONResponse(out), nil
+}
+
+func machineZone(m *store.Machine) *time.Location {
+	if m == nil || strings.TrimSpace(m.TimeZone) == "" {
+		return time.Local
+	}
+	loc, err := time.LoadLocation(strings.TrimSpace(m.TimeZone))
+	if err != nil {
+		return time.UTC
+	}
+	return loc
+}
+
+func scheduledBlockStatus(raw json.RawMessage, loc *time.Location, now time.Time) *[]controlapi.ScheduledBlockStatus {
+	if len(raw) == 0 {
+		return nil
+	}
+	doc, err := policy.Decode(raw)
+	if err != nil || len(doc.ScheduledAppBlocks) == 0 {
+		return nil
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	now = now.In(loc)
+	out := make([]controlapi.ScheduledBlockStatus, 0, len(doc.ScheduledAppBlocks))
+	for _, b := range doc.ScheduledAppBlocks {
+		ev, err := schedule.Evaluate(b.Schedule(), now, b.WarnMinutes)
+		if err != nil {
+			continue
+		}
+		item := controlapi.ScheduledBlockStatus{
+			Sid:    b.SID,
+			Active: ev.Active,
+		}
+		if !ev.NextTransition.IsZero() {
+			t := ev.NextTransition.UTC()
+			item.NextTransitionAt = &t
+		}
+		if !ev.NextStart.IsZero() {
+			t := ev.NextStart.UTC()
+			item.NextStartAt = &t
+		}
+		if !ev.WarnAt.IsZero() {
+			t := ev.WarnAt.UTC()
+			item.WarnAt = &t
+		}
+		out = append(out, item)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return &out
 }
 
 func (c *ControlAPI) latestPolicyFact(ctx context.Context, tenantID, machineID, kind string) *controlapi.PolicyFactSummary {

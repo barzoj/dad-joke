@@ -9,6 +9,7 @@ import (
 const (
 	policyDirName     = "policy"
 	manifestFileName  = "state.json"
+	documentFileName  = "document.json"
 	manifestSchema    = 1
 	pluginName        = "policy"
 	gpupdateExe       = `C:\Windows\System32\gpupdate.exe`
@@ -38,6 +39,12 @@ func (p Paths) ManifestDir() string {
 
 func (p Paths) ManifestPath() string {
 	return filepath.Join(p.ManifestDir(), manifestFileName)
+}
+
+// DocumentPath is the last successfully applied PolicyDocument JSON (for
+// schedule re-convergence on restart without a version bump).
+func (p Paths) DocumentPath() string {
+	return filepath.Join(p.ManifestDir(), documentFileName)
 }
 
 func (p Paths) MachinePol() string {

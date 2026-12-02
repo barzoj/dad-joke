@@ -160,6 +160,20 @@ func (c *winChild) Wait(ctx context.Context) error {
 	}
 }
 
+func (c *winChild) ExitCode() (uint32, error) {
+	if c == nil || c.h == 0 {
+		return 0, fmt.Errorf("winsess: no process handle")
+	}
+	var code uint32
+	if err := windows.GetExitCodeProcess(c.h, &code); err != nil {
+		return 0, err
+	}
+	if code == 259 { // STILL_ACTIVE
+		return 0, fmt.Errorf("winsess: process still active")
+	}
+	return code, nil
+}
+
 func (c *winChild) Terminate() error {
 	if c == nil || c.h == 0 {
 		return nil

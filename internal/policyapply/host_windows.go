@@ -295,6 +295,41 @@ Invoke-DadJokeAppIDPolicyConvert
 	return nil
 }
 
+func (osHost) AppLockerPolicyAppliedSince(ctx context.Context, since time.Time) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	// Event 8001 = AppLocker policy was applied to the computer (kernel path).
+	// StartTime must be the apply moment so a stale 8001 cannot satisfy confirm.
+	if since.IsZero() {
+		since = time.Now().Add(-2 * time.Minute)
+	}
+	script := fmt.Sprintf(`
+$ErrorActionPreference='SilentlyContinue'
+& wevtutil.exe sl 'Microsoft-Windows-AppLocker/EXE and DLL' /e:true 2>&1 | Out-Null
+$since = [datetime]::Parse(%s, [cultureinfo]::InvariantCulture).ToLocalTime()
+# StartTime= is inclusive; Host contract is strictly after the apply moment.
+$ev = Get-WinEvent -FilterHashtable @{
+  LogName = 'Microsoft-Windows-AppLocker/EXE and DLL'
+  Id = 8001
+  StartTime = $since
+} -MaxEvents 8 -ErrorAction SilentlyContinue |
+  Where-Object { $_.TimeCreated -gt $since } |
+  Select-Object -First 1
+if ($ev) { 'hit' }
+`, powershellQuote(since.UTC().Format(time.RFC3339Nano)))
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script) // #nosec G204
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		// Missing channel / no events is "not yet", not a hard failure.
+		if strings.Contains(strings.ToLower(string(out)), "hit") {
+			return true, nil
+		}
+		return false, nil
+	}
+	return strings.Contains(string(out), "hit"), nil
+}
+
 func powershellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }

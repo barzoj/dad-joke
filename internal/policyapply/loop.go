@@ -16,6 +16,7 @@ import (
 	"github.com/barzoj/dad-joke/internal/config"
 	"github.com/barzoj/dad-joke/internal/factsq"
 	"github.com/barzoj/dad-joke/internal/installer"
+	"github.com/barzoj/dad-joke/internal/policy"
 	"github.com/barzoj/dad-joke/internal/tzmap"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
@@ -97,11 +98,21 @@ type Loop struct {
 	Clock Clock
 	// DriftInterval overrides the default 5m cadence when > 0 (unit/E2E tests).
 	DriftInterval time.Duration
+	// EnforceConfirmTimeout bounds the wait for AppLocker 8001 before
+	// scheduled terminate (0 → defaultEnforceConfirmTimeout). Tests inject short values.
+	EnforceConfirmTimeout time.Duration
+	// EnforceConfirmPoll is the 8001 poll interval while waiting (0 → default).
+	EnforceConfirmPoll time.Duration
 
 	mu      sync.Mutex
 	desired atomic.Int32
 	wake    chan struct{}
 	logoffs *logoffOnce
+	sched   *scheduledRuntime
+
+	lastDoc    policy.Document
+	lastDocRaw json.RawMessage
+	lastDocOK  bool
 }
 
 // New returns a production policy apply loop sharing the facts queue and
@@ -157,7 +168,7 @@ func (l *Loop) Run(ctx context.Context) error {
 			l.safeDrift(ctx)
 			driftTimer = l.clock().After(l.driftInterval())
 		case <-enforceTimer:
-			l.safeEnforceLogonHours(ctx)
+			l.safeEnforcePolicy(ctx)
 			enforceTimer = l.clock().After(logonHoursEnforceInterval)
 		}
 	}
@@ -231,8 +242,18 @@ func (l *Loop) safeReconcile(ctx context.Context) {
 
 func (l *Loop) reconcile(ctx context.Context) error {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.applyDesiredLocked(ctx)
+	now, evals, err := l.applyDesiredLocked(ctx)
+	doc, runEdges := l.scheduledDocLocked()
+	l.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if runEdges {
+		if e := l.scheduledEdges(ctx, doc, now, evals); e != nil {
+			l.logf("policyapply: scheduled edges after apply: %v", e)
+		}
+	}
+	return nil
 }
 
 func (l *Loop) loadConfig() (config.Config, error) {
