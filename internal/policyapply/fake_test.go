@@ -69,12 +69,24 @@ type fakeHost struct {
 	logonHours    map[string][]byte
 	logonHoursErr map[string]error
 	setHoursCalls []string
-	sessions      []HostSession
-	sessionsErr   error
-	logoffs       []uint32
-	logoffErr     error
-	processSID    string
-	processSIDErr error
+	// hoursReadLag, when non-nil, is the GetLogonHours view. SetLogonHours
+	// always updates logonHours (write path). When hoursReadLag is set and
+	// hoursSyncOnSet is false, Get keeps returning the lag map — modeling the
+	// pre-#73 ADSI read vs net-user write split. hoursSyncOnSet=true updates
+	// the lag map on every Set (single-API Host contract).
+	hoursReadLag   map[string][]byte
+	hoursSyncOnSet bool
+	// hoursConvertLoc/Now, when set, make Set/Get mimic Windows NetUser:
+	// Set stores LocalHoursToGMT; Get returns those raw GMT bits. Ignored
+	// when hoursReadLag is non-nil.
+	hoursConvertLoc *time.Location
+	hoursConvertNow time.Time
+	sessions        []HostSession
+	sessionsErr     error
+	logoffs         []uint32
+	logoffErr       error
+	processSID      string
+	processSIDErr   error
 
 	procs         []HostProcess
 	procsErr      error
@@ -299,13 +311,19 @@ func (h *fakeHost) GetLogonHours(sid string) ([]byte, error) {
 	if err := h.logonHoursErr[sid]; err != nil {
 		return nil, err
 	}
-	if h.logonHours == nil {
+	src := h.logonHours
+	if h.hoursReadLag != nil {
+		src = h.hoursReadLag
+	}
+	if src == nil {
 		return policy.AllAllowedHours(), nil
 	}
-	b, ok := h.logonHours[sid]
+	b, ok := src[sid]
 	if !ok {
 		return policy.AllAllowedHours(), nil
 	}
+	// Convert-mode store is already GMT; default store is treated as GMT for
+	// UTC/identity tests (LocalHoursToGMT is a no-op under time.UTC).
 	return append([]byte(nil), b...), nil
 }
 
@@ -318,9 +336,31 @@ func (h *fakeHost) SetLogonHours(sid string, hours []byte) error {
 	if h.logonHours == nil {
 		h.logonHours = map[string][]byte{}
 	}
-	h.logonHours[sid] = append([]byte(nil), hours...)
+	store := append([]byte(nil), hours...)
+	if h.hoursReadLag == nil && h.hoursConvertLoc != nil && !h.hoursConvertNow.IsZero() {
+		gmt, err := policy.LocalHoursToGMT(hours, h.hoursConvertLoc, h.hoursConvertNow)
+		if err != nil {
+			return err
+		}
+		store = gmt
+	}
+	h.logonHours[sid] = store
+	if h.hoursReadLag != nil && h.hoursSyncOnSet {
+		h.hoursReadLag[sid] = append([]byte(nil), hours...)
+	}
 	h.setHoursCalls = append(h.setHoursCalls, sid)
 	return nil
+}
+
+// tamperLogonHoursWriteOnly updates the write-side mask without touching the
+// lagging read view (outside net-user /times: change while ADSI still stale).
+func (h *fakeHost) tamperLogonHoursWriteOnly(sid string, hours []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.logonHours == nil {
+		h.logonHours = map[string][]byte{}
+	}
+	h.logonHours[sid] = append([]byte(nil), hours...)
 }
 
 func (h *fakeHost) EnumerateSessions(context.Context) ([]HostSession, error) {

@@ -112,22 +112,33 @@ func (l *Loop) refuseHoursSID(sid string) error {
 
 func (l *Loop) setOwnedLogonHours(ctx context.Context, sid string, want []byte, man *Manifest) error {
 	h := l.host()
-	cur, err := h.GetLogonHours(sid)
+	curGMT, err := h.GetLogonHours(sid)
 	if err != nil {
 		return err
 	}
+	loc, now := l.location(), l.now()
 	owned, had := man.LogonHours[sid]
 	prev := append([]byte(nil), owned.Previous...)
 	if !had {
-		prev = append([]byte(nil), cur...)
-		// Fresh ownership: ADSI sometimes reports never-allowed for a brand-new
-		// local account while LSA still allows logon. Capturing that as Previous
-		// makes empty-doc removal re-deny the user. Prefer /times:all.
+		// Get returns raw GMT; Previous is stored as product local.
+		prev, err = policy.GMTHoursToLocal(curGMT, loc, now)
+		if err != nil {
+			return err
+		}
+		// Fresh ownership: a SAM read can report never-allowed for a brand-new
+		// local account while logon still succeeds. Capturing that as Previous
+		// makes empty-doc removal re-deny the user. Prefer all-allowed.
 		if policy.HoursEqual(prev, policy.AllDeniedHours()) {
 			prev = policy.AllAllowedHours()
 		}
 	}
-	if !policy.HoursEqual(cur, want) {
+	// GMT-domain equal-skip: LocalHoursToGMT(want) vs raw SAM bits (no
+	// GMT→local round-trip that would mask a partial fall-back tamper).
+	wantGMT, err := policy.LocalHoursToGMT(want, loc, now)
+	if err != nil {
+		return err
+	}
+	if !policy.HoursEqual(curGMT, wantGMT) {
 		if err := h.SetLogonHours(sid, want); err != nil {
 			return err
 		}
@@ -147,9 +158,8 @@ func (l *Loop) restoreLogonHours(sid string, man *Manifest) error {
 	if len(restore) != policy.LogonHoursBytes {
 		restore = policy.AllAllowedHours()
 	}
-	// Always write on removal. An outside net-user change can leave ADSI and LSA
-	// divergent; skipping when the read already equals Previous clears ownership
-	// while the account stays denied.
+	// Always write on removal so a stale or unexpected read cannot clear
+	// ownership while leaving the account denied.
 	if err := h.SetLogonHours(sid, restore); err != nil {
 		return err
 	}

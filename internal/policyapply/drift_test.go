@@ -248,6 +248,312 @@ func TestDrift_LogonHoursChangedRestoresNoLogoffWhenAllowed(t *testing.T) {
 	}
 }
 
+// TestDrift_LogonHours_LaggingRead_SingleAPIOneDrift covers issue #73: when
+// Get and Set share one store (hoursSyncOnSet), a write-path tamper is seen
+// once, restored once, and a second drift tick stays quiet. When read lags
+// behind write (hoursSyncOnSet=false), the same restore leaves Get stale so
+// the next tick reports drift again — the dual-path failure mode NetAPI
+// unification removes.
+func TestDrift_LogonHours_LaggingRead_SingleAPIOneDrift(t *testing.T) {
+	t.Parallel()
+	allow := policy.AllAllowedHours()
+	deny := policy.AllDeniedHours()
+
+	t.Run("single_api_write_path_tamper_one_drift", func(t *testing.T) {
+		t.Parallel()
+		host := newFakeHost()
+		host.hoursReadLag = map[string][]byte{}
+		host.hoursSyncOnSet = true // Get returns what Set wrote
+		doc := hoursDoc(testSID, deny)
+		api := &fakeAPI{body: policyBody(1, doc)}
+		l, q := testLoop(t, host, api)
+		l.desired.Store(1)
+		if err := l.reconcile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		host.mu.Lock()
+		host.sessions = nil
+		host.mu.Unlock()
+
+		// Tamper through the write path (same as outside net user /times:all).
+		_ = host.SetLogonHours(testSID, allow)
+		got, err := host.GetLogonHours(testSID)
+		if err != nil || !policy.HoursEqual(got, allow) {
+			t.Fatalf("single-API Get after Set: %x err=%v want allow", got, err)
+		}
+
+		if err := l.reconcileDrift(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if q.countKind(agentapi.PolicyDrift) != 1 {
+			t.Fatalf("drift facts=%d want 1", q.countKind(agentapi.PolicyDrift))
+		}
+		got, err = host.GetLogonHours(testSID)
+		if err != nil || !policy.HoursEqual(got, deny) {
+			t.Fatalf("after restore Get=%x err=%v want deny", got, err)
+		}
+		if err := l.reconcileDrift(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if q.countKind(agentapi.PolicyDrift) != 1 {
+			t.Fatalf("repeat tick drift=%d want 1 (Get must see restore)", q.countKind(agentapi.PolicyDrift))
+		}
+	})
+
+	t.Run("lagging_read_after_write_repeats_drift", func(t *testing.T) {
+		t.Parallel()
+		host := newFakeHost()
+		host.hoursReadLag = map[string][]byte{testSID: append([]byte(nil), deny...)}
+		host.hoursSyncOnSet = false // Get stays on hoursReadLag; Set only updates logonHours
+		host.logonHours = map[string][]byte{testSID: append([]byte(nil), deny...)}
+		doc := hoursDoc(testSID, deny)
+		api := &fakeAPI{body: policyBody(1, doc)}
+		l, q := testLoop(t, host, api)
+		l.desired.Store(1)
+		// Seed ownership without going through Set (avoids needing sync).
+		l.Host = host
+		if err := l.reconcile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		// Re-seed lag view to owned deny after apply's Sets (apply may have
+		// written while Get still read lag — force a clean owned baseline).
+		host.mu.Lock()
+		host.hoursReadLag[testSID] = append([]byte(nil), deny...)
+		host.logonHours[testSID] = append([]byte(nil), deny...)
+		host.sessions = nil
+		host.mu.Unlock()
+		man := mustLoadMan(t, l)
+		if _, ok := man.LogonHours[testSID]; !ok {
+			t.Fatal("expected logon_hours ownership after apply")
+		}
+
+		// Write-path tamper only: LSA/write shows allow, ADSI/read still deny.
+		host.tamperLogonHoursWriteOnly(testSID, allow)
+		got, err := host.GetLogonHours(testSID)
+		if err != nil || !policy.HoursEqual(got, deny) {
+			t.Fatalf("lagging Get after write-only tamper: %x err=%v want still deny", got, err)
+		}
+		// Drift misses the write-path allow (Get still matches owned deny).
+		if err := l.reconcileDrift(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if q.countKind(agentapi.PolicyDrift) != 0 {
+			t.Fatalf("lagging read missed write-path tamper: drift=%d want 0", q.countKind(agentapi.PolicyDrift))
+		}
+
+		// Now model post-write ADSI lag the other way: Get still shows allow
+		// after we Set deny (restore). Force Get to see allow while owned is deny.
+		host.mu.Lock()
+		host.hoursReadLag[testSID] = append([]byte(nil), allow...)
+		host.logonHours[testSID] = append([]byte(nil), allow...)
+		host.mu.Unlock()
+		if err := l.reconcileDrift(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if q.countKind(agentapi.PolicyDrift) != 1 {
+			t.Fatalf("drift facts=%d want 1 after visible tamper", q.countKind(agentapi.PolicyDrift))
+		}
+		// Restore Set updated write store to deny, but lagging Get still allow.
+		host.mu.Lock()
+		writeGot := append([]byte(nil), host.logonHours[testSID]...)
+		host.hoursReadLag[testSID] = append([]byte(nil), allow...) // still lagging
+		host.mu.Unlock()
+		if !policy.HoursEqual(writeGot, deny) {
+			t.Fatalf("write store after restore=%x want deny", writeGot)
+		}
+		if err := l.reconcileDrift(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if q.countKind(agentapi.PolicyDrift) != 2 {
+			t.Fatalf("lagging read after own write re-fires drift=%d want 2", q.countKind(agentapi.PolicyDrift))
+		}
+	})
+}
+
+// TestDrift_LogonHours_SpringGapNoRepeatDrift: asymmetric spring-Sunday masks
+// share one GMT bit; GMT-domain compare must not emit repeated policy.drift.
+func TestDrift_LogonHours_SpringGapNoRepeatDrift(t *testing.T) {
+	t.Parallel()
+	loc, err := time.LoadLocation("Europe/Amsterdam")
+	if err != nil {
+		t.Skip(err)
+	}
+	now := time.Date(2026, 3, 29, 12, 0, 0, 0, loc) // spring-forward Sunday
+
+	cases := []struct {
+		name string
+		mask []byte
+	}{
+		{
+			name: "all_allowed_except_sun_03",
+			mask: func() []byte {
+				m := policy.AllAllowedHours()
+				policy.SetHourBit(m, time.Sunday, 3, false)
+				return m
+			}(),
+		},
+		{
+			name: "sun_02_only",
+			mask: func() []byte {
+				m := policy.AllDeniedHours()
+				policy.SetHourBit(m, time.Sunday, 2, true)
+				return m
+			}(),
+		},
+		{
+			name: "sun_03_only",
+			mask: func() []byte {
+				m := policy.AllDeniedHours()
+				policy.SetHourBit(m, time.Sunday, 3, true)
+				return m
+			}(),
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			host := newFakeHost()
+			host.hoursConvertLoc = loc
+			host.hoursConvertNow = now
+			api := &fakeAPI{body: policyBody(1, hoursDoc(testSID, tc.mask))}
+			l, q := testLoop(t, host, api)
+			l.Location = loc
+			l.Now = func() time.Time { return now }
+			l.desired.Store(1)
+			if err := l.reconcile(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			gotGMT, err := host.GetLogonHours(testSID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantGMT, err := policy.LocalHoursToGMT(tc.mask, loc, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !policy.HoursEqual(gotGMT, wantGMT) {
+				t.Fatalf("GMT-domain unequal after apply; got=%x want=%x", gotGMT, wantGMT)
+			}
+			setsBefore := len(host.setHoursCalls)
+			if err := l.reconcileDrift(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if q.countKind(agentapi.PolicyDrift) != 0 {
+				t.Fatalf("policy.drift=%d want 0 after spring-gap apply", q.countKind(agentapi.PolicyDrift))
+			}
+			if err := l.reconcileDrift(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if q.countKind(agentapi.PolicyDrift) != 0 {
+				t.Fatalf("repeated policy.drift=%d want 0", q.countKind(agentapi.PolicyDrift))
+			}
+			host.mu.Lock()
+			setsAfter := len(host.setHoursCalls)
+			host.mu.Unlock()
+			if setsAfter != setsBefore {
+				t.Fatalf("drift rewrite set calls=%d want 0 extra", setsAfter-setsBefore)
+			}
+		})
+	}
+}
+
+// TestDrift_LogonHours_FallBackPartialGMTTamper: want allows local Sun 02 (both
+// GMT Sun 00 and 01). Clearing only one GMT bit must unequal and restore once.
+func TestDrift_LogonHours_FallBackPartialGMTTamper(t *testing.T) {
+	t.Parallel()
+	loc, err := time.LoadLocation("Europe/Amsterdam")
+	if err != nil {
+		t.Skip(err)
+	}
+	now := time.Date(2026, 10, 25, 12, 0, 0, 0, loc) // fall-back Sunday
+
+	want := policy.AllDeniedHours()
+	policy.SetHourBit(want, time.Sunday, 2, true)
+	wantGMT, err := policy.LocalHoursToGMT(want, loc, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hourBitOnGMT(wantGMT, time.Sunday, 0) || !hourBitOnGMT(wantGMT, time.Sunday, 1) {
+		t.Fatalf("fixture wantGMT must set both fold bits; gmt=%x", wantGMT)
+	}
+
+	for _, clear := range []struct {
+		name string
+		day  time.Weekday
+		hour int
+	}{
+		{"clear_gmt_sun_00", time.Sunday, 0},
+		{"clear_gmt_sun_01", time.Sunday, 1},
+	} {
+		clear := clear
+		t.Run(clear.name, func(t *testing.T) {
+			t.Parallel()
+			host := newFakeHost()
+			host.hoursConvertLoc = loc
+			host.hoursConvertNow = now
+			api := &fakeAPI{body: policyBody(1, hoursDoc(testSID, want))}
+			l, q := testLoop(t, host, api)
+			l.Location = loc
+			l.Now = func() time.Time { return now }
+			l.desired.Store(1)
+			if err := l.reconcile(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+
+			// Outside tamper: clear exactly one fold GMT bit in the SAM store.
+			host.mu.Lock()
+			tampered := append([]byte(nil), host.logonHours[testSID]...)
+			bit := int(clear.day)*24 + clear.hour
+			tampered[bit/8] &^= 1 << uint(bit%8)
+			host.logonHours[testSID] = tampered
+			host.mu.Unlock()
+
+			got, err := host.GetLogonHours(testSID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if policy.HoursEqual(got, wantGMT) {
+				t.Fatal("partial GMT tamper must not equal wantGMT")
+			}
+			// Local OR read-back would still show Sun 02 allowed — GMT compare must not.
+			localView, err := policy.GMTHoursToLocal(got, loc, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !policy.HoursAllowedAt(localView, time.Date(2026, 10, 25, 2, 30, 0, 0, loc)) {
+				t.Fatal("fixture: local OR view should still allow Sun 02 after one-bit clear")
+			}
+
+			driftBefore := q.countKind(agentapi.PolicyDrift)
+			if err := l.reconcileDrift(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if q.countKind(agentapi.PolicyDrift) != driftBefore+1 {
+				t.Fatalf("policy.drift=%d want %d", q.countKind(agentapi.PolicyDrift), driftBefore+1)
+			}
+			restored, err := host.GetLogonHours(testSID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !policy.HoursEqual(restored, wantGMT) {
+				t.Fatalf("restore got=%x wantGMT=%x", restored, wantGMT)
+			}
+			if err := l.reconcileDrift(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if q.countKind(agentapi.PolicyDrift) != driftBefore+1 {
+				t.Fatalf("quiet tick drift=%d want %d", q.countKind(agentapi.PolicyDrift), driftBefore+1)
+			}
+		})
+	}
+}
+
+func hourBitOnGMT(mask []byte, day time.Weekday, hour int) bool {
+	bit := int(day)*24 + hour
+	return mask[bit/8]&(1<<uint(bit%8)) != 0
+}
+
 func TestDriftInterval_FromConfig(t *testing.T) {
 	t.Parallel()
 	host := newFakeHost()

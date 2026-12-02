@@ -74,12 +74,13 @@ func HoursEqual(a, b []byte) bool {
 
 // hourBitIndex returns the bit index for local wall-clock time.
 //
-// Standalone SAM logon hours use local time (spike T-24). Layout matches
-// NetUser* USER_INFO_1020: bit 0 = Sunday 00:00–00:59, bit 1 = Sunday 01:00–…,
-// through bit 167 = Saturday 23:00–23:59. Bits are packed LSB-first within each
-// byte (day d hour h → bit index d*24+h at byte index/8, bit index%8).
-// Writers (including catalog emit) set those local hours directly; the agent
-// applies the stored mask as-is (no timezone or DST conversion).
+// Product / document / manifest masks are local wall-clock (spike T-24 /
+// catalog weekly windows): bit 0 = Sunday 00:00–00:59 … bit 167 = Saturday
+// 23:00–23:59, LSB-first within each byte. NetUser USER_INFO_* logon_hours on
+// the wire are GMT; Set converts with LocalHoursToGMT, Get returns raw GMT,
+// and equal-skip/drift compare LocalHoursToGMT(want) to that raw Get (matching
+// what `net user /times:` did for local time strings). HoursAllowedAt always
+// indexes the local product mask.
 func hourBitIndex(t time.Time) int {
 	local := t.In(t.Location())
 	day := int(local.Weekday()) // Sunday=0 … Saturday=6
@@ -87,7 +88,7 @@ func hourBitIndex(t time.Time) int {
 }
 
 // HoursAllowedAt reports whether mask permits logon at local time t.
-// t's Location is used (standalone SAM = local). An invalid mask length is denied.
+// t's Location is used (product mask = local). An invalid mask length is denied.
 func HoursAllowedAt(mask []byte, t time.Time) bool {
 	if len(mask) != LogonHoursBytes {
 		return false
@@ -97,6 +98,114 @@ func HoursAllowedAt(mask []byte, t time.Time) bool {
 		return false
 	}
 	return mask[bit/8]&(1<<uint(bit%8)) != 0
+}
+
+// LocalHoursToGMT converts a product local-wall-clock mask into the GMT bitfield
+// NetUserSetInfo / LSA store. loc and now select the timezone and which calendar
+// week (and DST offsets) to use — same role `net user /times:` had when it
+// accepted local hour strings. All-allowed / all-denied are timezone-invariant.
+func LocalHoursToGMT(local []byte, loc *time.Location, now time.Time) ([]byte, error) {
+	if len(local) != LogonHoursBytes {
+		return nil, fmt.Errorf("hours must be exactly 168 bits (21 bytes)")
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	if HoursEqual(local, AllAllowedHours()) {
+		return AllAllowedHours(), nil
+	}
+	if HoursEqual(local, AllDeniedHours()) {
+		return AllDeniedHours(), nil
+	}
+	out := AllDeniedHours()
+	for localBit := 0; localBit < logonHoursBits; localBit++ {
+		if local[localBit/8]&(1<<uint(localBit%8)) == 0 {
+			continue
+		}
+		for _, gmtBit := range localBitToGMTBits(localBit, loc, now) {
+			out[gmtBit/8] |= 1 << uint(gmtBit%8)
+		}
+	}
+	return out, nil
+}
+
+// GMTHoursToLocal converts a NetUserGetInfo GMT bitfield into the product
+// local-wall-clock mask. Inverse of LocalHoursToGMT for the same loc/now week.
+// A local hour is allowed if any of its GMT images is set (fall-back fold).
+func GMTHoursToLocal(gmt []byte, loc *time.Location, now time.Time) ([]byte, error) {
+	if len(gmt) != LogonHoursBytes {
+		return nil, fmt.Errorf("hours must be exactly 168 bits (21 bytes)")
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	if HoursEqual(gmt, AllAllowedHours()) {
+		return AllAllowedHours(), nil
+	}
+	if HoursEqual(gmt, AllDeniedHours()) {
+		return AllDeniedHours(), nil
+	}
+	out := AllDeniedHours()
+	for localBit := 0; localBit < logonHoursBits; localBit++ {
+		for _, gmtBit := range localBitToGMTBits(localBit, loc, now) {
+			if gmt[gmtBit/8]&(1<<uint(gmtBit%8)) == 0 {
+				continue
+			}
+			out[localBit/8] |= 1 << uint(localBit%8)
+			break
+		}
+	}
+	return out, nil
+}
+
+// localBitToGMTBits returns the GMT bit index(es) for one local wall-clock hour
+// in the week containing now. On a fall-back fold the ambiguous civil hour maps
+// to both GMT occurrences so no allowed local hour loses a GMT slot. On a
+// spring-forward gap, time.Date collapses the missing hour onto the next civil
+// hour, so two local labels can share one GMT bit (documented expansion).
+func localBitToGMTBits(localBit int, loc *time.Location, now time.Time) []int {
+	day := localBit / 24
+	hour := localBit % 24
+	sunday := localWeekSunday(now, loc)
+	nominal := time.Date(sunday.Year(), sunday.Month(), sunday.Day()+day, hour, 0, 0, 0, loc)
+
+	seen := make(map[int]struct{}, 2)
+	var out []int
+	add := func(t time.Time) {
+		u := t.UTC()
+		b := int(u.Weekday())*24 + u.Hour()
+		if _, ok := seen[b]; ok {
+			return
+		}
+		seen[b] = struct{}{}
+		out = append(out, b)
+	}
+	// Always include time.Date's choice (covers spring-gap collapse onto the
+	// following civil hour, and the post-fold offset on fall-back).
+	add(nominal)
+
+	// Scan the local calendar day in UTC for every absolute hour whose civil
+	// label equals `hour` — picks up the pre-fold fall-back occurrence that
+	// time.Date alone drops.
+	dayStart := time.Date(sunday.Year(), sunday.Month(), sunday.Day()+day, 0, 0, 0, 0, loc)
+	scanY, scanYD := dayStart.Year(), dayStart.YearDay()
+	start := dayStart.UTC().Add(-2 * time.Hour)
+	end := dayStart.UTC().Add(28 * time.Hour)
+	for t := start; !t.After(end); t = t.Add(time.Hour) {
+		lt := t.In(loc)
+		if lt.Year() != scanY || lt.YearDay() != scanYD || lt.Hour() != hour {
+			continue
+		}
+		add(t)
+	}
+	return out
+}
+
+// localWeekSunday is local midnight of the Sunday of the week containing now.
+func localWeekSunday(now time.Time, loc *time.Location) time.Time {
+	now = now.In(loc)
+	wd := int(now.Weekday())
+	return time.Date(now.Year(), now.Month(), now.Day()-wd, 0, 0, 0, 0, loc)
 }
 
 // SetHourBit sets or clears one hour in mask (mutates). day is time.Weekday

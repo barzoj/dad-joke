@@ -337,7 +337,7 @@ func TestPolicyDrift_LogonHoursRestored(t *testing.T) {
 	assertLogonUserHours(t, user, pass, errorInvalidLogonHours, "after deny-all mask")
 
 	driftBefore := mock.countFactKind("policy.drift")
-	// Tamper SAM hours away from the document (restore all).
+	// Tamper through the write path (net user /times:all) — same store Get/Set use.
 	restoreUserHoursAll(t, user)
 	assertLogonUserHours(t, user, pass, 0, "after manual /times:all tamper")
 
@@ -348,11 +348,17 @@ func TestPolicyDrift_LogonHoursRestored(t *testing.T) {
 	if n := mock.countFactKind("policy.drift"); n != driftBefore+1 {
 		t.Fatalf("policy.drift count=%d want %d", n, driftBefore+1)
 	}
+	// Issue #73: after our own restore, Get must see the write so later drift
+	// ticks stay quiet (no repeated policy.drift from a lagging read path).
+	time.Sleep(time.Duration(driftE2EIntervalSec*2+3) * time.Second)
+	if n := mock.countFactKind("policy.drift"); n != driftBefore+1 {
+		t.Fatalf("after quiet intervals policy.drift=%d want %d (exactly one)", n, driftBefore+1)
+	}
 
 	// Removal after drift: empty document must write restored hours so LogonUser
 	// succeeds again (harness check only; product never calls LogonUser).
 	mock.SetDocument(2, e2eEmptyDoc())
 	mock.waitApplied(t, 2, 180*time.Second)
 	assertLogonUserHours(t, user, pass, 0, "after empty policy removal following drift")
-	t.Logf("hosted logon-hours drift restore + removal; policy.drift facts=%d", mock.countFactKind("policy.drift"))
+	t.Logf("hosted logon-hours write-path tamper → one policy.drift; facts=%d", mock.countFactKind("policy.drift"))
 }

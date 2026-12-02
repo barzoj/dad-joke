@@ -33,6 +33,8 @@ type Host interface {
 	// event (EXE/DLL channel id 8001) exists with timestamp strictly after since.
 	// Used by scheduled app-block to confirm kernel enforcement before terminate.
 	AppLockerPolicyAppliedSince(ctx context.Context, since time.Time) (bool, error)
+	// GetLogonHours returns the raw SAM/NetUser logon_hours bitfield (GMT wire
+	// layout). SetLogonHours takes a product local-wall-clock mask and writes GMT.
 	GetLogonHours(sid string) ([]byte, error)
 	SetLogonHours(sid string, hours []byte) error
 	EnumerateSessions(ctx context.Context) ([]HostSession, error)
