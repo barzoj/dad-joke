@@ -29,6 +29,10 @@ type Host interface {
 	GetAppLockerPolicyXML(ctx context.Context) (string, error)
 	SetAppLockerPolicyXML(ctx context.Context, xml string) error
 	FlushAppLockerCache(ctx context.Context) error
+	// AppLockerPolicyAppliedSince reports whether an AppLocker policy-applied
+	// event (EXE/DLL channel id 8001) exists with timestamp strictly after since.
+	// Used by scheduled app-block to confirm kernel enforcement before terminate.
+	AppLockerPolicyAppliedSince(ctx context.Context, since time.Time) (bool, error)
 	GetLogonHours(sid string) ([]byte, error)
 	SetLogonHours(sid string, hours []byte) error
 	EnumerateSessions(ctx context.Context) ([]HostSession, error)

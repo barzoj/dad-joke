@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/barzoj/dad-joke/internal/acl"
 	"github.com/barzoj/dad-joke/internal/gpreg"
@@ -53,6 +54,10 @@ func (osHost) SetAppLockerPolicyXML(context.Context, string) error {
 
 func (osHost) FlushAppLockerCache(context.Context) error {
 	return fmt.Errorf("policyapply: AppLocker flush is not available on this OS")
+}
+
+func (osHost) AppLockerPolicyAppliedSince(context.Context, time.Time) (bool, error) {
+	return false, fmt.Errorf("policyapply: AppLocker events are not available on this OS")
 }
 
 func (osHost) GetLogonHours(string) ([]byte, error) {

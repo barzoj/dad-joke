@@ -16,9 +16,17 @@ import (
 	"github.com/barzoj/dad-joke/internal/schedule"
 )
 
+const (
+	defaultEnforceConfirmTimeout = 45 * time.Second
+	defaultEnforceConfirmPoll    = 500 * time.Millisecond
+	// When no apply was observed this process (restart inside a window), look
+	// for a recent 8001 as the equivalent verified check.
+	enforceConfirmLookback = 2 * time.Minute
+)
+
 // scheduledRuntime tracks warn edges, last active state, and file-identity cache.
 // sched.mu serializes cache / edge maps; apply mutex (Loop.mu) must not be held
-// across PowerShell hash/publisher work.
+// across PowerShell hash/publisher work or the AppLocker 8001 confirm wait.
 type scheduledRuntime struct {
 	mu sync.Mutex
 	// warnFired keys: sid|unix(nextStart)
@@ -27,6 +35,14 @@ type scheduledRuntime struct {
 	lastActive map[string]bool
 	// identCache keys: lower(clean path) → cached AppLocker hash/publisher
 	identCache map[string]cachedFileIdent
+	// rulesAppliedAt is when we last wrote AppLocker for scheduled activation
+	// (zero → no apply this process; confirm uses lookback).
+	rulesAppliedAt time.Time
+	// enforceConfirmed is true once 8001 newer than rulesAppliedAt was seen
+	// for the current rules generation (cleared on each new apply).
+	enforceConfirmed bool
+	// unconfirmedFactEmitted avoids repeating the unconfirmed fact every tick.
+	unconfirmedFactEmitted bool
 }
 
 type cachedFileIdent struct {
@@ -235,20 +251,52 @@ func (l *Loop) syncScheduledAppLockerLocked(ctx context.Context, doc policy.Docu
 	if exePolicyEqual(desiredExe, prevExe) {
 		return nil
 	}
+	appliedAt := l.now()
 	version := l.Applied.Get()
 	errs := l.applyDocument(ctx, version, expanded)
 	if len(errs) > 0 {
 		return fmt.Errorf("%s", formatElementErrors(errs))
 	}
+	l.markScheduledRulesApplied(appliedAt)
 	return nil
+}
+
+// markScheduledRulesApplied records that AppLocker was written for scheduled
+// activation. Clears enforcement confirmation so terminate waits for a fresh 8001.
+// Caller may hold Loop.mu; only touches sched.mu.
+func (l *Loop) markScheduledRulesApplied(appliedAt time.Time) {
+	rt := l.ensureSched()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.rulesAppliedAt = appliedAt
+	rt.enforceConfirmed = false
+	rt.unconfirmedFactEmitted = false
+}
+
+// anyScheduledActive reports whether any eval is inside its blocked window.
+func anyScheduledActive(evals []scheduledBlockEval) bool {
+	for _, be := range evals {
+		if be.Ev.Active {
+			return true
+		}
+	}
+	return false
 }
 
 // scheduledEdges handles warn + terminate using a precomputed eval snapshot.
 // lastActive only drives warn/terminate edge behavior — not AppLocker sync.
-// Must not run under Loop.mu (PowerShell identity work).
+// Must not run under Loop.mu (PowerShell identity / 8001 confirm wait).
+// Order: confirm AppLocker enforcement (8001 newer than apply), then terminate.
 func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.Time, evals []scheduledBlockEval) error {
 	rt := l.ensureSched()
 	agentSID, _ := l.host().CurrentProcessSID()
+
+	if anyScheduledActive(evals) {
+		if err := l.ensureEnforcementBeforeTerminate(ctx); err != nil {
+			l.logf("policyapply: scheduled enforce confirm: %v", err)
+		}
+	}
+
 	for _, be := range evals {
 		block, ev := be.Block, be.Ev
 		if !ev.Active && !ev.WarnAt.IsZero() && !ev.NextStart.IsZero() &&
@@ -277,6 +325,7 @@ func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.T
 			}
 		}
 		// While active, terminate matching processes every tick (idempotent).
+		// Runs only after ensureEnforcementBeforeTerminate (confirmed or timed out).
 		if ev.Active {
 			if err := l.terminateMatching(ctx, rt, block, agentSID); err != nil {
 				l.logf("policyapply: scheduled terminate: %v", err)
@@ -287,6 +336,92 @@ func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.T
 		rt.mu.Unlock()
 	}
 	return nil
+}
+
+// ensureEnforcementBeforeTerminate waits for AppLocker 8001 newer than the last
+// scheduled rules apply. On timeout it still returns nil (caller terminates),
+// emits one unconfirmed fact, and leaves enforceConfirmed false so the next
+// tick retries confirmation. Must not run under Loop.mu.
+func (l *Loop) ensureEnforcementBeforeTerminate(ctx context.Context) error {
+	rt := l.ensureSched()
+	rt.mu.Lock()
+	if rt.enforceConfirmed {
+		rt.mu.Unlock()
+		return nil
+	}
+	since := rt.rulesAppliedAt
+	rt.mu.Unlock()
+	if since.IsZero() {
+		since = l.now().Add(-enforceConfirmLookback)
+	}
+
+	timeout := l.EnforceConfirmTimeout
+	if timeout <= 0 {
+		timeout = defaultEnforceConfirmTimeout
+	}
+	poll := l.EnforceConfirmPoll
+	if poll <= 0 {
+		poll = defaultEnforceConfirmPoll
+	}
+
+	// Wall clock: Loop.Now is policy/schedule time and may be frozen in tests.
+	deadline := time.Now().Add(timeout)
+	for {
+		ok, err := l.host().AppLockerPolicyAppliedSince(ctx, since)
+		if err == nil && ok {
+			rt.mu.Lock()
+			rt.enforceConfirmed = true
+			rt.mu.Unlock()
+			return nil
+		}
+		if err != nil {
+			l.logf("policyapply: AppLocker 8001 poll: %v", err)
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		timer := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+
+	rt.mu.Lock()
+	emit := !rt.unconfirmedFactEmitted
+	if emit {
+		rt.unconfirmedFactEmitted = true
+	}
+	rt.mu.Unlock()
+	if emit {
+		l.emitEnforcementUnconfirmedFact()
+	}
+	return nil
+}
+
+func (l *Loop) emitEnforcementUnconfirmedFact() {
+	cfg, err := l.loadConfig()
+	if err != nil {
+		l.logf("policyapply: skip unconfirmed fact (config): %v", err)
+		return
+	}
+	title := "scheduled_block enforcement unconfirmed; terminated anyway"
+	ok := false
+	l.enqueueFact(cfg, agentapi.FactItem{
+		Ts:     l.now().UTC(),
+		Kind:   agentapi.PolicyResult,
+		Plugin: pluginName,
+		DurS:   0,
+		Data: agentapi.FactData{
+			Ok:    &ok,
+			Title: &title,
+		},
+	})
 }
 
 // scheduledEvalSnapshotLocked evaluates all scheduled blocks at l.now().

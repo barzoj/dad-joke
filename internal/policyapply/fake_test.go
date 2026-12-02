@@ -56,6 +56,13 @@ type fakeHost struct {
 	flushCount          int
 	flushErr            error
 
+	// AppLocker 8001 confirmation seam for scheduled terminate ordering tests.
+	confirmCalls        int
+	confirmAfterN       int  // return true once confirmCalls >= confirmAfterN (0 → always true)
+	confirmAlwaysFalse  bool
+	confirmErr          error
+	eventLog            []string // "confirm" / "terminate" order
+
 	logonHours    map[string][]byte
 	logonHoursErr map[string]error
 	setHoursCalls []string
@@ -258,6 +265,24 @@ func (h *fakeHost) FlushAppLockerCache(context.Context) error {
 	return h.flushErr
 }
 
+func (h *fakeHost) AppLockerPolicyAppliedSince(_ context.Context, _ time.Time) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.confirmCalls++
+	h.eventLog = append(h.eventLog, "confirm")
+	if h.confirmErr != nil {
+		return false, h.confirmErr
+	}
+	if h.confirmAlwaysFalse {
+		return false, nil
+	}
+	// Default (confirmAfterN==0): already enforced — existing unit tests keep working.
+	if h.confirmAfterN <= 0 || h.confirmCalls >= h.confirmAfterN {
+		return true, nil
+	}
+	return false, nil
+}
+
 func (h *fakeHost) GetLogonHours(sid string) ([]byte, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -343,6 +368,7 @@ func (h *fakeHost) TerminateProcess(_ context.Context, pid uint32) error {
 	if h.terminateErr != nil {
 		return h.terminateErr
 	}
+	h.eventLog = append(h.eventLog, "terminate")
 	h.terminated = append(h.terminated, pid)
 	kept := h.procs[:0]
 	for _, p := range h.procs {
@@ -481,6 +507,28 @@ func (q *fakeQueue) countKind(kind agentapi.DadJokeCommonFactKind) int {
 		}
 		for _, f := range body.Facts {
 			if f.Kind == kind {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func (q *fakeQueue) hasTitleContaining(substr string) bool {
+	return q.countTitleContaining(substr) > 0
+}
+
+func (q *fakeQueue) countTitleContaining(substr string) int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n := 0
+	for _, raw := range q.batches {
+		var body agentapi.PostFactsRequest
+		if err := json.Unmarshal(raw, &body); err != nil {
+			continue
+		}
+		for _, f := range body.Facts {
+			if f.Data.Title != nil && strings.Contains(*f.Data.Title, substr) {
 				n++
 			}
 		}

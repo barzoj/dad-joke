@@ -98,6 +98,11 @@ type Loop struct {
 	Clock Clock
 	// DriftInterval overrides the default 5m cadence when > 0 (unit/E2E tests).
 	DriftInterval time.Duration
+	// EnforceConfirmTimeout bounds the wait for AppLocker 8001 before
+	// scheduled terminate (0 → defaultEnforceConfirmTimeout). Tests inject short values.
+	EnforceConfirmTimeout time.Duration
+	// EnforceConfirmPoll is the 8001 poll interval while waiting (0 → default).
+	EnforceConfirmPoll time.Duration
 
 	mu      sync.Mutex
 	desired atomic.Int32

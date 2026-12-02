@@ -14,6 +14,184 @@ import (
 
 const testChildSID = "S-1-5-21-1-2-3-1001"
 
+func TestScheduledTerminate_NeverBeforeEnforcementConfirm(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	host := newFakeHost()
+	host.processSID = "S-1-5-18"
+	host.confirmAfterN = 3 // two false polls, then true
+	probe := `C:\Program Files\Games\probe.exe`
+	hash := "0x" + strings.Repeat("cd", 32)
+	host.fileHashes = map[string]string{strings.ToLower(probe): hash}
+	host.procs = []HostProcess{{
+		PID: 4242, SessionID: 2, OwnerSID: testChildSID, Path: probe,
+	}}
+	q := &fakeQueue{}
+	cfg := testCfg()
+	loop := &Loop{
+		Host:                  host,
+		Paths:                 Paths{DataDir: dir},
+		Queue:                 q,
+		Config:                &cfg,
+		Zone:                  func() (string, int32) { return "UTC", 0 },
+		Now:                   func() time.Time { return time.Date(2026, time.March, 2, 20, 0, 0, 0, time.FixedZone("test", 0)) },
+		Log:                   NopLogger{},
+		EnforceConfirmTimeout: 2 * time.Second,
+		EnforceConfirmPoll:    time.Millisecond,
+	}
+	doc := policy.Document{
+		ScheduledAppBlocks: []policy.ScheduledAppBlock{{
+			SID:   testChildSID,
+			Rules: []policy.AppLockerRule{{SHA256: hash, SourceFileName: "probe.exe"}},
+			Blocked: []policy.BlockedWindow{{
+				Days: []time.Weekday{
+					time.Sunday, time.Monday, time.Tuesday, time.Wednesday,
+					time.Thursday, time.Friday, time.Saturday,
+				},
+				Start: mustMin(t, "20:00"),
+				End:   mustMin(t, "08:00"),
+			}},
+			WarnMinutes: 0,
+		}},
+	}
+	loop.markScheduledRulesApplied(loop.now().Add(-time.Second))
+	if err := callScheduledEdges(t, loop, doc); err != nil {
+		t.Fatal(err)
+	}
+	host.mu.Lock()
+	log := append([]string(nil), host.eventLog...)
+	terminated := append([]uint32(nil), host.terminated...)
+	calls := host.confirmCalls
+	host.mu.Unlock()
+	if calls < 3 {
+		t.Fatalf("confirmCalls=%d want >=3", calls)
+	}
+	if len(terminated) != 1 || terminated[0] != 4242 {
+		t.Fatalf("terminated=%v want [4242]", terminated)
+	}
+	termIdx := -1
+	for i, e := range log {
+		if e == "terminate" {
+			termIdx = i
+			break
+		}
+	}
+	if termIdx < 0 {
+		t.Fatalf("no terminate in eventLog=%v", log)
+	}
+	confirmsBefore := 0
+	for _, e := range log[:termIdx] {
+		if e == "confirm" {
+			confirmsBefore++
+		}
+	}
+	if confirmsBefore < 3 {
+		t.Fatalf("terminate ran before enforcement confirmed; confirmsBefore=%d log=%v", confirmsBefore, log)
+	}
+	if q.hasTitleContaining("enforcement unconfirmed") {
+		t.Fatal("must not emit unconfirmed fact when 8001 arrives in time")
+	}
+}
+
+func TestScheduledTerminate_UnconfirmedTimeoutStillTerminates(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	host := newFakeHost()
+	host.processSID = "S-1-5-18"
+	host.confirmAlwaysFalse = true
+	probe := `C:\Program Files\Games\probe.exe`
+	hash := "0x" + strings.Repeat("cd", 32)
+	host.fileHashes = map[string]string{strings.ToLower(probe): hash}
+	host.procs = []HostProcess{{
+		PID: 4242, SessionID: 2, OwnerSID: testChildSID, Path: probe,
+	}}
+	q := &fakeQueue{}
+	cfg := testCfg()
+	loop := &Loop{
+		Host:                  host,
+		Paths:                 Paths{DataDir: dir},
+		Queue:                 q,
+		Config:                &cfg,
+		Zone:                  func() (string, int32) { return "UTC", 0 },
+		Now:                   func() time.Time { return time.Date(2026, time.March, 2, 20, 0, 0, 0, time.FixedZone("test", 0)) },
+		Log:                   NopLogger{},
+		EnforceConfirmTimeout: 20 * time.Millisecond,
+		EnforceConfirmPoll:    5 * time.Millisecond,
+	}
+	doc := policy.Document{
+		ScheduledAppBlocks: []policy.ScheduledAppBlock{{
+			SID:   testChildSID,
+			Rules: []policy.AppLockerRule{{SHA256: hash, SourceFileName: "probe.exe"}},
+			Blocked: []policy.BlockedWindow{{
+				Days: []time.Weekday{
+					time.Sunday, time.Monday, time.Tuesday, time.Wednesday,
+					time.Thursday, time.Friday, time.Saturday,
+				},
+				Start: mustMin(t, "20:00"),
+				End:   mustMin(t, "08:00"),
+			}},
+			WarnMinutes: 0,
+		}},
+	}
+	loop.markScheduledRulesApplied(loop.now().Add(-time.Second))
+	if err := callScheduledEdges(t, loop, doc); err != nil {
+		t.Fatal(err)
+	}
+	host.mu.Lock()
+	log := append([]string(nil), host.eventLog...)
+	terminated := append([]uint32(nil), host.terminated...)
+	host.mu.Unlock()
+	if len(terminated) != 1 || terminated[0] != 4242 {
+		t.Fatalf("timeout must still terminate; terminated=%v", terminated)
+	}
+	if len(log) == 0 || log[0] != "confirm" {
+		t.Fatalf("must poll confirm before terminate; log=%v", log)
+	}
+	if !q.hasTitleContaining("enforcement unconfirmed") {
+		t.Fatalf("expected unconfirmed fact; batches=%d", q.countKind(agentapi.PolicyResult))
+	}
+
+	// Next tick retries confirmation; when 8001 appears, no second unconfirmed fact.
+	host.mu.Lock()
+	host.confirmAlwaysFalse = false
+	host.confirmAfterN = 1
+	host.confirmCalls = 0
+	host.eventLog = nil
+	host.terminated = nil
+	host.procs = []HostProcess{{
+		PID: 4243, SessionID: 2, OwnerSID: testChildSID, Path: probe,
+	}}
+	host.mu.Unlock()
+	before := q.countTitleContaining("enforcement unconfirmed")
+	if err := callScheduledEdges(t, loop, doc); err != nil {
+		t.Fatal(err)
+	}
+	after := q.countTitleContaining("enforcement unconfirmed")
+	if after != before {
+		t.Fatalf("must not re-emit unconfirmed after confirm succeeds; before=%d after=%d", before, after)
+	}
+	rt := loop.ensureSched()
+	rt.mu.Lock()
+	confirmed := rt.enforceConfirmed
+	rt.mu.Unlock()
+	if !confirmed {
+		t.Fatal("next tick must mark enforcement confirmed")
+	}
+	host.mu.Lock()
+	retryLog := append([]string(nil), host.eventLog...)
+	host.mu.Unlock()
+	termIdx := -1
+	for i, e := range retryLog {
+		if e == "terminate" {
+			termIdx = i
+			break
+		}
+	}
+	if termIdx < 1 || retryLog[0] != "confirm" {
+		t.Fatalf("retry must confirm before terminate; log=%v", retryLog)
+	}
+}
+
 func TestExpandScheduled_ActiveMergesAppLocker(t *testing.T) {
 	loc := time.FixedZone("test", 0)
 	now := time.Date(2026, time.March, 2, 21, 0, 0, 0, loc) // Monday evening

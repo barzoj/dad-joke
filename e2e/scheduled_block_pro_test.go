@@ -126,8 +126,9 @@ func TestScheduledBlockPro_WarnTerminateDenyThenAllow(t *testing.T) {
 		t.Fatalf("expected scheduled_block terminate policy.result naming pid=%d; facts=%v", pid, mock.factsSnapshot())
 	}
 
-	// (3) While active: relaunch into the same session denied (1260 / 8004 only).
-	assertConsoleSessionDeniedByAppLocker(t, sessionID, probe)
+	// (3) While active: relaunch immediately after terminate (product must already
+	// have AppLocker enforcement in effect — do not wait for 8001 in the test).
+	assertConsoleSessionDeniedByAppLocker(t, sessionID, probe, startAt)
 
 	// (4) After window end: launch created with exit=0.
 	if d := time.Until(endAt); d > 0 {
@@ -299,30 +300,28 @@ if (-not $p) { throw 'gone' }
 	return sess
 }
 
-func assertConsoleSessionDeniedByAppLocker(t *testing.T, sessionID uint32, exe string) {
+func assertConsoleSessionDeniedByAppLocker(t *testing.T, sessionID uint32, exe string, windowStart time.Time) {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
+	// Launch immediately after terminate was observed. Product guarantees
+	// enforcement before kill — a successful create is a hard failure (no wait).
+	deadline := time.Now().Add(45 * time.Second)
 	var lastErr error
 	for {
-		_, _, err := e2eLaunchInSessionWait(t, sessionID, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
+		_, exitCode, err := e2eLaunchInSessionWait(t, sessionID, exe, []string{"-n", "1", "127.0.0.1"}, 15*time.Second)
 		if isAppLockerCreateDenied(err) || isAppLockerCreateDeniedString(err) {
 			t.Logf("console-session CreateProcessAsUser blocked by AppLocker as required: %v", err)
-			assertAppLocker8004(t)
+			assertAppLocker8004Since(t, windowStart)
 			return
 		}
-		lastErr = err
 		if err == nil {
-			if time.Now().After(deadline) {
-				t.Fatal("new launch in console session must be blocked by AppLocker/group policy (1260); got exit=0")
-			}
-			time.Sleep(500 * time.Millisecond)
-			continue
+			t.Fatalf("new launch in console session must be blocked by AppLocker/group policy (1260); got exit=%d (enforcement must already be in effect at terminate)", exitCode)
 		}
-		// Non-AppLocker create errors are not a pass.
+		// Retry only IPC / transient non-AppLocker control errors, not successful creates.
+		lastErr = err
 		if time.Now().After(deadline) {
 			t.Fatalf("new launch in console session must be blocked by AppLocker/group policy (1260); got err=%v", lastErr)
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 	}
 }
 
@@ -340,16 +339,24 @@ func isAppLockerCreateDeniedString(err error) bool {
 		strings.Contains(msg, "1260")
 }
 
-func assertAppLocker8004(t *testing.T) {
+func assertAppLocker8004Since(t *testing.T, windowStart time.Time) {
 	t.Helper()
-	out, err := powershell(t, `
+	// Count only 8004 events newer than the scheduled window start — a stale
+	// 8004 from earlier in the run must not satisfy the assertion.
+	since := windowStart.UTC().Format(time.RFC3339Nano)
+	out, err := powershell(t, fmt.Sprintf(`
 $ErrorActionPreference='SilentlyContinue'
-Get-WinEvent -LogName 'Microsoft-Windows-AppLocker/EXE and DLL' -MaxEvents 40 |
-  Where-Object { $_.Id -eq 8004 } | Select-Object -First 1 |
+$since = [datetime]::Parse(%s, [cultureinfo]::InvariantCulture).ToLocalTime()
+Get-WinEvent -FilterHashtable @{
+  LogName = 'Microsoft-Windows-AppLocker/EXE and DLL'
+  Id = 8004
+  StartTime = $since
+} -MaxEvents 5 -ErrorAction SilentlyContinue |
+  Select-Object -First 1 |
   ForEach-Object { 'hit' }
-`)
+`, quotePS(since)))
 	if err != nil || !strings.Contains(out, "hit") {
-		t.Fatalf("expected AppLocker event 8004 after blocked launch; out=%q err=%v", out, err)
+		t.Fatalf("expected AppLocker event 8004 newer than window start %s; out=%q err=%v", since, out, err)
 	}
 }
 
