@@ -282,9 +282,9 @@ func TestLogonHours_RestoreOnRemoval(t *testing.T) {
 	}
 }
 
-// TestLogonHours_FirstOwnNeverAllowedPreviousBecomesAll ensures that when ADSI
-// reports never-allowed for a SID we have not owned before, removal restores
-// /times:all rather than re-denying the account.
+// TestLogonHours_FirstOwnNeverAllowedPreviousBecomesAll ensures that when the
+// SAM read reports never-allowed for a SID we have not owned before, removal
+// restores all-allowed rather than re-denying the account.
 func TestLogonHours_FirstOwnNeverAllowedPreviousBecomesAll(t *testing.T) {
 	t.Parallel()
 	host := newFakeHost()
@@ -303,7 +303,7 @@ func TestLogonHours_FirstOwnNeverAllowedPreviousBecomesAll(t *testing.T) {
 		t.Fatal("expected ownership")
 	}
 	if !policy.HoursEqual(owned.Previous, allow) {
-		t.Fatalf("Previous=%x want all-allowed (not never-allowed ADSI default)", owned.Previous)
+		t.Fatalf("Previous=%x want all-allowed (not never-allowed SAM default)", owned.Previous)
 	}
 
 	api2 := &fakeAPI{body: policyBody(2, emptyPolicyDoc())}
@@ -320,9 +320,10 @@ func TestLogonHours_FirstOwnNeverAllowedPreviousBecomesAll(t *testing.T) {
 	}
 }
 
-// TestLogonHours_RestoreWritesEvenWhenReadReportsAllowed covers the ADSI/LSA
-// desync: GetLogonHours can already report Previous/all-allowed while LSA still
-// denies. Removal must still SetLogonHours (no equal-skip) before clearing ownership.
+// TestLogonHours_RestoreWritesEvenWhenReadReportsAllowed covers a Host whose
+// Get already reports Previous/all-allowed while the write-side mask still
+// denies. Removal must still SetLogonHours (no equal-skip) before clearing
+// ownership.
 func TestLogonHours_RestoreWritesEvenWhenReadReportsAllowed(t *testing.T) {
 	t.Parallel()
 	host := newFakeHost()
@@ -340,7 +341,7 @@ func TestLogonHours_RestoreWritesEvenWhenReadReportsAllowed(t *testing.T) {
 		t.Fatalf("after apply: %x want deny", host.logonHours[testSID])
 	}
 	// Simulate read path lagging: Get reports all-allowed (== Previous) while
-	// the live deny mask is what LSA would still enforce.
+	// the live deny mask is still what enforcement would use.
 	host.logonHours[testSID] = append([]byte(nil), allow...)
 	setsBefore := len(host.setHoursCalls)
 	host.mu.Unlock()

@@ -4,12 +4,8 @@ package policyapply
 
 import (
 	"context"
-	"encoding/hex"
 	"fmt"
-	"os/exec"
-	"strings"
-	"syscall"
-	"time"
+	"unsafe"
 
 	"github.com/barzoj/dad-joke/internal/policy"
 	"github.com/barzoj/dad-joke/internal/winsess"
@@ -19,48 +15,72 @@ import (
 var (
 	modWtsapi32          = windows.NewLazySystemDLL("wtsapi32.dll")
 	procWTSLogoffSession = modWtsapi32.NewProc("WTSLogoffSession")
+	modNetapi32          = windows.NewLazySystemDLL("netapi32.dll")
+	procNetUserSetInfo   = modNetapi32.NewProc("NetUserSetInfo")
 )
 
-const wtsCurrentServer = 0
+const (
+	wtsCurrentServer = 0
+	// unitsPerWeek is UNITS_PER_WEEK for USER_INFO_1020 / USER_INFO_11 logon hours.
+	unitsPerWeek = 168
+	// netUserGetInfoLevel11 returns USER_INFO_11 (includes logon_hours).
+	netUserGetInfoLevel11 = 11
+	// netUserSetInfoLevel1020 sets only logon hours (USER_INFO_1020).
+	netUserSetInfoLevel1020 = 1020
+)
+
+// userInfo11 matches Netapi32 USER_INFO_11 (amd64 layout; Go inserts MSVC padding).
+type userInfo11 struct {
+	Name         *uint16
+	Comment      *uint16
+	UsrComment   *uint16
+	FullName     *uint16
+	Priv         uint32
+	AuthFlags    uint32
+	PasswordAge  uint32
+	HomeDir      *uint16
+	Parms        *uint16
+	LastLogon    uint32
+	LastLogoff   uint32
+	BadPwCount   uint32
+	NumLogons    uint32
+	LogonServer  *uint16
+	CountryCode  uint32
+	Workstations *uint16
+	MaxStorage   uint32
+	UnitsPerWeek uint32
+	LogonHours   *byte
+	CodePage     uint32
+}
+
+// userInfo1020 matches Netapi32 USER_INFO_1020.
+type userInfo1020 struct {
+	UnitsPerWeek uint32
+	LogonHours   *byte
+}
 
 func (osHost) GetLogonHours(sid string) ([]byte, error) {
 	name, err := sidToAccountName(sid)
 	if err != nil {
 		return nil, err
 	}
-	// ADSI LoginHours is the same 21-byte SAM bitfield (spike T-24). Removal does
-	// not gate on this read (always writes); apply still uses it for equal-skip.
-	script := fmt.Sprintf(`
-$ErrorActionPreference='Stop'
-$u = %s
-$user = [ADSI]('WinNT://./' + $u + ',user')
-$hours = $user.LoginHours.Value
-if ($null -eq $hours) { Write-Output ('HEX=' + ('ff' * 21)); exit 0 }
-$hex = ($hours | ForEach-Object { $_.ToString('x2') }) -join ''
-Write-Output ('HEX=' + $hex)
-`, powershellQuote(name))
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	out, err := runHiddenPowerShell(ctx, script)
+	u16, err := windows.UTF16PtrFromString(name)
 	if err != nil {
-		return nil, fmt.Errorf("GetLogonHours(%s): %w (%s)", name, err, strings.TrimSpace(out))
+		return nil, fmt.Errorf("GetLogonHours(%s): %w", name, err)
 	}
-	hexStr := ""
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "HEX=") {
-			hexStr = strings.TrimPrefix(line, "HEX=")
-			break
-		}
+	var buf *byte
+	if err := windows.NetUserGetInfo(nil, u16, netUserGetInfoLevel11, &buf); err != nil {
+		return nil, fmt.Errorf("GetLogonHours(%s): NetUserGetInfo: %w", name, err)
 	}
-	if len(hexStr) != policy.LogonHoursBytes*2 {
-		return nil, fmt.Errorf("GetLogonHours(%s): bad LoginHours hex %q", name, hexStr)
+	defer windows.NetApiBufferFree(buf)
+	info := (*userInfo11)(unsafe.Pointer(buf))
+	if info.LogonHours == nil {
+		// Null hours means no restriction (/times:all).
+		return policy.AllAllowedHours(), nil
 	}
-	raw, err := hex.DecodeString(hexStr)
-	if err != nil || len(raw) != policy.LogonHoursBytes {
-		return nil, fmt.Errorf("GetLogonHours(%s): decode: %v", name, err)
-	}
-	return raw, nil
+	out := make([]byte, policy.LogonHoursBytes)
+	copy(out, unsafe.Slice(info.LogonHours, policy.LogonHoursBytes))
+	return out, nil
 }
 
 func (osHost) SetLogonHours(sid string, hours []byte) error {
@@ -71,35 +91,27 @@ func (osHost) SetLogonHours(sid string, hours []byte) error {
 	if err != nil {
 		return err
 	}
-	spec, err := policy.NetUserTimesSpec(hours)
+	u16, err := windows.UTF16PtrFromString(name)
 	if err != nil {
-		return err
+		return fmt.Errorf("SetLogonHours(%s): %w", name, err)
 	}
-	// Spike T-24: `net user /times:` is the SAM write path LSA enforces on hosted
-	// Server. Do not follow with ADSI Put — after an outside /times: tamper that
-	// left ADSI/LSA divergent, Put could leave LogonUser denied while net user
-	// alone restores. Removal always calls Set (no equal-skip on Get).
-	script := fmt.Sprintf(`
-$ErrorActionPreference='Stop'
-$u = %s
-$spec = %s
-net user $u /times:$spec
-if ($LASTEXITCODE -ne 0) { throw ("net user /times failed: exit=" + $LASTEXITCODE) }
-`, powershellQuote(name), powershellQuote(spec))
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	out, err := runHiddenPowerShell(ctx, script)
-	if err != nil {
-		return fmt.Errorf("SetLogonHours(%s): %w (%s)", name, err, strings.TrimSpace(out))
+	// Pin the mask for the duration of NetUserSetInfo.
+	mask := append([]byte(nil), hours...)
+	info := userInfo1020{
+		UnitsPerWeek: unitsPerWeek,
+		LogonHours:   &mask[0],
+	}
+	status, _, _ := procNetUserSetInfo.Call(
+		0, // local computer
+		uintptr(unsafe.Pointer(u16)),
+		uintptr(netUserSetInfoLevel1020),
+		uintptr(unsafe.Pointer(&info)),
+		0, // parm_err unused
+	)
+	if status != 0 {
+		return fmt.Errorf("SetLogonHours(%s): NetUserSetInfo: status=%d", name, status)
 	}
 	return nil
-}
-
-func runHiddenPowerShell(ctx context.Context, script string) (string, error) {
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script) // #nosec G204
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	out, err := cmd.CombinedOutput()
-	return string(out), err
 }
 
 func (osHost) EnumerateSessions(ctx context.Context) ([]HostSession, error) {

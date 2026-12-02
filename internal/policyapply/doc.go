@@ -5,7 +5,8 @@
 // write live HKU\<SID> Policies keys. Ordinary machine[] SrpV2 Exe entries are
 // also reconciled into effective AppLocker on Pro/Server (AppIDSvc +
 // Set-AppLockerPolicy), with a mandatory flush on teardown. extras.logon_hours
-// is applied to the local SAM (net user /times write; ADSI LoginHours read; removal always writes) and Active/Disc sessions outside
+// is applied to the local SAM via NetUserGetInfo/NetUserSetInfo (single API for
+// read and write; removal always writes) and Active/Disc sessions outside
 // the mask are ended with WTSLogoffSession (never WTSDisconnectSession; never
 // AutoLogon / LogonUser to create a session).
 //

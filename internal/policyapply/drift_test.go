@@ -248,6 +248,128 @@ func TestDrift_LogonHoursChangedRestoresNoLogoffWhenAllowed(t *testing.T) {
 	}
 }
 
+// TestDrift_LogonHours_LaggingRead_SingleAPIOneDrift covers issue #73: when
+// Get and Set share one store (hoursSyncOnSet), a write-path tamper is seen
+// once, restored once, and a second drift tick stays quiet. When read lags
+// behind write (hoursSyncOnSet=false), the same restore leaves Get stale so
+// the next tick reports drift again — the dual-path failure mode NetAPI
+// unification removes.
+func TestDrift_LogonHours_LaggingRead_SingleAPIOneDrift(t *testing.T) {
+	t.Parallel()
+	allow := policy.AllAllowedHours()
+	deny := policy.AllDeniedHours()
+
+	t.Run("single_api_write_path_tamper_one_drift", func(t *testing.T) {
+		t.Parallel()
+		host := newFakeHost()
+		host.hoursReadLag = map[string][]byte{}
+		host.hoursSyncOnSet = true // Get returns what Set wrote
+		doc := hoursDoc(testSID, deny)
+		api := &fakeAPI{body: policyBody(1, doc)}
+		l, q := testLoop(t, host, api)
+		l.desired.Store(1)
+		if err := l.reconcile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		host.mu.Lock()
+		host.sessions = nil
+		host.mu.Unlock()
+
+		// Tamper through the write path (same as outside net user /times:all).
+		_ = host.SetLogonHours(testSID, allow)
+		got, err := host.GetLogonHours(testSID)
+		if err != nil || !policy.HoursEqual(got, allow) {
+			t.Fatalf("single-API Get after Set: %x err=%v want allow", got, err)
+		}
+
+		if err := l.reconcileDrift(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if q.countKind(agentapi.PolicyDrift) != 1 {
+			t.Fatalf("drift facts=%d want 1", q.countKind(agentapi.PolicyDrift))
+		}
+		got, err = host.GetLogonHours(testSID)
+		if err != nil || !policy.HoursEqual(got, deny) {
+			t.Fatalf("after restore Get=%x err=%v want deny", got, err)
+		}
+		if err := l.reconcileDrift(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if q.countKind(agentapi.PolicyDrift) != 1 {
+			t.Fatalf("repeat tick drift=%d want 1 (Get must see restore)", q.countKind(agentapi.PolicyDrift))
+		}
+	})
+
+	t.Run("lagging_read_after_write_repeats_drift", func(t *testing.T) {
+		t.Parallel()
+		host := newFakeHost()
+		host.hoursReadLag = map[string][]byte{testSID: append([]byte(nil), deny...)}
+		host.hoursSyncOnSet = false // Get stays on hoursReadLag; Set only updates logonHours
+		host.logonHours = map[string][]byte{testSID: append([]byte(nil), deny...)}
+		doc := hoursDoc(testSID, deny)
+		api := &fakeAPI{body: policyBody(1, doc)}
+		l, q := testLoop(t, host, api)
+		l.desired.Store(1)
+		// Seed ownership without going through Set (avoids needing sync).
+		l.Host = host
+		if err := l.reconcile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		// Re-seed lag view to owned deny after apply's Sets (apply may have
+		// written while Get still read lag — force a clean owned baseline).
+		host.mu.Lock()
+		host.hoursReadLag[testSID] = append([]byte(nil), deny...)
+		host.logonHours[testSID] = append([]byte(nil), deny...)
+		host.sessions = nil
+		host.mu.Unlock()
+		man := mustLoadMan(t, l)
+		if _, ok := man.LogonHours[testSID]; !ok {
+			t.Fatal("expected logon_hours ownership after apply")
+		}
+
+		// Write-path tamper only: LSA/write shows allow, ADSI/read still deny.
+		host.tamperLogonHoursWriteOnly(testSID, allow)
+		got, err := host.GetLogonHours(testSID)
+		if err != nil || !policy.HoursEqual(got, deny) {
+			t.Fatalf("lagging Get after write-only tamper: %x err=%v want still deny", got, err)
+		}
+		// Drift misses the write-path allow (Get still matches owned deny).
+		if err := l.reconcileDrift(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if q.countKind(agentapi.PolicyDrift) != 0 {
+			t.Fatalf("lagging read missed write-path tamper: drift=%d want 0", q.countKind(agentapi.PolicyDrift))
+		}
+
+		// Now model post-write ADSI lag the other way: Get still shows allow
+		// after we Set deny (restore). Force Get to see allow while owned is deny.
+		host.mu.Lock()
+		host.hoursReadLag[testSID] = append([]byte(nil), allow...)
+		host.logonHours[testSID] = append([]byte(nil), allow...)
+		host.mu.Unlock()
+		if err := l.reconcileDrift(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if q.countKind(agentapi.PolicyDrift) != 1 {
+			t.Fatalf("drift facts=%d want 1 after visible tamper", q.countKind(agentapi.PolicyDrift))
+		}
+		// Restore Set updated write store to deny, but lagging Get still allow.
+		host.mu.Lock()
+		writeGot := append([]byte(nil), host.logonHours[testSID]...)
+		host.hoursReadLag[testSID] = append([]byte(nil), allow...) // still lagging
+		host.mu.Unlock()
+		if !policy.HoursEqual(writeGot, deny) {
+			t.Fatalf("write store after restore=%x want deny", writeGot)
+		}
+		if err := l.reconcileDrift(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if q.countKind(agentapi.PolicyDrift) != 2 {
+			t.Fatalf("lagging read after own write re-fires drift=%d want 2", q.countKind(agentapi.PolicyDrift))
+		}
+	})
+}
+
 func TestDriftInterval_FromConfig(t *testing.T) {
 	t.Parallel()
 	host := newFakeHost()

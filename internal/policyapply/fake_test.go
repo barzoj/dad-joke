@@ -69,12 +69,19 @@ type fakeHost struct {
 	logonHours    map[string][]byte
 	logonHoursErr map[string]error
 	setHoursCalls []string
-	sessions      []HostSession
-	sessionsErr   error
-	logoffs       []uint32
-	logoffErr     error
-	processSID    string
-	processSIDErr error
+	// hoursReadLag, when non-nil, is the GetLogonHours view. SetLogonHours
+	// always updates logonHours (write path). When hoursReadLag is set and
+	// hoursSyncOnSet is false, Get keeps returning the lag map — modeling the
+	// pre-#73 ADSI read vs net-user write split. hoursSyncOnSet=true updates
+	// the lag map on every Set (single-API Host contract).
+	hoursReadLag   map[string][]byte
+	hoursSyncOnSet bool
+	sessions       []HostSession
+	sessionsErr    error
+	logoffs        []uint32
+	logoffErr      error
+	processSID     string
+	processSIDErr  error
 
 	procs         []HostProcess
 	procsErr      error
@@ -299,10 +306,14 @@ func (h *fakeHost) GetLogonHours(sid string) ([]byte, error) {
 	if err := h.logonHoursErr[sid]; err != nil {
 		return nil, err
 	}
-	if h.logonHours == nil {
+	src := h.logonHours
+	if h.hoursReadLag != nil {
+		src = h.hoursReadLag
+	}
+	if src == nil {
 		return policy.AllAllowedHours(), nil
 	}
-	b, ok := h.logonHours[sid]
+	b, ok := src[sid]
 	if !ok {
 		return policy.AllAllowedHours(), nil
 	}
@@ -319,8 +330,22 @@ func (h *fakeHost) SetLogonHours(sid string, hours []byte) error {
 		h.logonHours = map[string][]byte{}
 	}
 	h.logonHours[sid] = append([]byte(nil), hours...)
+	if h.hoursReadLag != nil && h.hoursSyncOnSet {
+		h.hoursReadLag[sid] = append([]byte(nil), hours...)
+	}
 	h.setHoursCalls = append(h.setHoursCalls, sid)
 	return nil
+}
+
+// tamperLogonHoursWriteOnly updates the write-side mask without touching the
+// lagging read view (outside net-user /times: change while ADSI still stale).
+func (h *fakeHost) tamperLogonHoursWriteOnly(sid string, hours []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.logonHours == nil {
+		h.logonHours = map[string][]byte{}
+	}
+	h.logonHours[sid] = append([]byte(nil), hours...)
 }
 
 func (h *fakeHost) EnumerateSessions(context.Context) ([]HostSession, error) {
