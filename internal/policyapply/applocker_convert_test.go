@@ -47,6 +47,38 @@ func TestAppIDConvertRunner_RetriesUntilCacheFresh(t *testing.T) {
 	}
 }
 
+func TestAppIDConvertRunner_AcceptsCacheWrittenBeforeConvert(t *testing.T) {
+	t.Parallel()
+	// Callers stamp start before Set-AppLockerPolicy / gpupdate. A rewrite
+	// during that pre-work must satisfy freshness even if ConvertOnce itself
+	// does not advance mtime again.
+	start := time.Date(2026, time.March, 2, 20, 0, 0, 0, time.UTC)
+	writtenDuringSet := start.Add(500 * time.Millisecond)
+	var converts int
+	r := appIDConvertRunner{
+		ConvertOnce: func(context.Context) error {
+			converts++
+			return nil
+		},
+		CacheModTime: func() (time.Time, bool, error) {
+			return writtenDuringSet, true, nil
+		},
+		Sleep: func(context.Context, time.Duration) error {
+			t.Fatal("must not retry when cache is already newer than start")
+			return nil
+		},
+		Now:       func() time.Time { return start },
+		MaxTries:  5,
+		RetryWait: time.Second,
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if converts != 1 {
+		t.Fatalf("converts=%d want 1", converts)
+	}
+}
+
 func TestAppIDConvertRunner_FailsWhenCacheStaysStale(t *testing.T) {
 	t.Parallel()
 	start := time.Date(2026, time.March, 2, 20, 0, 0, 0, time.UTC)

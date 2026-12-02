@@ -219,10 +219,13 @@ $raw = Get-Content -LiteralPath $utf8Path -Raw -Encoding UTF8
 Set-Content -LiteralPath $unicodePath -Value $raw -Encoding Unicode
 try {
   & wevtutil.exe sl 'Microsoft-Windows-AppLocker/EXE and DLL' /e:true 2>&1 | Out-Null
+  # Stamp before Set: Set-AppLockerPolicy / an async converter may rewrite
+  # Exe.AppLocker before Invoke runs; that rewrite must still count as fresh.
+  $convertStarted = Get-Date
   Set-AppLockerPolicy -XmlPolicy $unicodePath
   $pol = Get-AppLockerPolicy -Local
   Set-AppLockerPolicy -PolicyObject $pol
-  Invoke-DadJokeAppIDPolicyConvert
+  Invoke-DadJokeAppIDPolicyConvert -Started $convertStarted
   $evDeadline = (Get-Date).AddSeconds(10)
   do {
     $ev = Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-AppLocker/EXE and DLL'; Id=8001; StartTime=(Get-Date).AddMinutes(-2)} -MaxEvents 1 -ErrorAction SilentlyContinue
@@ -247,14 +250,24 @@ try {
 // task: direct AppIdPolicyConverter.exe returns ERROR_ACCESS_DENIED (5) for
 // non-SYSTEM callers (hosted E2E clear ran as the runner admin).
 //
-// After each converter run, require Exe.AppLocker mtime newer than call start;
-// otherwise wait ~1s and re-run (bounded). The first converter after
-// Set-AppLockerPolicy can log 8001 without rewriting the cache (issue #70).
+// After each converter run, require Exe.AppLocker mtime newer than -Started
+// (callers stamp before Set-AppLockerPolicy / gpupdate so a rewrite from those
+// steps still counts). Otherwise wait ~1s and re-run (bounded). The first
+// converter after Set-AppLockerPolicy can log 8001 without rewriting the cache
+// (issue #70).
 const appIDPolicyConvertFn = `
 function Invoke-DadJokeAppIDPolicyConvert {
+  param(
+    [Parameter(Mandatory=$false)]
+    [datetime]$Started
+  )
   $ErrorActionPreference='Stop'
   $cache = Join-Path $env:WINDIR 'System32\AppLocker\Exe.AppLocker'
-  $started = Get-Date
+  if ($PSBoundParameters.ContainsKey('Started')) {
+    $started = $Started
+  } else {
+    $started = Get-Date
+  }
   $maxTries = 5
   $convTask = '\Microsoft\Windows\AppID\PolicyConverter'
   for ($try = 1; $try -le $maxTries; $try++) {
@@ -294,14 +307,16 @@ func (osHost) FlushAppLockerCache(ctx context.Context) error {
 	// /force was measured to actually clear enforcement (T-24 / issue #62).
 	// Also re-run policy conversion so appid.sys drops the prior binary deny.
 	// Do not Restart-Service AppIDSvc on flush (issue #62): restart is forbidden.
+	// Stamp before gpupdate: CSE / an async converter may rewrite Exe.AppLocker
+	// before Invoke runs; that rewrite must still count as fresh (issue #70).
 	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
-	if err := runGPUpdate(ctx, []string{"/force"}); err != nil {
-		return err
-	}
 	script := appIDPolicyConvertFn + `
 $ErrorActionPreference='Stop'
-Invoke-DadJokeAppIDPolicyConvert
+$convertStarted = Get-Date
+$gp = & gpupdate.exe /force 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) { throw "gpupdate /force failed: $gp" }
+Invoke-DadJokeAppIDPolicyConvert -Started $convertStarted
 `
 	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script) // #nosec G204
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
