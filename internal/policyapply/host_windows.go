@@ -246,29 +246,46 @@ try {
 // policy into the binary form appid.sys enforces. Prefer the SYSTEM scheduled
 // task: direct AppIdPolicyConverter.exe returns ERROR_ACCESS_DENIED (5) for
 // non-SYSTEM callers (hosted E2E clear ran as the runner admin).
+//
+// After each converter run, require Exe.AppLocker mtime newer than call start;
+// otherwise wait ~1s and re-run (bounded). The first converter after
+// Set-AppLockerPolicy can log 8001 without rewriting the cache (issue #70).
 const appIDPolicyConvertFn = `
 function Invoke-DadJokeAppIDPolicyConvert {
   $ErrorActionPreference='Stop'
+  $cache = Join-Path $env:WINDIR 'System32\AppLocker\Exe.AppLocker'
+  $started = Get-Date
+  $maxTries = 5
   $convTask = '\Microsoft\Windows\AppID\PolicyConverter'
-  $chg = & schtasks.exe /Change /TN $convTask /ENABLE 2>&1 | Out-String
-  $run = & schtasks.exe /Run /TN $convTask 2>&1 | Out-String
-  if ($LASTEXITCODE -ne 0) {
-    $convExe = Join-Path $env:WINDIR 'System32\AppIdPolicyConverter.exe'
-    if (-not (Test-Path -LiteralPath $convExe)) {
-      throw "PolicyConverter schtasks failed exit=$LASTEXITCODE enable=$chg run=$run; converter exe missing"
+  for ($try = 1; $try -le $maxTries; $try++) {
+    $chg = & schtasks.exe /Change /TN $convTask /ENABLE 2>&1 | Out-String
+    $run = & schtasks.exe /Run /TN $convTask 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+      $convExe = Join-Path $env:WINDIR 'System32\AppIdPolicyConverter.exe'
+      if (-not (Test-Path -LiteralPath $convExe)) {
+        throw "PolicyConverter schtasks failed exit=$LASTEXITCODE enable=$chg run=$run; converter exe missing"
+      }
+      $p = Start-Process -FilePath $convExe -Wait -PassThru -WindowStyle Hidden
+      if ($null -ne $p.ExitCode -and $p.ExitCode -ne 0) {
+        throw "PolicyConverter schtasks failed; AppIdPolicyConverter.exe exit=$($p.ExitCode) enable=$chg run=$run"
+      }
+    } else {
+      $deadline = (Get-Date).AddSeconds(30)
+      do {
+        Start-Sleep -Milliseconds 400
+        $st = (& schtasks.exe /Query /TN $convTask /FO LIST /V 2>&1 | Out-String)
+        if ($st -match 'Status:\s+Ready' -or $st -match 'Status:\s+Disabled') { break }
+      } while ((Get-Date) -lt $deadline)
     }
-    $p = Start-Process -FilePath $convExe -Wait -PassThru -WindowStyle Hidden
-    if ($null -ne $p.ExitCode -and $p.ExitCode -ne 0) {
-      throw "PolicyConverter schtasks failed; AppIdPolicyConverter.exe exit=$($p.ExitCode) enable=$chg run=$run"
+    if (Test-Path -LiteralPath $cache) {
+      $mtime = (Get-Item -LiteralPath $cache).LastWriteTime
+      if ($mtime -gt $started) { return }
     }
-    return
+    if ($try -eq $maxTries) {
+      throw ("AppLocker Exe.AppLocker cache still stale after {0} PolicyConverter runs (started={1})" -f $maxTries, $started.ToString('o'))
+    }
+    Start-Sleep -Seconds 1
   }
-  $deadline = (Get-Date).AddSeconds(30)
-  do {
-    Start-Sleep -Milliseconds 400
-    $st = (& schtasks.exe /Query /TN $convTask /FO LIST /V 2>&1 | Out-String)
-    if ($st -match 'Status:\s+Ready' -or $st -match 'Status:\s+Disabled') { break }
-  } while ((Get-Date) -lt $deadline)
 }
 `
 
@@ -300,6 +317,7 @@ func (osHost) AppLockerPolicyAppliedSince(ctx context.Context, since time.Time) 
 	defer cancel()
 	// Event 8001 = AppLocker policy was applied to the computer (kernel path).
 	// StartTime must be the apply moment so a stale 8001 cannot satisfy confirm.
+	// Exe.AppLocker mtime must also be strictly after since (issue #70).
 	if since.IsZero() {
 		since = time.Now().Add(-2 * time.Minute)
 	}
@@ -307,6 +325,10 @@ func (osHost) AppLockerPolicyAppliedSince(ctx context.Context, since time.Time) 
 $ErrorActionPreference='SilentlyContinue'
 & wevtutil.exe sl 'Microsoft-Windows-AppLocker/EXE and DLL' /e:true 2>&1 | Out-Null
 $since = [datetime]::Parse(%s, [cultureinfo]::InvariantCulture).ToLocalTime()
+$cache = Join-Path $env:WINDIR 'System32\AppLocker\Exe.AppLocker'
+if (-not (Test-Path -LiteralPath $cache)) { return }
+$mtime = (Get-Item -LiteralPath $cache).LastWriteTime
+if ($mtime -le $since) { return }
 # StartTime= is inclusive; Host contract is strictly after the apply moment.
 $ev = Get-WinEvent -FilterHashtable @{
   LogName = 'Microsoft-Windows-AppLocker/EXE and DLL'

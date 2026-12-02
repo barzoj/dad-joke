@@ -56,7 +56,7 @@ type fakeHost struct {
 	flushCount          int
 	flushErr            error
 
-	// AppLocker 8001 confirmation seam for scheduled terminate ordering tests.
+	// AppLocker 8001 + Exe.AppLocker confirmation seam for scheduled terminate.
 	confirmCalls       int
 	confirmAfterN      int  // return true once confirmCalls >= confirmAfterN (0 → always true)
 	confirmAlwaysFalse bool
@@ -64,6 +64,9 @@ type fakeHost struct {
 	// confirmEventAt is the fake 8001 TimeCreated. Zero = fresh enough when
 	// otherwise returning true; a non-zero value must be strictly After(since).
 	confirmEventAt time.Time
+	// confirmCacheAt is the fake Exe.AppLocker mtime. Zero = fresh enough when
+	// otherwise returning true; a non-zero value must be strictly After(since).
+	confirmCacheAt time.Time
 	eventLog       []string // "confirm" / "terminate" order
 
 	logonHours    map[string][]byte
@@ -300,6 +303,10 @@ func (h *fakeHost) AppLockerPolicyAppliedSince(ctx context.Context, since time.T
 	}
 	// Strictly after apply: a stale 8001 at or before since must not confirm.
 	if !h.confirmEventAt.IsZero() && !h.confirmEventAt.After(since) {
+		return false, nil
+	}
+	// Exe.AppLocker must also be newer than since (issue #70: 8001 alone is insufficient).
+	if !h.confirmCacheAt.IsZero() && !h.confirmCacheAt.After(since) {
 		return false, nil
 	}
 	return true, nil

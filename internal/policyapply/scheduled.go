@@ -36,8 +36,8 @@ type scheduledRuntime struct {
 	// that writes scheduled block rules for this activation. Zero means no such
 	// apply yet — confirm must not fall back to a lookback (stale install 8001).
 	rulesAppliedAt time.Time
-	// enforceConfirmed is true once 8001 newer than rulesAppliedAt was seen
-	// and effective policy still contains the scheduled deny rules.
+	// enforceConfirmed is true once ApplyConfirmed succeeded (8001 and
+	// Exe.AppLocker newer than rulesAppliedAt, plus effective deny rules).
 	enforceConfirmed bool
 	// unconfirmedFactEmitted avoids repeating the unconfirmed fact every tick.
 	unconfirmedFactEmitted bool
@@ -357,12 +357,13 @@ func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.T
 	return nil
 }
 
-// ensureEnforcementBeforeTerminate waits for AppLocker 8001 newer than the
-// activation-apply stamp and checks effective policy still contains the
-// scheduled deny rules. On timeout it still returns nil (caller terminates),
-// emits one unconfirmed fact, and leaves enforceConfirmed false so the next
-// tick retries confirmation. Missing activation stamp or ctx cancel → error
-// (caller skips terminate). Must not run under Loop.mu.
+// ensureEnforcementBeforeTerminate waits until ApplyConfirmed (8001 and
+// Exe.AppLocker newer than the activation-apply stamp, plus effective XML
+// still containing the scheduled deny rules). On timeout it still returns
+// nil (caller terminates), emits one unconfirmed fact, and leaves
+// enforceConfirmed false so the next tick retries confirmation. Missing
+// activation stamp or ctx cancel → error (caller skips terminate). Must not
+// run under Loop.mu.
 func (l *Loop) ensureEnforcementBeforeTerminate(ctx context.Context, evals []scheduledBlockEval) error {
 	rt := l.ensureSched()
 	rt.mu.Lock()
@@ -432,9 +433,10 @@ func (l *Loop) ensureEnforcementBeforeTerminate(ctx context.Context, evals []sch
 	return nil
 }
 
-// enforcementConfirmsNewRules is true when an 8001 exists strictly after since
-// and effective AppLocker XML still contains the active scheduled deny rules.
-func (l *Loop) enforcementConfirmsNewRules(ctx context.Context, since time.Time, evals []scheduledBlockEval) (bool, error) {
+// ApplyConfirmed is true when AppLockerPolicyAppliedSince (8001 and fresh
+// Exe.AppLocker after since) and effective AppLocker XML still contains the
+// active scheduled deny rules. 8001 alone is not confirmation (issue #70).
+func (l *Loop) ApplyConfirmed(ctx context.Context, since time.Time, evals []scheduledBlockEval) (bool, error) {
 	ok, err := l.host().AppLockerPolicyAppliedSince(ctx, since)
 	if err != nil || !ok {
 		return false, err
@@ -447,6 +449,11 @@ func (l *Loop) enforcementConfirmsNewRules(ctx context.Context, since time.Time,
 		return false, nil
 	}
 	return true, nil
+}
+
+// enforcementConfirmsNewRules is the scheduled-block confirm predicate.
+func (l *Loop) enforcementConfirmsNewRules(ctx context.Context, since time.Time, evals []scheduledBlockEval) (bool, error) {
+	return l.ApplyConfirmed(ctx, since, evals)
 }
 
 // xmlContainsScheduledRules reports whether effective AppLocker XML includes
