@@ -307,11 +307,14 @@ func (osHost) AppLockerPolicyAppliedSince(ctx context.Context, since time.Time) 
 $ErrorActionPreference='SilentlyContinue'
 & wevtutil.exe sl 'Microsoft-Windows-AppLocker/EXE and DLL' /e:true 2>&1 | Out-Null
 $since = [datetime]::Parse(%s, [cultureinfo]::InvariantCulture).ToLocalTime()
+# StartTime= is inclusive; Host contract is strictly after the apply moment.
 $ev = Get-WinEvent -FilterHashtable @{
   LogName = 'Microsoft-Windows-AppLocker/EXE and DLL'
   Id = 8001
   StartTime = $since
-} -MaxEvents 1 -ErrorAction SilentlyContinue
+} -MaxEvents 8 -ErrorAction SilentlyContinue |
+  Where-Object { $_.TimeCreated -gt $since } |
+  Select-Object -First 1
 if ($ev) { 'hit' }
 `, powershellQuote(since.UTC().Format(time.RFC3339Nano)))
 	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script) // #nosec G204

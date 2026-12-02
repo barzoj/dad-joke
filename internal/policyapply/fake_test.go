@@ -57,11 +57,14 @@ type fakeHost struct {
 	flushErr            error
 
 	// AppLocker 8001 confirmation seam for scheduled terminate ordering tests.
-	confirmCalls        int
-	confirmAfterN       int  // return true once confirmCalls >= confirmAfterN (0 → always true)
-	confirmAlwaysFalse  bool
-	confirmErr          error
-	eventLog            []string // "confirm" / "terminate" order
+	confirmCalls       int
+	confirmAfterN      int  // return true once confirmCalls >= confirmAfterN (0 → always true)
+	confirmAlwaysFalse bool
+	confirmErr         error
+	// confirmEventAt is the fake 8001 TimeCreated. Zero = fresh enough when
+	// otherwise returning true; a non-zero value must be strictly After(since).
+	confirmEventAt time.Time
+	eventLog       []string // "confirm" / "terminate" order
 
 	logonHours    map[string][]byte
 	logonHoursErr map[string]error
@@ -265,7 +268,10 @@ func (h *fakeHost) FlushAppLockerCache(context.Context) error {
 	return h.flushErr
 }
 
-func (h *fakeHost) AppLockerPolicyAppliedSince(_ context.Context, _ time.Time) (bool, error) {
+func (h *fakeHost) AppLockerPolicyAppliedSince(ctx context.Context, since time.Time) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.confirmCalls++
@@ -277,10 +283,14 @@ func (h *fakeHost) AppLockerPolicyAppliedSince(_ context.Context, _ time.Time) (
 		return false, nil
 	}
 	// Default (confirmAfterN==0): already enforced — existing unit tests keep working.
-	if h.confirmAfterN <= 0 || h.confirmCalls >= h.confirmAfterN {
-		return true, nil
+	if h.confirmAfterN > 0 && h.confirmCalls < h.confirmAfterN {
+		return false, nil
 	}
-	return false, nil
+	// Strictly after apply: a stale 8001 at or before since must not confirm.
+	if !h.confirmEventAt.IsZero() && !h.confirmEventAt.After(since) {
+		return false, nil
+	}
+	return true, nil
 }
 
 func (h *fakeHost) GetLogonHours(sid string) ([]byte, error) {

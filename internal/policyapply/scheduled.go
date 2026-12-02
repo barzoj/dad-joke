@@ -291,9 +291,13 @@ func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.T
 	rt := l.ensureSched()
 	agentSID, _ := l.host().CurrentProcessSID()
 
+	// Terminate only after confirm success or the documented timeout (nil error).
+	// Any other ensure error (e.g. ctx cancel) skips terminate this tick.
+	canTerminate := true
 	if anyScheduledActive(evals) {
 		if err := l.ensureEnforcementBeforeTerminate(ctx); err != nil {
 			l.logf("policyapply: scheduled enforce confirm: %v", err)
+			canTerminate = false
 		}
 	}
 
@@ -325,8 +329,8 @@ func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.T
 			}
 		}
 		// While active, terminate matching processes every tick (idempotent).
-		// Runs only after ensureEnforcementBeforeTerminate (confirmed or timed out).
-		if ev.Active {
+		// Only after ensureEnforcementBeforeTerminate succeeded or timed out.
+		if ev.Active && canTerminate {
 			if err := l.terminateMatching(ctx, rt, block, agentSID); err != nil {
 				l.logf("policyapply: scheduled terminate: %v", err)
 			}
@@ -367,21 +371,23 @@ func (l *Loop) ensureEnforcementBeforeTerminate(ctx context.Context) error {
 	// Wall clock: Loop.Now is policy/schedule time and may be frozen in tests.
 	deadline := time.Now().Add(timeout)
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		ok, err := l.host().AppLockerPolicyAppliedSince(ctx, since)
-		if err == nil && ok {
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			l.logf("policyapply: AppLocker 8001 poll: %v", err)
+		} else if ok {
 			rt.mu.Lock()
 			rt.enforceConfirmed = true
 			rt.mu.Unlock()
 			return nil
 		}
-		if err != nil {
-			l.logf("policyapply: AppLocker 8001 poll: %v", err)
-		}
 		if !time.Now().Before(deadline) {
 			break
-		}
-		if err := ctx.Err(); err != nil {
-			return err
 		}
 		timer := time.NewTimer(poll)
 		select {
