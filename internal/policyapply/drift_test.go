@@ -371,8 +371,7 @@ func TestDrift_LogonHours_LaggingRead_SingleAPIOneDrift(t *testing.T) {
 }
 
 // TestDrift_LogonHours_SpringGapNoRepeatDrift: asymmetric spring-Sunday masks
-// expand on Get (02+03 share one GMT bit) but Effective compare must not
-// emit repeated policy.drift / rewrite — same failure class as #73.
+// share one GMT bit; GMT-domain compare must not emit repeated policy.drift.
 func TestDrift_LogonHours_SpringGapNoRepeatDrift(t *testing.T) {
 	t.Parallel()
 	loc, err := time.LoadLocation("Europe/Amsterdam")
@@ -425,14 +424,16 @@ func TestDrift_LogonHours_SpringGapNoRepeatDrift(t *testing.T) {
 			if err := l.reconcile(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			got, err := host.GetLogonHours(testSID)
+			gotGMT, err := host.GetLogonHours(testSID)
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Raw HoursEqual may fail (spring expansion); Effective must hold.
-			if !policy.HoursEqualEffective(got, tc.mask, loc, now) {
-				t.Fatalf("Effective unequal after apply; got=%x want=%x rawEqual=%v",
-					got, tc.mask, policy.HoursEqual(got, tc.mask))
+			wantGMT, err := policy.LocalHoursToGMT(tc.mask, loc, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !policy.HoursEqual(gotGMT, wantGMT) {
+				t.Fatalf("GMT-domain unequal after apply; got=%x want=%x", gotGMT, wantGMT)
 			}
 			setsBefore := len(host.setHoursCalls)
 			if err := l.reconcileDrift(context.Background()); err != nil {
@@ -455,6 +456,102 @@ func TestDrift_LogonHours_SpringGapNoRepeatDrift(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDrift_LogonHours_FallBackPartialGMTTamper: want allows local Sun 02 (both
+// GMT Sun 00 and 01). Clearing only one GMT bit must unequal and restore once.
+func TestDrift_LogonHours_FallBackPartialGMTTamper(t *testing.T) {
+	t.Parallel()
+	loc, err := time.LoadLocation("Europe/Amsterdam")
+	if err != nil {
+		t.Skip(err)
+	}
+	now := time.Date(2026, 10, 25, 12, 0, 0, 0, loc) // fall-back Sunday
+
+	want := policy.AllDeniedHours()
+	policy.SetHourBit(want, time.Sunday, 2, true)
+	wantGMT, err := policy.LocalHoursToGMT(want, loc, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hourBitOnGMT(wantGMT, time.Sunday, 0) || !hourBitOnGMT(wantGMT, time.Sunday, 1) {
+		t.Fatalf("fixture wantGMT must set both fold bits; gmt=%x", wantGMT)
+	}
+
+	for _, clear := range []struct {
+		name string
+		day  time.Weekday
+		hour int
+	}{
+		{"clear_gmt_sun_00", time.Sunday, 0},
+		{"clear_gmt_sun_01", time.Sunday, 1},
+	} {
+		clear := clear
+		t.Run(clear.name, func(t *testing.T) {
+			t.Parallel()
+			host := newFakeHost()
+			host.hoursConvertLoc = loc
+			host.hoursConvertNow = now
+			api := &fakeAPI{body: policyBody(1, hoursDoc(testSID, want))}
+			l, q := testLoop(t, host, api)
+			l.Location = loc
+			l.Now = func() time.Time { return now }
+			l.desired.Store(1)
+			if err := l.reconcile(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+
+			// Outside tamper: clear exactly one fold GMT bit in the SAM store.
+			host.mu.Lock()
+			tampered := append([]byte(nil), host.logonHours[testSID]...)
+			bit := int(clear.day)*24 + clear.hour
+			tampered[bit/8] &^= 1 << uint(bit%8)
+			host.logonHours[testSID] = tampered
+			host.mu.Unlock()
+
+			got, err := host.GetLogonHours(testSID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if policy.HoursEqual(got, wantGMT) {
+				t.Fatal("partial GMT tamper must not equal wantGMT")
+			}
+			// Local OR read-back would still show Sun 02 allowed — GMT compare must not.
+			localView, err := policy.GMTHoursToLocal(got, loc, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !policy.HoursAllowedAt(localView, time.Date(2026, 10, 25, 2, 30, 0, 0, loc)) {
+				t.Fatal("fixture: local OR view should still allow Sun 02 after one-bit clear")
+			}
+
+			driftBefore := q.countKind(agentapi.PolicyDrift)
+			if err := l.reconcileDrift(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if q.countKind(agentapi.PolicyDrift) != driftBefore+1 {
+				t.Fatalf("policy.drift=%d want %d", q.countKind(agentapi.PolicyDrift), driftBefore+1)
+			}
+			restored, err := host.GetLogonHours(testSID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !policy.HoursEqual(restored, wantGMT) {
+				t.Fatalf("restore got=%x wantGMT=%x", restored, wantGMT)
+			}
+			if err := l.reconcileDrift(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if q.countKind(agentapi.PolicyDrift) != driftBefore+1 {
+				t.Fatalf("quiet tick drift=%d want %d", q.countKind(agentapi.PolicyDrift), driftBefore+1)
+			}
+		})
+	}
+}
+
+func hourBitOnGMT(mask []byte, day time.Weekday, hour int) bool {
+	bit := int(day)*24 + hour
+	return mask[bit/8]&(1<<uint(bit%8)) != 0
 }
 
 func TestDriftInterval_FromConfig(t *testing.T) {

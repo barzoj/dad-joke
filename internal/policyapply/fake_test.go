@@ -77,8 +77,8 @@ type fakeHost struct {
 	hoursReadLag   map[string][]byte
 	hoursSyncOnSet bool
 	// hoursConvertLoc/Now, when set, make Set/Get mimic Windows NetUser:
-	// Set stores LocalHoursToGMT; Get returns GMTHoursToLocal (spring-gap
-	// expansion included). Ignored when hoursReadLag is non-nil.
+	// Set stores LocalHoursToGMT; Get returns those raw GMT bits. Ignored
+	// when hoursReadLag is non-nil.
 	hoursConvertLoc *time.Location
 	hoursConvertNow time.Time
 	sessions        []HostSession
@@ -322,15 +322,9 @@ func (h *fakeHost) GetLogonHours(sid string) ([]byte, error) {
 	if !ok {
 		return policy.AllAllowedHours(), nil
 	}
-	out := append([]byte(nil), b...)
-	if h.hoursReadLag == nil && h.hoursConvertLoc != nil && !h.hoursConvertNow.IsZero() {
-		local, err := policy.GMTHoursToLocal(out, h.hoursConvertLoc, h.hoursConvertNow)
-		if err != nil {
-			return nil, err
-		}
-		return local, nil
-	}
-	return out, nil
+	// Convert-mode store is already GMT; default store is treated as GMT for
+	// UTC/identity tests (LocalHoursToGMT is a no-op under time.UTC).
+	return append([]byte(nil), b...), nil
 }
 
 func (h *fakeHost) SetLogonHours(sid string, hours []byte) error {

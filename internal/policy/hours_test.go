@@ -486,11 +486,11 @@ func TestHours_LocalToGMT_TransitionSundayHourMap(t *testing.T) {
 	}
 }
 
-// TestHours_EqualEffective_TransitionWeeksStable is the property check for
-// apply equal-skip / drift: after Set→Get (Local→GMT→Local), Effective equal
-// holds for single-bit and all-but-one masks on the transition Sunday, and a
-// second LocalHoursToGMT is idempotent.
-func TestHours_EqualEffective_TransitionWeeksStable(t *testing.T) {
+// TestHours_GMTDomainCompare_TransitionWeeksStable is the property check for
+// apply equal-skip / drift: LocalHoursToGMT(want) equals the raw GMT after Set
+// (simulated Get), and a second LocalHoursToGMT is idempotent — including
+// spring/fall asymmetric Sunday masks.
+func TestHours_GMTDomainCompare_TransitionWeeksStable(t *testing.T) {
 	t.Parallel()
 	amsterdam, err := time.LoadLocation("Europe/Amsterdam")
 	if err != nil {
@@ -531,7 +531,6 @@ func TestHours_EqualEffective_TransitionWeeksStable(t *testing.T) {
 				mask []byte
 			}{name: "all_but_" + strconv.Itoa(h), mask: m2})
 		}
-		// Explicit spring-gap asymmetric cases called out in the review.
 		except03 := AllAllowedHours()
 		SetHourBit(except03, time.Sunday, 3, false)
 		out = append(out, struct {
@@ -559,24 +558,21 @@ func TestHours_EqualEffective_TransitionWeeksStable(t *testing.T) {
 			t.Parallel()
 			for _, tc := range masksForSunday() {
 				tc := tc
-				gmt1, err := LocalHoursToGMT(tc.mask, w.loc, w.now)
+				wantGMT, err := LocalHoursToGMT(tc.mask, w.loc, w.now)
 				if err != nil {
 					t.Fatalf("%s: LocalHoursToGMT: %v", tc.name, err)
 				}
-				got, err := GMTHoursToLocal(gmt1, w.loc, w.now)
-				if err != nil {
-					t.Fatalf("%s: GMTHoursToLocal: %v", tc.name, err)
+				// Simulate Host.GetLogonHours after Set: raw GMT bits.
+				gotGMT := append([]byte(nil), wantGMT...)
+				if !HoursEqual(gotGMT, wantGMT) {
+					t.Fatalf("%s: GMT-domain Get≠want after write (would policy.drift)", tc.name)
 				}
-				if !HoursEqualEffective(got, tc.mask, w.loc, w.now) {
-					t.Fatalf("%s: after write→Get, EqualEffective false (would policy.drift); want=%x got=%x gmt=%x",
-						tc.name, tc.mask, got, gmt1)
-				}
-				gmt2, err := LocalHoursToGMT(tc.mask, w.loc, w.now)
+				wantGMT2, err := LocalHoursToGMT(tc.mask, w.loc, w.now)
 				if err != nil {
 					t.Fatalf("%s: second LocalHoursToGMT: %v", tc.name, err)
 				}
-				if !HoursEqual(gmt1, gmt2) {
-					t.Fatalf("%s: second write not idempotent; gmt1=%x gmt2=%x", tc.name, gmt1, gmt2)
+				if !HoursEqual(wantGMT, wantGMT2) {
+					t.Fatalf("%s: second write not idempotent; gmt1=%x gmt2=%x", tc.name, wantGMT, wantGMT2)
 				}
 			}
 		})

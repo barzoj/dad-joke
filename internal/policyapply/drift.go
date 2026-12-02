@@ -340,13 +340,19 @@ func (l *Loop) detectLogonHoursDrift(man Manifest) []string {
 	}
 	h := l.host()
 	var reasons []string
+	loc, now := l.location(), l.now()
 	for sid, owned := range man.LogonHours {
-		cur, err := h.GetLogonHours(sid)
+		curGMT, err := h.GetLogonHours(sid)
 		if err != nil {
 			reasons = append(reasons, fmt.Sprintf("logon_hours.%s (read error)", sid))
 			continue
 		}
-		if !policy.HoursEqualEffective(cur, owned.Hours, l.location(), l.now()) {
+		wantGMT, err := policy.LocalHoursToGMT(owned.Hours, loc, now)
+		if err != nil {
+			reasons = append(reasons, fmt.Sprintf("logon_hours.%s (encode error)", sid))
+			continue
+		}
+		if !policy.HoursEqual(curGMT, wantGMT) {
 			reasons = append(reasons, fmt.Sprintf("logon_hours.%s", sid))
 		}
 	}

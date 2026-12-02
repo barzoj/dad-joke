@@ -79,15 +79,10 @@ func (osHost) GetLogonHours(sid string) ([]byte, error) {
 		// Null hours means no restriction (/times:all).
 		return policy.AllAllowedHours(), nil
 	}
+	// Raw GMT wire bits — equal-skip/drift compare LocalHoursToGMT(want) here.
 	gmt := make([]byte, policy.LogonHoursBytes)
 	copy(gmt, unsafe.Slice(info.LogonHours, policy.LogonHoursBytes))
-	// NetUser bits are GMT; product masks are local wall-clock (same as the
-	// old `net user /times:` write path, which accepted local hour strings).
-	local, err := policy.GMTHoursToLocal(gmt, time.Local, time.Now())
-	if err != nil {
-		return nil, fmt.Errorf("GetLogonHours(%s): GMT→local: %w", name, err)
-	}
-	return local, nil
+	return gmt, nil
 }
 
 func (osHost) SetLogonHours(sid string, hours []byte) error {
