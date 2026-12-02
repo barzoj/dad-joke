@@ -420,9 +420,10 @@ func isAppLockerCreateDeniedString(err error) bool {
 func assertAppLocker8004Since(t *testing.T, windowStart time.Time) {
 	t.Helper()
 	// Count only 8004 events newer than the scheduled window start — a stale
-	// 8004 from earlier in the run must not satisfy the assertion.
+	// 8004 from earlier in the run must not satisfy the assertion. The event
+	// log can lag CreateProcess denial by ~0.5s; poll like the fact waits.
 	since := windowStart.UTC().Format(time.RFC3339Nano)
-	out, err := powershell(t, fmt.Sprintf(`
+	script := fmt.Sprintf(`
 $ErrorActionPreference='SilentlyContinue'
 $since = [datetime]::Parse(%s, [cultureinfo]::InvariantCulture).ToLocalTime()
 Get-WinEvent -FilterHashtable @{
@@ -432,9 +433,20 @@ Get-WinEvent -FilterHashtable @{
 } -MaxEvents 5 -ErrorAction SilentlyContinue |
   Select-Object -First 1 |
   ForEach-Object { 'hit' }
-`, quotePS(since)))
-	if err != nil || !strings.Contains(out, "hit") {
-		t.Fatalf("expected AppLocker event 8004 newer than window start %s; out=%q err=%v", since, out, err)
+`, quotePS(since))
+	deadline := time.Now().Add(15 * time.Second)
+	var out string
+	var err error
+	for {
+		out, err = powershell(t, script)
+		if err == nil && strings.Contains(out, "hit") {
+			t.Logf("AppLocker 8004 newer than window start %s ok", since)
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected AppLocker event 8004 newer than window start %s within 15s; out=%q err=%v", since, out, err)
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 }
 
