@@ -320,6 +320,171 @@ func TestHours_LocalToGMT_DSTSpringAndFall(t *testing.T) {
 	}
 }
 
+// TestHours_LocalToGMT_FallBackAmbiguousSunday maps the fold hour on the
+// transition Sunday itself (not only Monday after). Local Sunday 02 must set
+// both GMT Sunday 00 (CEST occurrence) and GMT Sunday 01 (CET occurrence).
+func TestHours_LocalToGMT_FallBackAmbiguousSunday(t *testing.T) {
+	t.Parallel()
+	loc, err := time.LoadLocation("Europe/Amsterdam")
+	if err != nil {
+		t.Skip(err)
+	}
+	// 2026-10-25 is the Europe/Amsterdam fall-back Sunday.
+	now := time.Date(2026, 10, 25, 12, 0, 0, 0, loc)
+
+	local := AllDeniedHours()
+	SetHourBit(local, time.Sunday, 2, true)
+	gmt, err := LocalHoursToGMT(local, loc, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hourBitOn(gmt, time.Sunday, 0) {
+		t.Fatalf("fall-back local Sun 02 must set GMT Sun 00 (CEST 02); gmt=%x", gmt)
+	}
+	if !hourBitOn(gmt, time.Sunday, 1) {
+		t.Fatalf("fall-back local Sun 02 must set GMT Sun 01 (CET 02); gmt=%x", gmt)
+	}
+
+	back, err := GMTHoursToLocal(gmt, loc, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hourBitOn(back, time.Sunday, 2) {
+		t.Fatal("read-back must keep local Sun 02 allowed")
+	}
+}
+
+// TestHours_LocalToGMT_FallBackNearlyAllAllowed ensures the all-allowed
+// early-out does not hide a missing fold bit: deny only Wed 15 so every Sunday
+// local hour (including 02) is converted explicitly; GMT Sun 00 must stay set.
+func TestHours_LocalToGMT_FallBackNearlyAllAllowed(t *testing.T) {
+	t.Parallel()
+	loc, err := time.LoadLocation("Europe/Amsterdam")
+	if err != nil {
+		t.Skip(err)
+	}
+	now := time.Date(2026, 10, 25, 15, 0, 0, 0, loc)
+	local := AllAllowedHours()
+	SetHourBit(local, time.Wednesday, 15, false)
+	if HoursEqual(local, AllAllowedHours()) {
+		t.Fatal("fixture must bypass all-allowed short-circuit")
+	}
+	gmt, err := LocalHoursToGMT(local, loc, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hourBitOn(gmt, time.Sunday, 0) {
+		t.Fatalf("nearly-all-allowed must not clear orphan GMT Sun 00 from local Sun 02; gmt=%x", gmt)
+	}
+	if !hourBitOn(gmt, time.Sunday, 1) {
+		t.Fatalf("nearly-all-allowed must keep GMT Sun 01 from local Sun 02; gmt=%x", gmt)
+	}
+	back, err := GMTHoursToLocal(gmt, loc, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hourBitOn(back, time.Sunday, 2) {
+		t.Fatal("read-back must still allow local Sun 02")
+	}
+	if hourBitOn(back, time.Wednesday, 15) {
+		t.Fatal("denied Wed 15 must stay denied after round-trip")
+	}
+}
+
+// TestHours_LocalToGMT_SpringGapExpansion documents that the missing spring
+// civil hour collapses onto the next hour's GMT bit, so read-back can light
+// both local labels that share that slot.
+func TestHours_LocalToGMT_SpringGapExpansion(t *testing.T) {
+	t.Parallel()
+	loc, err := time.LoadLocation("Europe/Amsterdam")
+	if err != nil {
+		t.Skip(err)
+	}
+	// Transition Sunday 2026-03-29: local 02 does not exist; time.Date maps it
+	// to 03:00 CEST = GMT Sun 01 (same as local 03).
+	now := time.Date(2026, 3, 29, 12, 0, 0, 0, loc)
+	local := AllDeniedHours()
+	SetHourBit(local, time.Sunday, 2, true)
+	gmt, err := LocalHoursToGMT(local, loc, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hourBitOn(gmt, time.Sunday, 1) {
+		t.Fatalf("spring-gap local Sun 02 must set GMT Sun 01 (collapsed 03:00 CEST); gmt=%x", gmt)
+	}
+
+	back, err := GMTHoursToLocal(gmt, loc, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Expansion: both local 02 (collapsed write) and local 03 (same GMT image)
+	// may read back as allowed.
+	if !hourBitOn(back, time.Sunday, 2) {
+		t.Fatal("spring-gap read-back must allow local Sun 02")
+	}
+	if !hourBitOn(back, time.Sunday, 3) {
+		t.Fatal("spring-gap read-back expansion: local Sun 03 shares GMT Sun 01")
+	}
+}
+
+// TestHours_LocalToGMT_TransitionSundayHourMap checks several civil hours on
+// the fall-back and spring-forward Sundays directly (not only the Monday after).
+func TestHours_LocalToGMT_TransitionSundayHourMap(t *testing.T) {
+	t.Parallel()
+	loc, err := time.LoadLocation("Europe/Amsterdam")
+	if err != nil {
+		t.Skip(err)
+	}
+
+	fallNow := time.Date(2026, 10, 25, 12, 0, 0, 0, loc)
+	fallCases := []struct {
+		localHour int
+		wantGMT   [][2]int // day, hour — Sunday=0
+	}{
+		{0, [][2]int{{int(time.Saturday), 22}}},               // 00 CEST → Sat 22 UTC
+		{1, [][2]int{{int(time.Saturday), 23}}},               // 01 CEST → Sat 23 UTC
+		{2, [][2]int{{int(time.Sunday), 0}, {int(time.Sunday), 1}}}, // fold
+		{3, [][2]int{{int(time.Sunday), 2}}},                  // 03 CET → Sun 02 UTC
+		{10, [][2]int{{int(time.Sunday), 9}}},                 // 10 CET → Sun 09 UTC
+	}
+	for _, tc := range fallCases {
+		local := AllDeniedHours()
+		SetHourBit(local, time.Sunday, tc.localHour, true)
+		gmt, err := LocalHoursToGMT(local, loc, fallNow)
+		if err != nil {
+			t.Fatalf("fall Sun %02d: %v", tc.localHour, err)
+		}
+		for _, wh := range tc.wantGMT {
+			if !hourBitOn(gmt, time.Weekday(wh[0]), wh[1]) {
+				t.Fatalf("fall Sun %02d: missing GMT %v %02d; gmt=%x", tc.localHour, time.Weekday(wh[0]), wh[1], gmt)
+			}
+		}
+	}
+
+	springNow := time.Date(2026, 3, 29, 12, 0, 0, 0, loc)
+	springCases := []struct {
+		localHour int
+		wantGMT   [2]int
+	}{
+		{0, [2]int{int(time.Saturday), 23}}, // 00 CET → Sat 23 UTC
+		{1, [2]int{int(time.Sunday), 0}},    // 01 CET → Sun 00 UTC
+		{2, [2]int{int(time.Sunday), 1}},    // gap → collapsed 03 CEST = Sun 01 UTC
+		{3, [2]int{int(time.Sunday), 1}},    // 03 CEST → Sun 01 UTC
+		{10, [2]int{int(time.Sunday), 8}},   // 10 CEST → Sun 08 UTC
+	}
+	for _, tc := range springCases {
+		local := AllDeniedHours()
+		SetHourBit(local, time.Sunday, tc.localHour, true)
+		gmt, err := LocalHoursToGMT(local, loc, springNow)
+		if err != nil {
+			t.Fatalf("spring Sun %02d: %v", tc.localHour, err)
+		}
+		if !hourBitOn(gmt, time.Weekday(tc.wantGMT[0]), tc.wantGMT[1]) {
+			t.Fatalf("spring Sun %02d: missing GMT %v %02d; gmt=%x", tc.localHour, time.Weekday(tc.wantGMT[0]), tc.wantGMT[1], gmt)
+		}
+	}
+}
+
 func TestHours_LocalToGMT_SingleBitRoundTripCET(t *testing.T) {
 	t.Parallel()
 	// Every local bit must round-trip under UTC+1. Identity (fbe8cae) would

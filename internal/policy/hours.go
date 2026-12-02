@@ -121,14 +121,16 @@ func LocalHoursToGMT(local []byte, loc *time.Location, now time.Time) ([]byte, e
 		if local[localBit/8]&(1<<uint(localBit%8)) == 0 {
 			continue
 		}
-		gmtBit := localBitToGMTBit(localBit, loc, now)
-		out[gmtBit/8] |= 1 << uint(gmtBit%8)
+		for _, gmtBit := range localBitToGMTBits(localBit, loc, now) {
+			out[gmtBit/8] |= 1 << uint(gmtBit%8)
+		}
 	}
 	return out, nil
 }
 
 // GMTHoursToLocal converts a NetUserGetInfo GMT bitfield into the product
 // local-wall-clock mask. Inverse of LocalHoursToGMT for the same loc/now week.
+// A local hour is allowed if any of its GMT images is set (fall-back fold).
 func GMTHoursToLocal(gmt []byte, loc *time.Location, now time.Time) ([]byte, error) {
 	if len(gmt) != LogonHoursBytes {
 		return nil, fmt.Errorf("hours must be exactly 168 bits (21 bytes)")
@@ -144,30 +146,65 @@ func GMTHoursToLocal(gmt []byte, loc *time.Location, now time.Time) ([]byte, err
 	}
 	out := AllDeniedHours()
 	for localBit := 0; localBit < logonHoursBits; localBit++ {
-		gmtBit := localBitToGMTBit(localBit, loc, now)
-		if gmt[gmtBit/8]&(1<<uint(gmtBit%8)) == 0 {
-			continue
+		for _, gmtBit := range localBitToGMTBits(localBit, loc, now) {
+			if gmt[gmtBit/8]&(1<<uint(gmtBit%8)) == 0 {
+				continue
+			}
+			out[localBit/8] |= 1 << uint(localBit%8)
+			break
 		}
-		out[localBit/8] |= 1 << uint(localBit%8)
 	}
 	return out, nil
 }
 
-func localBitToGMTBit(localBit int, loc *time.Location, now time.Time) int {
+// localBitToGMTBits returns the GMT bit index(es) for one local wall-clock hour
+// in the week containing now. On a fall-back fold the ambiguous civil hour maps
+// to both GMT occurrences so no allowed local hour loses a GMT slot. On a
+// spring-forward gap, time.Date collapses the missing hour onto the next civil
+// hour, so two local labels can share one GMT bit (documented expansion).
+func localBitToGMTBits(localBit int, loc *time.Location, now time.Time) []int {
 	day := localBit / 24
 	hour := localBit % 24
-	t := localTimeInWeek(now, loc, day, hour)
-	u := t.UTC()
-	return int(u.Weekday())*24 + u.Hour()
+	sunday := localWeekSunday(now, loc)
+	nominal := time.Date(sunday.Year(), sunday.Month(), sunday.Day()+day, hour, 0, 0, 0, loc)
+
+	seen := make(map[int]struct{}, 2)
+	var out []int
+	add := func(t time.Time) {
+		u := t.UTC()
+		b := int(u.Weekday())*24 + u.Hour()
+		if _, ok := seen[b]; ok {
+			return
+		}
+		seen[b] = struct{}{}
+		out = append(out, b)
+	}
+	// Always include time.Date's choice (covers spring-gap collapse onto the
+	// following civil hour, and the post-fold offset on fall-back).
+	add(nominal)
+
+	// Scan the local calendar day in UTC for every absolute hour whose civil
+	// label equals `hour` — picks up the pre-fold fall-back occurrence that
+	// time.Date alone drops.
+	dayStart := time.Date(sunday.Year(), sunday.Month(), sunday.Day()+day, 0, 0, 0, 0, loc)
+	scanY, scanYD := dayStart.Year(), dayStart.YearDay()
+	start := dayStart.UTC().Add(-2 * time.Hour)
+	end := dayStart.UTC().Add(28 * time.Hour)
+	for t := start; !t.After(end); t = t.Add(time.Hour) {
+		lt := t.In(loc)
+		if lt.Year() != scanY || lt.YearDay() != scanYD || lt.Hour() != hour {
+			continue
+		}
+		add(t)
+	}
+	return out
 }
 
-// localTimeInWeek returns local civil time for weekday day (Sunday=0) and hour
-// in the week that contains now in loc.
-func localTimeInWeek(now time.Time, loc *time.Location, day, hour int) time.Time {
+// localWeekSunday is local midnight of the Sunday of the week containing now.
+func localWeekSunday(now time.Time, loc *time.Location) time.Time {
 	now = now.In(loc)
 	wd := int(now.Weekday())
-	sunday := time.Date(now.Year(), now.Month(), now.Day()-wd, 0, 0, 0, 0, loc)
-	return time.Date(sunday.Year(), sunday.Month(), sunday.Day()+day, hour, 0, 0, 0, loc)
+	return time.Date(now.Year(), now.Month(), now.Day()-wd, 0, 0, 0, 0, loc)
 }
 
 // SetHourBit sets or clears one hour in mask (mutates). day is time.Weekday
