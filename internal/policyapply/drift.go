@@ -346,7 +346,7 @@ func (l *Loop) detectLogonHoursDrift(man Manifest) []string {
 			reasons = append(reasons, fmt.Sprintf("logon_hours.%s (read error)", sid))
 			continue
 		}
-		if !policy.HoursEqual(cur, owned.Hours) {
+		if !policy.HoursEqualEffective(cur, owned.Hours, l.location(), l.now()) {
 			reasons = append(reasons, fmt.Sprintf("logon_hours.%s", sid))
 		}
 	}

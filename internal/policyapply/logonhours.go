@@ -127,7 +127,9 @@ func (l *Loop) setOwnedLogonHours(ctx context.Context, sid string, want []byte, 
 			prev = policy.AllAllowedHours()
 		}
 	}
-	if !policy.HoursEqual(cur, want) {
+	// Compare in the GMT/effective frame so spring-gap read-back expansion
+	// (one GMT bit → two local labels) is not a false unequal / rewrite.
+	if !policy.HoursEqualEffective(cur, want, l.location(), l.now()) {
 		if err := h.SetLogonHours(sid, want); err != nil {
 			return err
 		}

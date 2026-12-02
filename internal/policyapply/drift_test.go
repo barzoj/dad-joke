@@ -370,6 +370,93 @@ func TestDrift_LogonHours_LaggingRead_SingleAPIOneDrift(t *testing.T) {
 	})
 }
 
+// TestDrift_LogonHours_SpringGapNoRepeatDrift: asymmetric spring-Sunday masks
+// expand on Get (02+03 share one GMT bit) but Effective compare must not
+// emit repeated policy.drift / rewrite — same failure class as #73.
+func TestDrift_LogonHours_SpringGapNoRepeatDrift(t *testing.T) {
+	t.Parallel()
+	loc, err := time.LoadLocation("Europe/Amsterdam")
+	if err != nil {
+		t.Skip(err)
+	}
+	now := time.Date(2026, 3, 29, 12, 0, 0, 0, loc) // spring-forward Sunday
+
+	cases := []struct {
+		name string
+		mask []byte
+	}{
+		{
+			name: "all_allowed_except_sun_03",
+			mask: func() []byte {
+				m := policy.AllAllowedHours()
+				policy.SetHourBit(m, time.Sunday, 3, false)
+				return m
+			}(),
+		},
+		{
+			name: "sun_02_only",
+			mask: func() []byte {
+				m := policy.AllDeniedHours()
+				policy.SetHourBit(m, time.Sunday, 2, true)
+				return m
+			}(),
+		},
+		{
+			name: "sun_03_only",
+			mask: func() []byte {
+				m := policy.AllDeniedHours()
+				policy.SetHourBit(m, time.Sunday, 3, true)
+				return m
+			}(),
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			host := newFakeHost()
+			host.hoursConvertLoc = loc
+			host.hoursConvertNow = now
+			api := &fakeAPI{body: policyBody(1, hoursDoc(testSID, tc.mask))}
+			l, q := testLoop(t, host, api)
+			l.Location = loc
+			l.Now = func() time.Time { return now }
+			l.desired.Store(1)
+			if err := l.reconcile(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			got, err := host.GetLogonHours(testSID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Raw HoursEqual may fail (spring expansion); Effective must hold.
+			if !policy.HoursEqualEffective(got, tc.mask, loc, now) {
+				t.Fatalf("Effective unequal after apply; got=%x want=%x rawEqual=%v",
+					got, tc.mask, policy.HoursEqual(got, tc.mask))
+			}
+			setsBefore := len(host.setHoursCalls)
+			if err := l.reconcileDrift(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if q.countKind(agentapi.PolicyDrift) != 0 {
+				t.Fatalf("policy.drift=%d want 0 after spring-gap apply", q.countKind(agentapi.PolicyDrift))
+			}
+			if err := l.reconcileDrift(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if q.countKind(agentapi.PolicyDrift) != 0 {
+				t.Fatalf("repeated policy.drift=%d want 0", q.countKind(agentapi.PolicyDrift))
+			}
+			host.mu.Lock()
+			setsAfter := len(host.setHoursCalls)
+			host.mu.Unlock()
+			if setsAfter != setsBefore {
+				t.Fatalf("drift rewrite set calls=%d want 0 extra", setsAfter-setsBefore)
+			}
+		})
+	}
+}
+
 func TestDriftInterval_FromConfig(t *testing.T) {
 	t.Parallel()
 	host := newFakeHost()

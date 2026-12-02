@@ -3,6 +3,7 @@ package policy
 import (
 	"bytes"
 	"encoding/base64"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -482,6 +483,103 @@ func TestHours_LocalToGMT_TransitionSundayHourMap(t *testing.T) {
 		if !hourBitOn(gmt, time.Weekday(tc.wantGMT[0]), tc.wantGMT[1]) {
 			t.Fatalf("spring Sun %02d: missing GMT %v %02d; gmt=%x", tc.localHour, time.Weekday(tc.wantGMT[0]), tc.wantGMT[1], gmt)
 		}
+	}
+}
+
+// TestHours_EqualEffective_TransitionWeeksStable is the property check for
+// apply equal-skip / drift: after Set→Get (Local→GMT→Local), Effective equal
+// holds for single-bit and all-but-one masks on the transition Sunday, and a
+// second LocalHoursToGMT is idempotent.
+func TestHours_EqualEffective_TransitionWeeksStable(t *testing.T) {
+	t.Parallel()
+	amsterdam, err := time.LoadLocation("Europe/Amsterdam")
+	if err != nil {
+		t.Skip(err)
+	}
+	cet := time.FixedZone("CET", 3600)
+	type week struct {
+		name string
+		loc  *time.Location
+		now  time.Time
+	}
+	weeks := []week{
+		{"amsterdam_spring", amsterdam, time.Date(2026, 3, 29, 12, 0, 0, 0, amsterdam)},
+		{"amsterdam_fall", amsterdam, time.Date(2026, 10, 25, 12, 0, 0, 0, amsterdam)},
+		{"fixed_cet_spring_date", cet, time.Date(2026, 3, 29, 12, 0, 0, 0, cet)},
+		{"fixed_cet_fall_date", cet, time.Date(2026, 10, 25, 12, 0, 0, 0, cet)},
+	}
+
+	masksForSunday := func() []struct {
+		name string
+		mask []byte
+	} {
+		var out []struct {
+			name string
+			mask []byte
+		}
+		for h := 0; h < 24; h++ {
+			m := AllDeniedHours()
+			SetHourBit(m, time.Sunday, h, true)
+			out = append(out, struct {
+				name string
+				mask []byte
+			}{name: "single_" + strconv.Itoa(h), mask: m})
+			m2 := AllAllowedHours()
+			SetHourBit(m2, time.Sunday, h, false)
+			out = append(out, struct {
+				name string
+				mask []byte
+			}{name: "all_but_" + strconv.Itoa(h), mask: m2})
+		}
+		// Explicit spring-gap asymmetric cases called out in the review.
+		except03 := AllAllowedHours()
+		SetHourBit(except03, time.Sunday, 3, false)
+		out = append(out, struct {
+			name string
+			mask []byte
+		}{"all_allowed_except_sun_03", except03})
+		only02 := AllDeniedHours()
+		SetHourBit(only02, time.Sunday, 2, true)
+		out = append(out, struct {
+			name string
+			mask []byte
+		}{"sun_02_only", only02})
+		only03 := AllDeniedHours()
+		SetHourBit(only03, time.Sunday, 3, true)
+		out = append(out, struct {
+			name string
+			mask []byte
+		}{"sun_03_only", only03})
+		return out
+	}
+
+	for _, w := range weeks {
+		w := w
+		t.Run(w.name, func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range masksForSunday() {
+				tc := tc
+				gmt1, err := LocalHoursToGMT(tc.mask, w.loc, w.now)
+				if err != nil {
+					t.Fatalf("%s: LocalHoursToGMT: %v", tc.name, err)
+				}
+				got, err := GMTHoursToLocal(gmt1, w.loc, w.now)
+				if err != nil {
+					t.Fatalf("%s: GMTHoursToLocal: %v", tc.name, err)
+				}
+				if !HoursEqualEffective(got, tc.mask, w.loc, w.now) {
+					t.Fatalf("%s: after write→Get, EqualEffective false (would policy.drift); want=%x got=%x gmt=%x",
+						tc.name, tc.mask, got, gmt1)
+				}
+				gmt2, err := LocalHoursToGMT(tc.mask, w.loc, w.now)
+				if err != nil {
+					t.Fatalf("%s: second LocalHoursToGMT: %v", tc.name, err)
+				}
+				if !HoursEqual(gmt1, gmt2) {
+					t.Fatalf("%s: second write not idempotent; gmt1=%x gmt2=%x", tc.name, gmt1, gmt2)
+				}
+			}
+		})
 	}
 }
 

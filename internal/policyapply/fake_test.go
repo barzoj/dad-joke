@@ -76,12 +76,17 @@ type fakeHost struct {
 	// the lag map on every Set (single-API Host contract).
 	hoursReadLag   map[string][]byte
 	hoursSyncOnSet bool
-	sessions       []HostSession
-	sessionsErr    error
-	logoffs        []uint32
-	logoffErr      error
-	processSID     string
-	processSIDErr  error
+	// hoursConvertLoc/Now, when set, make Set/Get mimic Windows NetUser:
+	// Set stores LocalHoursToGMT; Get returns GMTHoursToLocal (spring-gap
+	// expansion included). Ignored when hoursReadLag is non-nil.
+	hoursConvertLoc *time.Location
+	hoursConvertNow time.Time
+	sessions        []HostSession
+	sessionsErr     error
+	logoffs         []uint32
+	logoffErr       error
+	processSID      string
+	processSIDErr   error
 
 	procs         []HostProcess
 	procsErr      error
@@ -317,7 +322,15 @@ func (h *fakeHost) GetLogonHours(sid string) ([]byte, error) {
 	if !ok {
 		return policy.AllAllowedHours(), nil
 	}
-	return append([]byte(nil), b...), nil
+	out := append([]byte(nil), b...)
+	if h.hoursReadLag == nil && h.hoursConvertLoc != nil && !h.hoursConvertNow.IsZero() {
+		local, err := policy.GMTHoursToLocal(out, h.hoursConvertLoc, h.hoursConvertNow)
+		if err != nil {
+			return nil, err
+		}
+		return local, nil
+	}
+	return out, nil
 }
 
 func (h *fakeHost) SetLogonHours(sid string, hours []byte) error {
@@ -329,7 +342,15 @@ func (h *fakeHost) SetLogonHours(sid string, hours []byte) error {
 	if h.logonHours == nil {
 		h.logonHours = map[string][]byte{}
 	}
-	h.logonHours[sid] = append([]byte(nil), hours...)
+	store := append([]byte(nil), hours...)
+	if h.hoursReadLag == nil && h.hoursConvertLoc != nil && !h.hoursConvertNow.IsZero() {
+		gmt, err := policy.LocalHoursToGMT(hours, h.hoursConvertLoc, h.hoursConvertNow)
+		if err != nil {
+			return err
+		}
+		store = gmt
+	}
+	h.logonHours[sid] = store
 	if h.hoursReadLag != nil && h.hoursSyncOnSet {
 		h.hoursReadLag[sid] = append([]byte(nil), hours...)
 	}

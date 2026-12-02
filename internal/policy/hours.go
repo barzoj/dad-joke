@@ -72,6 +72,34 @@ func HoursEqual(a, b []byte) bool {
 	return true
 }
 
+// CanonicalLogonHours returns GMTHoursToLocal(LocalHoursToGMT(mask)) for
+// loc/now — the local mask that Get would observe after Set. Spring-gap and
+// fall-back folds make this a stable compare frame for equal-skip / drift.
+func CanonicalLogonHours(mask []byte, loc *time.Location, now time.Time) ([]byte, error) {
+	gmt, err := LocalHoursToGMT(mask, loc, now)
+	if err != nil {
+		return nil, err
+	}
+	return GMTHoursToLocal(gmt, loc, now)
+}
+
+// HoursEqualEffective reports whether two product local masks are equal after
+// canonicalizing through the NetUser GMT round-trip for loc/now. Use for apply
+// equal-skip and drift: a raw HoursEqual(Get, want) false-drifts when spring
+// gap expands one GMT bit into two local labels (or when an unreachable GMT
+// hole still reads back as a full local week).
+func HoursEqualEffective(a, b []byte, loc *time.Location, now time.Time) bool {
+	ca, err := CanonicalLogonHours(a, loc, now)
+	if err != nil {
+		return false
+	}
+	cb, err := CanonicalLogonHours(b, loc, now)
+	if err != nil {
+		return false
+	}
+	return HoursEqual(ca, cb)
+}
+
 // hourBitIndex returns the bit index for local wall-clock time.
 //
 // Product / document / manifest masks are local wall-clock (spike T-24 /

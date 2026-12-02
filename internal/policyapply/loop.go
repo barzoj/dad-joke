@@ -94,6 +94,9 @@ type Loop struct {
 	NewClient  ClientFactory
 	Zone       func() (iana string, offsetMinutes int32)
 	Now        func() time.Time
+	// Location is the machine wall-clock zone for logon-hours local↔GMT
+	// equal-skip/drift compare (nil → time.Local). Tests inject a fixed zone.
+	Location *time.Location
 	// Clock drives drift / logon-hours enforce ticks (tests inject a fake).
 	Clock Clock
 	// DriftInterval overrides the default 5m cadence when > 0 (unit/E2E tests).
@@ -363,6 +366,13 @@ func (l *Loop) now() time.Time {
 		return l.Now()
 	}
 	return time.Now()
+}
+
+func (l *Loop) location() *time.Location {
+	if l != nil && l.Location != nil {
+		return l.Location
+	}
+	return time.Local
 }
 
 func parseUUID(s string) (openapi_types.UUID, error) {
