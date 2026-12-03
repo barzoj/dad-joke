@@ -101,8 +101,8 @@ func defaultHost() Host {
 }
 
 // DefaultHost returns the OS Host used by the service loop. E2E AppLocker
-// restore/clear helpers call SetAppLockerPolicyXML / FlushAppLockerCache so
-// they share the product convert-until-fresh path (issue #82).
+// restore/clear helpers call SetAppLockerPolicyXML so they share the product
+// convert-until-fresh path (issue #82).
 func DefaultHost() Host {
 	return defaultHost()
 }
