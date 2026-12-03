@@ -245,63 +245,6 @@ try {
 	return nil
 }
 
-// appIDPolicyConvertFn is prepended to Set/Flush scripts. Converts XML AppLocker
-// policy into the binary form appid.sys enforces. Prefer the SYSTEM scheduled
-// task: direct AppIdPolicyConverter.exe returns ERROR_ACCESS_DENIED (5) for
-// non-SYSTEM callers (hosted E2E clear ran as the runner admin).
-//
-// After each converter run, require Exe.AppLocker mtime newer than -Started
-// (callers stamp before Set-AppLockerPolicy / gpupdate so a rewrite from those
-// steps still counts). Otherwise wait ~1s and re-run (bounded). The first
-// converter after Set-AppLockerPolicy can log 8001 without rewriting the cache
-// (issue #70).
-const appIDPolicyConvertFn = `
-function Invoke-DadJokeAppIDPolicyConvert {
-  param(
-    [Parameter(Mandatory=$false)]
-    [datetime]$Started
-  )
-  $ErrorActionPreference='Stop'
-  $cache = Join-Path $env:WINDIR 'System32\AppLocker\Exe.AppLocker'
-  if ($PSBoundParameters.ContainsKey('Started')) {
-    $started = $Started
-  } else {
-    $started = Get-Date
-  }
-  $maxTries = 5
-  $convTask = '\Microsoft\Windows\AppID\PolicyConverter'
-  for ($try = 1; $try -le $maxTries; $try++) {
-    $chg = & schtasks.exe /Change /TN $convTask /ENABLE 2>&1 | Out-String
-    $run = & schtasks.exe /Run /TN $convTask 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) {
-      $convExe = Join-Path $env:WINDIR 'System32\AppIdPolicyConverter.exe'
-      if (-not (Test-Path -LiteralPath $convExe)) {
-        throw "PolicyConverter schtasks failed exit=$LASTEXITCODE enable=$chg run=$run; converter exe missing"
-      }
-      $p = Start-Process -FilePath $convExe -Wait -PassThru -WindowStyle Hidden
-      if ($null -ne $p.ExitCode -and $p.ExitCode -ne 0) {
-        throw "PolicyConverter schtasks failed; AppIdPolicyConverter.exe exit=$($p.ExitCode) enable=$chg run=$run"
-      }
-    } else {
-      $deadline = (Get-Date).AddSeconds(30)
-      do {
-        Start-Sleep -Milliseconds 400
-        $st = (& schtasks.exe /Query /TN $convTask /FO LIST /V 2>&1 | Out-String)
-        if ($st -match 'Status:\s+Ready' -or $st -match 'Status:\s+Disabled') { break }
-      } while ((Get-Date) -lt $deadline)
-    }
-    if (Test-Path -LiteralPath $cache) {
-      $mtime = (Get-Item -LiteralPath $cache).LastWriteTime
-      if ($mtime -gt $started) { return }
-    }
-    if ($try -eq $maxTries) {
-      throw ("AppLocker Exe.AppLocker cache still stale after {0} PolicyConverter runs (started={1})" -f $maxTries, $started.ToString('o'))
-    }
-    Start-Sleep -Seconds 1
-  }
-}
-`
-
 func (osHost) FlushAppLockerCache(ctx context.Context) error {
 	// Clearing local policy alone leaves AppIDSvc's effective cache; gpupdate
 	// /force was measured to actually clear enforcement (T-24 / issue #62).

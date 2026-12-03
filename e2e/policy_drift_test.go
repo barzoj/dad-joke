@@ -152,37 +152,10 @@ Restart-Service -Name DadJoke -Force
 
 func stripAppLockerExeNoRestart(t *testing.T) {
 	t.Helper()
-	// Clear effective Exe rules without Restart-Service AppIDSvc (forbidden as
-	// an apply mechanism). PolicyConverter alone is enough for the agent to
-	// observe missing our-rules via Get-AppLockerPolicy -Local.
-	out, err := powershellTimeout(t, 120*time.Second, `
-$ErrorActionPreference='Stop'
-$convTask = '\Microsoft\Windows\AppID\PolicyConverter'
-& schtasks.exe /Change /TN $convTask /ENABLE 2>&1 | Out-Null
-$clearXml = @'
-<AppLockerPolicy Version="1">
-  <RuleCollection Type="Exe" EnforcementMode="NotConfigured">
-  </RuleCollection>
-</AppLockerPolicy>
-'@
-$path = Join-Path $env:TEMP ('dadjoke_drift_strip_' + [guid]::NewGuid().ToString() + '.xml')
-Set-Content -LiteralPath $path -Value $clearXml -Encoding Unicode
-try {
-  Set-AppLockerPolicy -XmlPolicy $path
-  & schtasks.exe /Run /TN $convTask | Out-Null
-  $deadline = (Get-Date).AddSeconds(30)
-  do {
-    Start-Sleep -Milliseconds 400
-    $st = (& schtasks.exe /Query /TN $convTask /FO LIST /V 2>&1 | Out-String)
-    if ($st -match 'Status:\s+Ready') { break }
-  } while ((Get-Date) -lt $deadline)
-} finally {
-  Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-}
-`)
-	if err != nil {
-		t.Fatalf("strip AppLocker Exe: %v\n%s", err, out)
-	}
+	// Clear effective Exe via product SetAppLockerPolicyXML (stamp before Set,
+	// convert-until-fresh; never Restart-Service AppIDSvc). Local XML without
+	// our rules is what drift restore observes.
+	mustSetAppLockerXMLConvert(t, e2eAppLockerNotConfiguredXML)
 }
 
 func machineMarkerGone(t *testing.T) bool {
