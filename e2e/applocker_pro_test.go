@@ -101,29 +101,19 @@ func TestAppLockerPro_TeardownFlushRequired(t *testing.T) {
 	mock.waitApplied(t, 2, 180*time.Second)
 	assertProUserMustLaunch(t, user, pass, probe, "after agent teardown+flush")
 
-	// Control: re-apply deny until blocked, then Set-AppLockerPolicy Exe
-	// NotConfigured WITHOUT gpupdate /force. On Windows 11 Pro that Set is
-	// itself an apply (event 8001); the previously denied SID can launch
-	// again within about a second with no gpupdate. Do not assert a lingering
-	// deny (issue #62). Convert-until-fresh Exe.AppLocker (issue #70) makes
-	// the re-applied deny enforceable inside the existing 10 s retry.
+	// Control: re-apply deny until blocked, then Set Exe NotConfigured WITHOUT
+	// gpupdate /force. Uses the product SetAppLockerPolicyXML path (stamp
+	// before Set, convert-until-fresh Exe.AppLocker; no AppIDSvc restart) so
+	// launch is allowed within 10 s (issue #82). Do not assert a lingering
+	// deny after that Set (issue #62). Convert-until-fresh also makes the
+	// re-applied deny enforceable inside the existing 10 s retry (issue #70).
 	mock.SetDocument(3, doc)
 	mock.waitApplied(t, 3, 180*time.Second)
 	assertProUserDeniedByAppLocker(t, user, pass, probe)
-	mustPowershell(t, `
-$ErrorActionPreference='Stop'
-$xml = @'
-<AppLockerPolicy Version="1">
+	mustSetAppLockerXMLConvert(t, `<AppLockerPolicy Version="1">
   <RuleCollection Type="Exe" EnforcementMode="NotConfigured">
   </RuleCollection>
-</AppLockerPolicy>
-'@
-$path = Join-Path $env:TEMP ('dadjoke_al_nofush_' + [guid]::NewGuid().ToString() + '.xml')
-Set-Content -Path $path -Value $xml -Encoding UTF8
-Set-AppLockerPolicy -XmlPolicy $path
-Remove-Item $path -Force
-# Deliberately do NOT gpupdate /force here.
-`)
+</AppLockerPolicy>`)
 	assertProUserMustLaunch(t, user, pass, probe, "after Set Exe NotConfigured without gpupdate")
 	clearAppLockerE2E(t)
 }
@@ -153,11 +143,13 @@ func assertProUserDeniedByAppLocker(t *testing.T, user, pass, exe string) {
 	}
 }
 
-// assertProUserMustLaunch requires process create AND exit 0. 0xC0000142 is a
-// helper failure (no window station), not a successful launch and not AppLocker.
+// assertProUserMustLaunch requires process create AND exit 0 within 10 s.
+// 0xC0000142 is a helper failure (no window station), not a successful launch
+// and not AppLocker. Restore/clear uses product convert-until-fresh so the
+// restored control must not need a long stale-cache wait (issue #82).
 func assertProUserMustLaunch(t *testing.T, user, pass, exe, when string) {
 	t.Helper()
-	deadline := time.Now().Add(90 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	var code int
 	var err error
 	for {
@@ -168,7 +160,7 @@ func assertProUserMustLaunch(t *testing.T, user, pass, exe, when string) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%s, user must launch (create+exit=0): exit=%d err=%v", when, code, err)
 		}
-		time.Sleep(2 * time.Second)
+		time.Sleep(250 * time.Millisecond)
 	}
 }
 

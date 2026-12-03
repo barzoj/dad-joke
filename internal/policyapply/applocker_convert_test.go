@@ -10,6 +10,32 @@ import (
 	"github.com/barzoj/dad-joke/internal/policy"
 )
 
+func TestAppIDPolicyConvertPowerShell_FreshCacheContract(t *testing.T) {
+	t.Parallel()
+	ps := AppIDPolicyConvertPowerShell()
+	if !strings.Contains(ps, "function Invoke-DadJokeAppIDPolicyConvert") {
+		t.Fatal("must define Invoke-DadJokeAppIDPolicyConvert")
+	}
+	if !strings.Contains(ps, `Join-Path $env:WINDIR 'System32\AppLocker\Exe.AppLocker'`) {
+		t.Fatal("must check Exe.AppLocker path")
+	}
+	if !strings.Contains(ps, "$mtime -gt $started") {
+		t.Fatal("must require Exe.AppLocker mtime strictly newer than -Started")
+	}
+	if !strings.Contains(ps, "$maxTries = 5") {
+		t.Fatal("must bound converter retries")
+	}
+	if !strings.Contains(ps, "Start-Sleep -Seconds 1") {
+		t.Fatal("must wait ~1s between stale retries")
+	}
+	if strings.Contains(strings.ToLower(ps), "restart-service") {
+		t.Fatal("convert-until-fresh must not Restart-Service AppIDSvc")
+	}
+	if appLockerConvertMaxTries != 5 {
+		t.Fatalf("Go max tries=%d must match PowerShell maxTries=5", appLockerConvertMaxTries)
+	}
+}
+
 func TestAppIDConvertRunner_RetriesUntilCacheFresh(t *testing.T) {
 	t.Parallel()
 	start := time.Date(2026, time.March, 2, 20, 0, 0, 0, time.UTC)

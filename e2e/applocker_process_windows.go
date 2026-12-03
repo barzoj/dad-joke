@@ -16,6 +16,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/barzoj/dad-joke/internal/policyapply"
 	"golang.org/x/sys/windows"
 )
 
@@ -416,59 +417,60 @@ Write-Output $rule.OuterXml
 	return exePath, xml
 }
 
-func clearAppLockerE2E(t *testing.T) {
-	t.Helper()
-	// Must run AppIdPolicyConverter after Set: otherwise user-mode NotConfigured
-	// leaves the prior binary policy in appid.sys (ForeignRule's %WINDIR%\*-only
-	// allow then blocks D:\a\... and go.exe for every later test).
-	out, err := powershellTimeout(t, 120*time.Second, `
-$ErrorActionPreference='Stop'
-& sc.exe config AppIDSvc start= auto | Out-Null
-& wevtutil.exe sl 'Microsoft-Windows-AppLocker/EXE and DLL' /e:true 2>&1 | Out-Null
-$convTask = '\Microsoft\Windows\AppID\PolicyConverter'
-& schtasks.exe /Change /TN $convTask /ENABLE 2>&1 | Out-Null
-# First put an explicit Allow * so a failed convert cannot leave %WINDIR%\*-only.
-$allowXml = @'
-<AppLockerPolicy Version="1">
+const (
+	e2eAppLockerAllowAllXML = `<AppLockerPolicy Version="1">
   <RuleCollection Type="Exe" EnforcementMode="Enabled">
     <FilePathRule Id="ffffffff-ffff-4fff-8fff-ffffffffffff" Name="E2E clear allow all" Description="" UserOrGroupSid="S-1-1-0" Action="Allow">
       <Conditions><FilePathCondition Path="*" /></Conditions>
     </FilePathRule>
   </RuleCollection>
-</AppLockerPolicy>
-'@
-$clearXml = @'
-<AppLockerPolicy Version="1">
+</AppLockerPolicy>`
+	e2eAppLockerNotConfiguredXML = `<AppLockerPolicy Version="1">
   <RuleCollection Type="Exe" EnforcementMode="NotConfigured">
   </RuleCollection>
-</AppLockerPolicy>
-'@
-function Set-And-Convert([string]$xml) {
-  $path = Join-Path $env:TEMP ('dadjoke_al_clear_' + [guid]::NewGuid().ToString() + '.xml')
-  Set-Content -LiteralPath $path -Value $xml -Encoding Unicode
-  try {
-    Set-AppLockerPolicy -XmlPolicy $path
-    & schtasks.exe /Run /TN $convTask | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "schtasks PolicyConverter run exit=$LASTEXITCODE" }
-    $deadline = (Get-Date).AddSeconds(30)
-    do {
-      Start-Sleep -Milliseconds 400
-      $st = (& schtasks.exe /Query /TN $convTask /FO LIST /V 2>&1 | Out-String)
-      if ($st -match 'Status:\s+Ready') { break }
-    } while ((Get-Date) -lt $deadline)
-    Restart-Service -Name 'AppIDSvc' -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 1
-  } finally {
-    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-  }
+</AppLockerPolicy>`
+)
+
+// mustSetAppLockerXMLConvert applies xml via the product Host path: stamp
+// before Set-AppLockerPolicy, convert until Exe.AppLocker is fresh, no
+// AppIDSvc restart (issue #82).
+func mustSetAppLockerXMLConvert(t *testing.T, xml string) {
+	t.Helper()
+	h := policyapply.DefaultHost()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	if err := h.EnsureAppIDRunning(ctx); err != nil {
+		t.Fatalf("EnsureAppIDRunning: %v", err)
+	}
+	if err := h.SetAppLockerPolicyXML(ctx, xml); err != nil {
+		t.Fatalf("SetAppLockerPolicyXML: %v", err)
+	}
 }
-Set-And-Convert $allowXml
-Set-And-Convert $clearXml
-Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\SrpV2' -Recurse -Force -ErrorAction SilentlyContinue
-gpupdate.exe /force | Out-Null
+
+func clearAppLockerE2E(t *testing.T) {
+	t.Helper()
+	// Product convert-until-fresh after Set (issue #82): otherwise user-mode
+	// NotConfigured can leave a stale binary policy in appid.sys. Never
+	// Restart-Service AppIDSvc as an apply/clear mechanism.
+	h := policyapply.DefaultHost()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	if err := h.EnsureAppIDRunning(ctx); err != nil {
+		t.Logf("clearAppLockerE2E EnsureAppIDRunning: %v", err)
+	}
+	// Allow * first so a failed convert cannot leave %WINDIR%\*-only.
+	if err := h.SetAppLockerPolicyXML(ctx, e2eAppLockerAllowAllXML); err != nil {
+		t.Logf("clearAppLockerE2E allow-all: %v", err)
+	}
+	if err := h.SetAppLockerPolicyXML(ctx, e2eAppLockerNotConfiguredXML); err != nil {
+		t.Logf("clearAppLockerE2E NotConfigured: %v", err)
+	}
+	_, _ = powershell(t, `
+$ErrorActionPreference='SilentlyContinue'
+Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\SrpV2' -Recurse -Force
 `)
-	if err != nil {
-		t.Logf("clearAppLockerE2E: %v\n%s", err, out)
+	if err := h.FlushAppLockerCache(ctx); err != nil {
+		t.Logf("clearAppLockerE2E FlushAppLockerCache: %v", err)
 	}
 }
 

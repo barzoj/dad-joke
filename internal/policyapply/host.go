@@ -100,6 +100,13 @@ func defaultHost() Host {
 	return platformHost()
 }
 
+// DefaultHost returns the OS Host used by the service loop. E2E AppLocker
+// restore/clear helpers call SetAppLockerPolicyXML / FlushAppLockerCache so
+// they share the product convert-until-fresh path (issue #82).
+func DefaultHost() Host {
+	return defaultHost()
+}
+
 func writeFileAtomic(path string, data []byte) error {
 	dir := dirOf(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
