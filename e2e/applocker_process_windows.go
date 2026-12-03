@@ -449,29 +449,33 @@ func mustSetAppLockerXMLConvert(t *testing.T, xml string) {
 
 func clearAppLockerE2E(t *testing.T) {
 	t.Helper()
-	// Product convert-until-fresh after Set (issue #82): otherwise user-mode
-	// NotConfigured can leave a stale binary policy in appid.sys. Never
-	// Restart-Service AppIDSvc as an apply/clear mechanism.
+	// Product convert-until-fresh after each Set (issue #82): otherwise
+	// user-mode NotConfigured can leave a stale binary policy in appid.sys.
+	// Never Restart-Service AppIDSvc. Each step gets its own timeout so a
+	// slow Ensure/Set cannot cancel the later clear. Do not FlushAppLockerCache
+	// here: gpupdate+convert would re-apply still-present Registry.pol SrpV2
+	// into Exe.AppLocker; backupLocalGPO restores .pol then gpupdates.
 	h := policyapply.DefaultHost()
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-	if err := h.EnsureAppIDRunning(ctx); err != nil {
+	ensureCtx, ensureCancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer ensureCancel()
+	if err := h.EnsureAppIDRunning(ensureCtx); err != nil {
 		t.Logf("clearAppLockerE2E EnsureAppIDRunning: %v", err)
 	}
 	// Allow * first so a failed convert cannot leave %WINDIR%\*-only.
-	if err := h.SetAppLockerPolicyXML(ctx, e2eAppLockerAllowAllXML); err != nil {
+	allowCtx, allowCancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer allowCancel()
+	if err := h.SetAppLockerPolicyXML(allowCtx, e2eAppLockerAllowAllXML); err != nil {
 		t.Logf("clearAppLockerE2E allow-all: %v", err)
 	}
-	if err := h.SetAppLockerPolicyXML(ctx, e2eAppLockerNotConfiguredXML); err != nil {
+	clearCtx, clearCancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer clearCancel()
+	if err := h.SetAppLockerPolicyXML(clearCtx, e2eAppLockerNotConfiguredXML); err != nil {
 		t.Logf("clearAppLockerE2E NotConfigured: %v", err)
 	}
 	_, _ = powershell(t, `
 $ErrorActionPreference='SilentlyContinue'
 Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\SrpV2' -Recurse -Force
 `)
-	if err := h.FlushAppLockerCache(ctx); err != nil {
-		t.Logf("clearAppLockerE2E FlushAppLockerCache: %v", err)
-	}
 }
 
 func appIDSvcState(t *testing.T) string {
