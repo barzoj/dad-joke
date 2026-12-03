@@ -9,7 +9,8 @@ import (
 
 // errAppLockerCacheStale is returned when PolicyConverter runs but
 // %windir%\System32\AppLocker\Exe.AppLocker mtime stays at or before the
-// convert call start (issue #70: 8001 alone is not enforcement).
+// freshness stamp taken before Set-AppLockerPolicy / gpupdate (issue #70:
+// 8001 alone is not enforcement; equal mtime counts as stale).
 var errAppLockerCacheStale = errors.New("AppLocker Exe.AppLocker cache still stale after PolicyConverter")
 
 const (
@@ -18,8 +19,10 @@ const (
 )
 
 // appIDConvertRunner runs AppId policy conversion until Exe.AppLocker is
-// newer than the call start. Used by unit tests and by the Windows Host
-// convert path (PowerShell Invoke-DadJokeAppIDPolicyConvert mirrors this).
+// newer than the freshness stamp (Now() at Run entry). The Windows Host path
+// stamps before Set-AppLockerPolicy / gpupdate so a rewrite from those steps
+// still counts; PowerShell Invoke-DadJokeAppIDPolicyConvert mirrors this loop.
+// Used by unit tests to exercise the convert-until-fresh contract.
 type appIDConvertRunner struct {
 	ConvertOnce  func(ctx context.Context) error
 	CacheModTime func() (mtime time.Time, ok bool, err error)

@@ -109,6 +109,37 @@ func TestAppIDConvertRunner_FailsWhenCacheStaysStale(t *testing.T) {
 	}
 }
 
+func TestAppIDConvertRunner_EqualMtimeCountsAsStale(t *testing.T) {
+	t.Parallel()
+	// Freshness stamp is taken before Set-AppLockerPolicy / gpupdate.
+	// Cache mtime equal to that stamp is not newer — must count as stale.
+	start := time.Date(2026, time.March, 2, 20, 0, 0, 0, time.UTC)
+	var converts int
+	r := appIDConvertRunner{
+		ConvertOnce: func(context.Context) error {
+			converts++
+			return nil
+		},
+		CacheModTime: func() (time.Time, bool, error) {
+			return start, true, nil // equal to pre-Set stamp
+		},
+		Sleep:     func(context.Context, time.Duration) error { return nil },
+		Now:       func() time.Time { return start },
+		MaxTries:  3,
+		RetryWait: time.Second,
+	}
+	err := r.Run(context.Background())
+	if err == nil {
+		t.Fatal("expected stale-cache error when mtime equals pre-Set stamp")
+	}
+	if !errors.Is(err, errAppLockerCacheStale) {
+		t.Fatalf("err=%v want %v", err, errAppLockerCacheStale)
+	}
+	if converts != 3 {
+		t.Fatalf("converts=%d want 3", converts)
+	}
+}
+
 func TestReconcile_AppLockerStaleCacheErrorSurfacesFact(t *testing.T) {
 	t.Parallel()
 	host := newFakeHost()
@@ -216,5 +247,16 @@ func TestScheduledTerminate_StaleCacheDoesNotConfirm(t *testing.T) {
 	}
 	if !q.hasTitleContaining("enforcement unconfirmed") {
 		t.Fatal("stale cache with fresh 8001 must take the unconfirmed timeout path")
+	}
+	// Current design: confirm timeout still returns nil → terminate runs anyway.
+	host.mu.Lock()
+	log := append([]string(nil), host.eventLog...)
+	terminated := append([]uint32(nil), host.terminated...)
+	host.mu.Unlock()
+	if len(terminated) != 1 || terminated[0] != 4242 {
+		t.Fatalf("unconfirmed timeout must still terminate; terminated=%v", terminated)
+	}
+	if len(log) == 0 || log[0] != "confirm" {
+		t.Fatalf("must poll confirm before terminate; log=%v", log)
 	}
 }

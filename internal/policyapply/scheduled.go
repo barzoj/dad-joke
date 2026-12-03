@@ -278,7 +278,8 @@ func (l *Loop) hasActivationStamp() bool {
 
 // markScheduledRulesApplied records wall-clock time immediately before the apply
 // that writes scheduled block rules. Clears enforcement confirmation so terminate
-// waits for a fresh 8001 after this stamp. Caller may hold Loop.mu; only touches sched.mu.
+// waits for ApplyConfirmed (8001 and Exe.AppLocker newer than this stamp) after
+// the write. Caller may hold Loop.mu; only touches sched.mu.
 func (l *Loop) markScheduledRulesApplied(appliedAt time.Time) {
 	rt := l.ensureSched()
 	rt.mu.Lock()
@@ -300,8 +301,9 @@ func anyScheduledActive(evals []scheduledBlockEval) bool {
 
 // scheduledEdges handles warn + terminate using a precomputed eval snapshot.
 // lastActive only drives warn/terminate edge behavior — not AppLocker sync.
-// Must not run under Loop.mu (PowerShell identity / 8001 confirm wait).
-// Order: confirm AppLocker enforcement (8001 newer than apply), then terminate.
+// Must not run under Loop.mu (PowerShell identity / ApplyConfirmed wait).
+// Order: confirm AppLocker enforcement (8001 and fresh Exe.AppLocker after
+// apply), then terminate.
 func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.Time, evals []scheduledBlockEval) error {
 	rt := l.ensureSched()
 	agentSID, _ := l.host().CurrentProcessSID()
