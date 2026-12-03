@@ -29,9 +29,11 @@ type Host interface {
 	GetAppLockerPolicyXML(ctx context.Context) (string, error)
 	SetAppLockerPolicyXML(ctx context.Context, xml string) error
 	FlushAppLockerCache(ctx context.Context) error
-	// AppLockerPolicyAppliedSince reports whether an AppLocker policy-applied
-	// event (EXE/DLL channel id 8001) exists with timestamp strictly after since.
-	// Used by scheduled app-block to confirm kernel enforcement before terminate.
+	// AppLockerPolicyAppliedSince reports whether AppLocker enforcement is
+	// confirmed after since: EXE/DLL channel event 8001 strictly after since
+	// AND %windir%\System32\AppLocker\Exe.AppLocker mtime strictly after since.
+	// 8001 alone is not enough (issue #70: converter can log 8001 without
+	// rewriting the cache). Used by scheduled app-block before terminate.
 	AppLockerPolicyAppliedSince(ctx context.Context, since time.Time) (bool, error)
 	// GetLogonHours returns the raw SAM/NetUser logon_hours bitfield (GMT wire
 	// layout). SetLogonHours takes a product local-wall-clock mask and writes GMT.
