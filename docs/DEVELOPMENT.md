@@ -1,6 +1,6 @@
 # Development
 
-Contributor and CI-oriented notes. Install and operator docs: [`README.md`](../README.md). Self-host zero-to-MCP path: [`SELF_HOST_QUICKSTART.md`](SELF_HOST_QUICKSTART.md). Architecture: [`ARCHITECTURE.md`](ARCHITECTURE.md). Agent/review guidance: [`AGENTS.md`](../AGENTS.md).
+Contributor and CI-oriented notes. Install and operator docs: [`README.md`](../README.md). Self-host zero-to-MCP path: [`SELF_HOST_QUICKSTART.md`](SELF_HOST_QUICKSTART.md). Hosted parent walkthrough: [`HOSTED_GETTING_STARTED.md`](HOSTED_GETTING_STARTED.md). Architecture: [`ARCHITECTURE.md`](ARCHITECTURE.md). Agent/review guidance: [`AGENTS.md`](../AGENTS.md).
 
 ## Make targets
 

@@ -1,6 +1,6 @@
 # Self-host quickstart
 
-One path from zero to a healthy Dad Joke server, credentials, Windows enrollment, and an MCP client. Prefer this doc when you are self-hosting. Prefer the [hosted service](https://dj.barzoj.co) when you do not want to run the control plane yourself.
+One path from zero to a healthy Dad Joke server, credentials, Windows enrollment, and an MCP client. Prefer this doc when you are self-hosting. Prefer the [hosted getting started](HOSTED_GETTING_STARTED.md) guide (and the [hosted service](https://dj.barzoj.co)) when you do not want to run the control plane yourself.
 
 Operator reference (env table, backups, upgrades, full agent install flags): [`README.md`](../README.md). Design: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
@@ -242,7 +242,7 @@ Do not pass a PAT, session token, or local hex placeholder when you intend cloud
 
 ## 5. MCP client snippet (Cursor / Claude)
 
-Bearer header (works with or without OAuth enabled):
+Bearer header (works with or without OAuth enabled). Existing docs treat **Cursor** (and Claude custom connectors that take headers) as the PAT-header path; **Claude Connectors / ChatGPT-style** clients as OAuth. Parent-oriented hosted steps: [`HOSTED_GETTING_STARTED.md`](HOSTED_GETTING_STARTED.md).
 
 ```json
 {
