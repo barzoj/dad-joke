@@ -193,6 +193,7 @@ func New(cfg Config) (*Server, error) {
 			PublicBaseURL: oauthSrv.PublicBaseURL(),
 			TokenTTL:      cfg.PasswordResetTokenTTL,
 			Clock:         clock,
+			Log:          logger.Printf,
 		}
 	}
 	oauthSrv.SetPasswordReset(pwResetSvc)

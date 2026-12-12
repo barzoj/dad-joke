@@ -27,10 +27,10 @@ const (
 
 // Sentinel errors for HTTP mapping.
 var (
-	ErrDisabled       = errors.New("password reset is disabled")
-	ErrInvalidToken   = errors.New("invalid or expired reset token")
+	ErrDisabled         = errors.New("password reset is disabled")
+	ErrInvalidToken     = errors.New("invalid or expired reset token")
 	ErrPasswordMismatch = errors.New("passwords do not match")
-	ErrInvalidEmail   = createuser.ErrInvalidEmail
+	ErrInvalidEmail     = createuser.ErrInvalidEmail
 	ErrPasswordTooShort = createuser.ErrPasswordTooShort
 )
 
@@ -41,6 +41,11 @@ type Service struct {
 	PublicBaseURL string // absolute origin; required to build reset links
 	TokenTTL      time.Duration
 	Clock         func() time.Time
+	// Log receives operational failures that must not change the client response
+	// (anti-enumeration). Optional.
+	Log func(format string, args ...any)
+	// GenerateToken overrides token minting (tests). Optional.
+	GenerateToken func() (raw, hash string, err error)
 }
 
 // Enabled reports whether reset requests can be served.
@@ -69,13 +74,27 @@ func (s *Service) ttl() time.Duration {
 	return ttl
 }
 
+func (s *Service) logf(format string, args ...any) {
+	if s != nil && s.Log != nil {
+		s.Log(format, args...)
+	}
+}
+
+func (s *Service) mintToken() (raw, hash string, err error) {
+	if s.GenerateToken != nil {
+		return s.GenerateToken()
+	}
+	return generateToken()
+}
+
 // ResetURL builds the HTML set-password URL for rawToken.
 func (s *Service) ResetURL(rawToken string) string {
 	base := strings.TrimRight(strings.TrimSpace(s.PublicBaseURL), "/")
 	return base + "/oauth/reset-password?token=" + rawToken
 }
 
-// Request starts a reset for email. Response must not reveal whether email exists.
+// Request starts a reset for email. Response must not reveal whether email exists
+// or whether delivery/store succeeded after a valid email shape.
 // When the email is registered, a single-use token is emailed.
 func (s *Service) Request(ctx context.Context, email string) error {
 	if !s.Enabled() {
@@ -86,22 +105,23 @@ func (s *Service) Request(ctx context.Context, email string) error {
 		return ErrInvalidEmail
 	}
 
+	// Always mint (hash) a token so unknown-email timing matches the known path.
+	raw, hash, err := s.mintToken()
+	if err != nil {
+		s.logf("pwreset: mint token: %v", err)
+		return nil
+	}
+
 	user, err := s.Store.Users().GetByEmail(ctx, email)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return nil // identical success path
+			return nil // identical success path (dummy work already done)
 		}
-		return fmt.Errorf("pwreset: lookup: %w", err)
+		s.logf("pwreset: lookup: %v", err)
+		return nil
 	}
 
-	raw, hash, err := generateToken()
-	if err != nil {
-		return err
-	}
 	now := s.now()
-	if err := s.Store.PasswordResets().InvalidateUnusedForUser(ctx, user.ID, now); err != nil {
-		return fmt.Errorf("pwreset: invalidate prior: %w", err)
-	}
 	tok := &store.PasswordResetToken{
 		UserID:    user.ID,
 		TenantID:  user.TenantID,
@@ -110,7 +130,12 @@ func (s *Service) Request(ctx context.Context, email string) error {
 		CreatedAt: now,
 	}
 	if err := s.Store.PasswordResets().Create(ctx, tok); err != nil {
-		return fmt.Errorf("pwreset: store token: %w", err)
+		s.logf("pwreset: store token: %v", err)
+		return nil
+	}
+	if err := s.Store.PasswordResets().InvalidateUnusedForUser(ctx, user.ID, now, tok.ID); err != nil {
+		s.logf("pwreset: invalidate prior: %v", err)
+		// Token already stored; still attempt delivery below.
 	}
 
 	link := s.ResetURL(raw)
@@ -118,13 +143,16 @@ func (s *Service) Request(ctx context.Context, email string) error {
 	body := "Use this link to set a new password. It expires soon and can be used once.\r\n\r\n" +
 		link + "\r\n\r\nIf you did not request this, you can ignore this email.\r\n"
 	if err := s.Mailer.Send(ctx, user.Email, subject, body); err != nil {
-		return fmt.Errorf("pwreset: send: %w", err)
+		s.logf("pwreset: send: %v", err)
+		return nil
 	}
 	return nil
 }
 
 // Confirm validates token + new password, updates the hash, and revokes web
 // sessions plus OAuth access/refresh tokens. PATs and agent tokens are unchanged.
+// Password hashing runs before any durable consume so a hash failure leaves the
+// token usable. Durable steps run atomically via Store.ConfirmPasswordReset.
 func (s *Service) Confirm(ctx context.Context, rawToken, pass, confirm string) error {
 	if !s.Enabled() {
 		return ErrDisabled
@@ -166,24 +194,19 @@ func (s *Service) Confirm(ctx context.Context, rawToken, pass, confirm string) e
 		return fmt.Errorf("pwreset: hash password: %w", err)
 	}
 
-	if err := s.Store.PasswordResets().MarkUsed(ctx, tok.ID, now); err != nil {
-		if errors.Is(err, store.ErrConflict) {
+	err = s.Store.ConfirmPasswordReset(ctx, store.PasswordResetConfirm{
+		TokenID:         tok.ID,
+		UserID:          user.ID,
+		TenantID:        user.TenantID,
+		NewPasswordHash: newHash,
+		At:              now,
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) {
 			return ErrInvalidToken
 		}
-		return fmt.Errorf("pwreset: mark used: %w", err)
+		return fmt.Errorf("pwreset: confirm: %w", err)
 	}
-
-	if err := s.Store.Users().UpdatePasswordHash(ctx, user.TenantID, user.ID, newHash); err != nil {
-		return fmt.Errorf("pwreset: update password: %w", err)
-	}
-	if err := s.Store.Sessions().RevokeAllForUser(ctx, user.ID, now); err != nil {
-		return fmt.Errorf("pwreset: revoke sessions: %w", err)
-	}
-	if err := s.Store.OAuthTokens().RevokeAllForUser(ctx, user.ID, now); err != nil {
-		return fmt.Errorf("pwreset: revoke oauth: %w", err)
-	}
-	// Invalidate any other outstanding reset tokens for this user.
-	_ = s.Store.PasswordResets().InvalidateUnusedForUser(ctx, user.ID, now)
 	return nil
 }
 

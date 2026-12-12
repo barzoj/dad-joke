@@ -58,7 +58,17 @@ type PasswordResetStore interface {
 	// MarkUsed sets UsedAt when unused. Already used → ErrConflict; missing → ErrNotFound.
 	MarkUsed(ctx context.Context, id string, at time.Time) error
 	// InvalidateUnusedForUser marks every unused token for userID as used (at).
-	InvalidateUnusedForUser(ctx context.Context, userID string, at time.Time) error
+	// When exceptID is non-empty that token is left unused.
+	InvalidateUnusedForUser(ctx context.Context, userID string, at time.Time, exceptID string) error
+}
+
+// PasswordResetConfirm is the atomic password-reset commit payload.
+type PasswordResetConfirm struct {
+	TokenID         string
+	UserID          string
+	TenantID        string
+	NewPasswordHash string
+	At              time.Time
 }
 
 // OAuthClientStore persists OAuth client registrations (DCR / static).
@@ -342,4 +352,11 @@ type Store interface {
 	Facts() FactStore
 	Usage() UsageStore
 	Audits() AuditStore
+
+	// ConfirmPasswordReset atomically consumes the reset token, updates the
+	// password hash, invalidates other unused reset tokens for the user, and
+	// revokes web sessions plus OAuth access/refresh tokens. When any step
+	// fails, no durable changes remain (token stays usable for retry).
+	// Implementations use a DB transaction when the backend allows it.
+	ConfirmPasswordReset(ctx context.Context, c PasswordResetConfirm) error
 }

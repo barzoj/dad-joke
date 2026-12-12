@@ -69,15 +69,18 @@ func (p passwordResetStore) MarkUsed(ctx context.Context, id string, at time.Tim
 	return store.ErrConflict
 }
 
-func (p passwordResetStore) InvalidateUnusedForUser(ctx context.Context, userID string, at time.Time) error {
+func (p passwordResetStore) InvalidateUnusedForUser(ctx context.Context, userID string, at time.Time, exceptID string) error {
 	if userID == "" {
 		return store.ErrInvalid
 	}
-	_, err := p.s.coll(collPasswordResets).UpdateMany(ctx,
-		bson.D{
-			{Key: "user_id", Value: userID},
-			{Key: "used_at", Value: bson.D{{Key: "$exists", Value: false}}},
-		},
+	filter := bson.D{
+		{Key: "user_id", Value: userID},
+		{Key: "used_at", Value: bson.D{{Key: "$exists", Value: false}}},
+	}
+	if exceptID != "" {
+		filter = append(filter, bson.E{Key: "_id", Value: bson.D{{Key: "$ne", Value: exceptID}}})
+	}
+	_, err := p.s.coll(collPasswordResets).UpdateMany(ctx, filter,
 		bson.D{{Key: "$set", Value: bson.D{{Key: "used_at", Value: at.UTC()}}}},
 	)
 	return err

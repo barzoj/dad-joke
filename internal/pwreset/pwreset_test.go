@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -94,13 +95,79 @@ func TestService_RequestUnknownAndKnown(t *testing.T) {
 		t.Fatalf("bad mail: %+v", msg)
 	}
 
-	// Second request invalidates prior unused tokens.
+	// Second request invalidates prior unused tokens; prior raw token must fail Confirm.
+	firstTok := extractToken(t, rec.Messages[0].Body)
 	rec.Messages = nil
 	if err := svc.Request(context.Background(), email); err != nil {
 		t.Fatal(err)
 	}
 	if len(rec.Messages) != 1 {
 		t.Fatal("expected second mail")
+	}
+	if err := svc.Confirm(context.Background(), firstTok, "password456", "password456"); !errors.Is(err, pwreset.ErrInvalidToken) {
+		t.Fatalf("prior token must be invalid after re-request: %v", err)
+	}
+	secondTok := extractToken(t, rec.Messages[0].Body)
+	if err := svc.Confirm(context.Background(), secondTok, "password456", "password456"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestService_RequestUnknownMintsToken(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	rec := &mailer.RecordingMailer{}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	svc := newSvc(t, st, rec, &now)
+	var mints atomic.Int32
+	svc.GenerateToken = func() (string, string, error) {
+		mints.Add(1)
+		return "raw", tokenhash.Hash("raw"), nil
+	}
+	if err := svc.Request(context.Background(), "nobody@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if mints.Load() != 1 {
+		t.Fatalf("unknown email must mint/hash a dummy token, got %d", mints.Load())
+	}
+}
+
+func TestService_RequestDeliveryAndStoreFailuresAck(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	email := "fail-" + uuid.NewString()[:8] + "@example.com"
+	if _, err := createuser.Run(context.Background(), st, email, "password123", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs []string
+	failMail := &mailer.RecordingMailer{Err: errors.New("smtp down")}
+	svcMail := newSvc(t, st, failMail, &now)
+	svcMail.Log = func(format string, args ...any) {
+		logs = append(logs, format)
+	}
+	if err := svcMail.Request(context.Background(), email); err != nil {
+		t.Fatalf("mailer failure must still ack: %v", err)
+	}
+	if err := svcMail.Request(context.Background(), "unknown-"+uuid.NewString()[:8]+"@example.com"); err != nil {
+		t.Fatalf("unknown must ack: %v", err)
+	}
+	if len(logs) == 0 {
+		t.Fatal("expected server-side log on send failure")
+	}
+
+	logs = nil
+	failStore := &failingResetCreateStore{Store: st, err: errors.New("create failed")}
+	svcStore := newSvc(t, failStore, &mailer.RecordingMailer{}, &now)
+	svcStore.Log = func(format string, args ...any) {
+		logs = append(logs, format)
+	}
+	if err := svcStore.Request(context.Background(), email); err != nil {
+		t.Fatalf("store failure must still ack: %v", err)
+	}
+	if len(logs) == 0 {
+		t.Fatal("expected server-side log on store failure")
 	}
 }
 
@@ -178,6 +245,58 @@ func TestService_ConfirmHappyAndFailures(t *testing.T) {
 	}
 }
 
+func TestService_ConfirmRevokeFailureRollsBack(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	rec := &mailer.RecordingMailer{}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	svc := newSvc(t, st, rec, &now)
+	email := "rb-" + uuid.NewString()[:8] + "@example.com"
+	user, err := createuser.CreateParent(context.Background(), st, email, "password123", "", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ses, _, err := createuser.IssueSession(context.Background(), st, user, now, createuser.SessionTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Request(context.Background(), email); err != nil {
+		t.Fatal(err)
+	}
+	tok := extractToken(t, rec.Messages[0].Body)
+
+	before, err := st.Users().GetByID(context.Background(), user.TenantID, user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.ConfirmFailStep = "sessions"
+	if err := svc.Confirm(context.Background(), tok, "password456", "password456"); err == nil {
+		t.Fatal("expected confirm failure")
+	}
+	after, err := st.Users().GetByID(context.Background(), user.TenantID, user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.PasswordHash != before.PasswordHash {
+		t.Fatal("password must be unchanged after revoke failure")
+	}
+	ses2, err := st.Sessions().GetByID(context.Background(), ses.ID)
+	if err != nil || ses2.RevokedAt != nil {
+		t.Fatalf("session must remain active: %v %+v", err, ses2)
+	}
+	st.ConfirmFailStep = ""
+	if err := svc.Confirm(context.Background(), tok, "password456", "password456"); err != nil {
+		t.Fatalf("token must remain usable after rolled-back confirm: %v", err)
+	}
+	got, err := st.Users().GetByID(context.Background(), user.TenantID, user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !password.VerifyOrDummy(got.PasswordHash, "password456") {
+		t.Fatal("retry confirm should update password")
+	}
+}
+
 func TestService_Disabled(t *testing.T) {
 	t.Parallel()
 	svc := &pwreset.Service{}
@@ -202,4 +321,32 @@ func extractToken(t *testing.T, body string) string {
 		return rest
 	}
 	return rest[:end]
+}
+
+// failingResetCreateStore forces PasswordResets().Create to fail.
+type failingResetCreateStore struct {
+	store.Store
+	err error
+}
+
+func (f *failingResetCreateStore) PasswordResets() store.PasswordResetStore {
+	return failingResetCreate{inner: f.Store.PasswordResets(), err: f.err}
+}
+
+type failingResetCreate struct {
+	inner store.PasswordResetStore
+	err   error
+}
+
+func (f failingResetCreate) Create(context.Context, *store.PasswordResetToken) error {
+	return f.err
+}
+func (f failingResetCreate) GetByHash(ctx context.Context, hash string) (*store.PasswordResetToken, error) {
+	return f.inner.GetByHash(ctx, hash)
+}
+func (f failingResetCreate) MarkUsed(ctx context.Context, id string, at time.Time) error {
+	return f.inner.MarkUsed(ctx, id, at)
+}
+func (f failingResetCreate) InvalidateUnusedForUser(ctx context.Context, userID string, at time.Time, exceptID string) error {
+	return f.inner.InvalidateUnusedForUser(ctx, userID, at, exceptID)
 }

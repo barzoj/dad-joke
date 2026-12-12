@@ -315,7 +315,45 @@ func TestIntegration_PasswordResetAndRevokeAll(t *testing.T) {
 	if err != nil || r2.RevokedAt == nil {
 		t.Fatalf("oauth revoke all: %v %+v", err, r2)
 	}
-	if err := st.PasswordResets().InvalidateUnusedForUser(ctx, user.ID, now); err != nil {
+	if err := st.PasswordResets().InvalidateUnusedForUser(ctx, user.ID, now, ""); err != nil {
 		t.Fatal(err)
+	}
+
+	// Atomic confirm: second token + session/oauth remain consistent.
+	tok2 := &store.PasswordResetToken{
+		UserID: user.ID, TenantID: ten.ID, TokenHash: "th2-" + uuid.NewString(),
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}
+	if err := st.PasswordResets().Create(ctx, tok2); err != nil {
+		t.Fatal(err)
+	}
+	_, sesHash2, err := tokenhash.GenerateSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sesFresh := &store.Session{
+		UserID: user.ID, TenantID: ten.ID, Hash: sesHash2,
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}
+	if err := st.Sessions().Create(ctx, sesFresh); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ConfirmPasswordReset(ctx, store.PasswordResetConfirm{
+		TokenID: tok2.ID, UserID: user.ID, TenantID: ten.ID,
+		NewPasswordHash: "atomic-hash", At: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	u3, err := st.Users().GetByID(ctx, ten.ID, user.ID)
+	if err != nil || u3.PasswordHash != "atomic-hash" {
+		t.Fatalf("atomic password: %v %+v", err, u3)
+	}
+	got2, err := st.PasswordResets().GetByHash(ctx, tok2.TokenHash)
+	if err != nil || got2.UsedAt == nil {
+		t.Fatalf("atomic mark used: %v %+v", err, got2)
+	}
+	sesFresh2, err := st.Sessions().GetByID(ctx, sesFresh.ID)
+	if err != nil || sesFresh2.RevokedAt == nil {
+		t.Fatalf("atomic session revoke: %v %+v", err, sesFresh2)
 	}
 }

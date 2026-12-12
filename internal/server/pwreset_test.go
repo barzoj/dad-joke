@@ -3,6 +3,7 @@ package server_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -146,6 +147,77 @@ func TestPasswordReset_UnknownEmailSameResponse(t *testing.T) {
 	if len(rec.Messages) != 1 {
 		t.Fatalf("expected one email for known address, got %d", len(rec.Messages))
 	}
+}
+
+func TestPasswordReset_FailingMailerAndStoreSameResponse(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	known := "fail-" + uuid.NewString()[:8] + "@example.com"
+	if _, err := createuser.Run(context.Background(), st, known, "password123", ""); err != nil {
+		t.Fatal(err)
+	}
+	unknown := "nobody-" + uuid.NewString()[:8] + "@example.com"
+
+	failMail := &mailer.RecordingMailer{Err: errors.New("smtp unavailable")}
+	baseMail, _ := startPWResetServer(t, st, failMail, server.Config{})
+	codeKnown, _, bodyKnown := doJSON(t, http.MethodPost, baseMail+"/v1/auth/password-reset/request", "", map[string]any{
+		"email": known,
+	})
+	codeUnknown, _, bodyUnknown := doJSON(t, http.MethodPost, baseMail+"/v1/auth/password-reset/request", "", map[string]any{
+		"email": unknown,
+	})
+	if codeKnown != 200 || codeUnknown != 200 {
+		t.Fatalf("mailer fail status known=%d unknown=%d", codeKnown, codeUnknown)
+	}
+	if string(bodyKnown) != string(bodyUnknown) {
+		t.Fatalf("mailer fail bodies must match known=%s unknown=%s", bodyKnown, bodyUnknown)
+	}
+
+	failStore := &failingPWResetCreateStore{Store: memory.New(), err: errors.New("token store down")}
+	if _, err := createuser.Run(context.Background(), failStore, known, "password123", ""); err != nil {
+		t.Fatal(err)
+	}
+	baseStore, _ := startPWResetServer(t, failStore, &mailer.RecordingMailer{}, server.Config{})
+	codeKnown, _, bodyKnown = doJSON(t, http.MethodPost, baseStore+"/v1/auth/password-reset/request", "", map[string]any{
+		"email": known,
+	})
+	codeUnknown, _, bodyUnknown = doJSON(t, http.MethodPost, baseStore+"/v1/auth/password-reset/request", "", map[string]any{
+		"email": unknown,
+	})
+	if codeKnown != 200 || codeUnknown != 200 {
+		t.Fatalf("store fail status known=%d unknown=%d", codeKnown, codeUnknown)
+	}
+	if string(bodyKnown) != string(bodyUnknown) {
+		t.Fatalf("store fail bodies must match known=%s unknown=%s", bodyKnown, bodyUnknown)
+	}
+}
+
+// failingPWResetCreateStore forces PasswordResets().Create to fail.
+type failingPWResetCreateStore struct {
+	store.Store
+	err error
+}
+
+func (f *failingPWResetCreateStore) PasswordResets() store.PasswordResetStore {
+	return failingPWResetCreate{inner: f.Store.PasswordResets(), err: f.err}
+}
+
+type failingPWResetCreate struct {
+	inner store.PasswordResetStore
+	err   error
+}
+
+func (f failingPWResetCreate) Create(context.Context, *store.PasswordResetToken) error {
+	return f.err
+}
+func (f failingPWResetCreate) GetByHash(ctx context.Context, hash string) (*store.PasswordResetToken, error) {
+	return f.inner.GetByHash(ctx, hash)
+}
+func (f failingPWResetCreate) MarkUsed(ctx context.Context, id string, at time.Time) error {
+	return f.inner.MarkUsed(ctx, id, at)
+}
+func (f failingPWResetCreate) InvalidateUnusedForUser(ctx context.Context, userID string, at time.Time, exceptID string) error {
+	return f.inner.InvalidateUnusedForUser(ctx, userID, at, exceptID)
 }
 
 func TestPasswordReset_DisabledWithoutMailer(t *testing.T) {
