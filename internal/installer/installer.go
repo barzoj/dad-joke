@@ -29,8 +29,9 @@ type Installer interface {
 }
 
 // EnrollFunc verifies an agent token against AgentAPI (POST /v1/heartbeat).
+// appliedPolicyVersion is the local manifest applied_version (0 if none).
 // Tests inject a stub; production uses enroll.Verify.
-type EnrollFunc func(ctx context.Context, cfg config.Config) error
+type EnrollFunc func(ctx context.Context, cfg config.Config, appliedPolicyVersion int32) error
 
 // Options configures a Service installer.
 type Options struct {
@@ -262,8 +263,9 @@ func (s *Service) Install(ctx context.Context, opts InstallOptions) (InstallOutc
 	// Enroll check before registering/starting the service so a rejected token
 	// never leaves DadJoke Running with silent 401 heartbeats.
 	if opts.TokenSet && strings.TrimSpace(cfg.BackendURL) != "" {
-		s.host.Log("install: verifying agent token with backend")
-		if err := s.enroll(ctx, cfg); err != nil {
+		applied := s.localAppliedPolicyVersion()
+		s.host.Log("install: verifying agent token with backend (applied_policy_version=%d)", applied)
+		if err := s.enroll(ctx, cfg, applied); err != nil {
 			return rollback(err)
 		}
 	}

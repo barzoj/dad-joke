@@ -22,7 +22,12 @@ import (
 // no-op. HTTP 401/403 returns a clear rejection error; any other non-200 or
 // transport failure also fails closed so install does not leave a silently
 // broken service.
-func Verify(ctx context.Context, cfg config.Config) error {
+//
+// appliedPolicyVersion is reported on the heartbeat so a reinstall/token
+// rotation does not wipe the server's stored applied version (heartbeat upsert
+// replaces that field). Pass the local policy manifest's applied_version, or 0
+// on first enroll.
+func Verify(ctx context.Context, cfg config.Config, appliedPolicyVersion int32) error {
 	backend := strings.TrimSpace(cfg.BackendURL)
 	if backend == "" {
 		return nil
@@ -57,7 +62,7 @@ func Verify(ctx context.Context, cfg config.Config) error {
 		AgentVersion:         buildinfo.Version,
 		Hostname:             hostname,
 		OsVersion:            osVersion(),
-		AppliedPolicyVersion: 0,
+		AppliedPolicyVersion: appliedPolicyVersion,
 		TimeZone:             zone,
 		UtcOffsetMinutes:     &offset,
 	}

@@ -2,7 +2,9 @@ package installer
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/barzoj/dad-joke/internal/config"
@@ -183,4 +185,26 @@ func (s *Service) ensureConfig(opts InstallOptions) (out InstallOutcome, cfg con
 	}
 	s.host.Log("install: updated config %s (token=%s)", s.paths.ConfigPath, out.TokenStatus)
 	return out, cfg, previous, true, nil
+}
+
+// localAppliedPolicyVersion reads applied_version from the on-disk policy
+// manifest (ProgramData\DadJoke\policy\state.json). Missing/unreadable → 0 so
+// enroll heartbeats do not invent a version, and reinstalls preserve the
+// server's applied version when the manifest is still present.
+func (s *Service) localAppliedPolicyVersion() int32 {
+	path := filepath.Join(s.paths.DataDir, "policy", "state.json")
+	raw, err := s.host.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		return 0
+	}
+	var m struct {
+		AppliedVersion int32 `json:"applied_version"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return 0
+	}
+	if m.AppliedVersion < 0 {
+		return 0
+	}
+	return m.AppliedVersion
 }

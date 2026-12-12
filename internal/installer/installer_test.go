@@ -572,7 +572,7 @@ func TestInstallEnrollFailureRollsBack(t *testing.T) {
 	h.files[h.exePath] = []byte("bin")
 	s := NewService(Options{
 		Host: h, Paths: paths, RequireElevated: true, StartTimeout: time.Second,
-		Enroll: func(context.Context, config.Config) error {
+		Enroll: func(context.Context, config.Config, int32) error {
 			return errors.New("enroll: agent token rejected by server (HTTP 401)")
 		},
 	})
@@ -588,6 +588,33 @@ func TestInstallEnrollFailureRollsBack(t *testing.T) {
 	}
 	if h.files[paths.ConfigPath] != nil {
 		t.Fatalf("config left after enroll rollback: %s", h.files[paths.ConfigPath])
+	}
+}
+
+func TestInstallEnrollPassesLocalAppliedVersion(t *testing.T) {
+	t.Parallel()
+	paths := testPaths(t)
+	h := newMockHost()
+	h.exePath = filepath.Join(t.TempDir(), "source.exe")
+	h.files[h.exePath] = []byte("bin")
+	h.dirs[filepath.Join(paths.DataDir, "policy")] = true
+	h.files[filepath.Join(paths.DataDir, "policy", "state.json")] = []byte(`{"schema":1,"applied_version":42,"machine":[],"users":{}}`)
+	var gotApplied int32 = -1
+	s := NewService(Options{
+		Host: h, Paths: paths, RequireElevated: true, StartTimeout: time.Second,
+		Enroll: func(_ context.Context, _ config.Config, applied int32) error {
+			gotApplied = applied
+			return nil
+		},
+	})
+	if _, err := s.Install(context.Background(), InstallOptions{
+		TokenSet: true, Token: "dj_agt_" + strings.Repeat("ee", 32),
+		BackendURLSet: true, BackendURL: "http://127.0.0.1:9",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if gotApplied != 42 {
+		t.Fatalf("enroll applied_policy_version = %d, want 42", gotApplied)
 	}
 }
 
