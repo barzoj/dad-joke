@@ -130,20 +130,16 @@ func (s *Server) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ru, err := url.Parse(p.RedirectURI)
-	if err != nil {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "redirect_uri invalid")
+	trusted, ok := matchRedirectURI(client, p.RedirectURI)
+	if !ok {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "redirect_uri mismatch")
 		return
 	}
-	q := ru.Query()
-	q.Set("code", rawCode)
-	if p.State != "" {
-		q.Set("state", p.State)
-	}
-	ru.RawQuery = q.Encode()
 	http.SetCookie(w, s.clearCSRFCookie())
-	// redirect_uri was exact-matched to a registered client URI above.
-	http.Redirect(w, r, ru.String(), http.StatusFound) // #nosec G710 -- allowlisted redirect_uri
+	redirectWithQuery(w, r, trusted, map[string]string{
+		"code":  rawCode,
+		"state": p.State,
+	})
 }
 
 type authorizeError struct {
@@ -156,22 +152,39 @@ type authorizeError struct {
 
 func (s *Server) writeAuthorizeError(w http.ResponseWriter, r *http.Request, e *authorizeError) {
 	if e.redirectURI != "" {
-		ru, err := url.Parse(e.redirectURI)
-		if err == nil {
-			q := ru.Query()
-			q.Set("error", e.code)
-			if e.desc != "" {
-				q.Set("error_description", e.desc)
-			}
-			if e.state != "" {
-				q.Set("state", e.state)
-			}
-			ru.RawQuery = q.Encode()
-			http.Redirect(w, r, ru.String(), http.StatusFound) // #nosec G710 -- allowlisted redirect_uri
+		q := map[string]string{"error": e.code}
+		if e.desc != "" {
+			q["error_description"] = e.desc
+		}
+		if e.state != "" {
+			q["state"] = e.state
+		}
+		if redirectWithQuery(w, r, e.redirectURI, q) {
 			return
 		}
 	}
 	writeOAuthError(w, e.status, e.code, e.desc)
+}
+
+// redirectWithQuery sends a 302 to baseURI (must already be an exact registered
+// client redirect_uri) with the given query parameters. Returns false if baseURI
+// is not a valid absolute URL.
+func redirectWithQuery(w http.ResponseWriter, r *http.Request, baseURI string, params map[string]string) bool {
+	ru, err := url.Parse(baseURI)
+	if err != nil || ru.Scheme == "" || ru.Host == "" {
+		return false
+	}
+	q := ru.Query()
+	for k, v := range params {
+		if v == "" {
+			continue
+		}
+		q.Set(k, v)
+	}
+	ru.RawQuery = q.Encode()
+	// Location is derived from an exact-matched registered redirect_uri.
+	http.Redirect(w, r, ru.String(), http.StatusFound) // #nosec G710 -- allowlisted redirect_uri
+	return true
 }
 
 func (s *Server) loadAuthorizeParams(r *http.Request, values interface {
@@ -199,14 +212,17 @@ func (s *Server) loadAuthorizeParams(r *http.Request, values interface {
 		}
 		return p, nil, &authorizeError{status: http.StatusServiceUnavailable, code: "server_error", desc: "client lookup failed"}
 	}
-	if p.RedirectURI == "" || !redirectURIAllowed(client, p.RedirectURI) {
+	trustedRedirect, ok := matchRedirectURI(client, p.RedirectURI)
+	if p.RedirectURI == "" || !ok {
 		// Do not redirect to an untrusted URI.
 		return p, nil, &authorizeError{status: http.StatusBadRequest, code: "invalid_request", desc: "redirect_uri mismatch"}
 	}
+	// Prefer the registered string so redirects are not data-dependent on raw input.
+	p.RedirectURI = trustedRedirect
 	if p.CodeChallenge == "" || p.CodeChallengeMethod != "S256" {
 		return p, nil, &authorizeError{
 			status: http.StatusBadRequest, code: "invalid_request", desc: "PKCE S256 required",
-			redirectURI: p.RedirectURI, state: p.State,
+			redirectURI: trustedRedirect, state: p.State,
 		}
 	}
 	wantResource := s.MCPResource()
@@ -216,7 +232,7 @@ func (s *Server) loadAuthorizeParams(r *http.Request, values interface {
 	if !resourceEqual(p.Resource, wantResource) {
 		return p, nil, &authorizeError{
 			status: http.StatusBadRequest, code: "invalid_target", desc: "resource must be the MCP endpoint",
-			redirectURI: p.RedirectURI, state: p.State,
+			redirectURI: trustedRedirect, state: p.State,
 		}
 	}
 	p.Resource = wantResource
@@ -225,7 +241,7 @@ func (s *Server) loadAuthorizeParams(r *http.Request, values interface {
 			if sc != defaultScope {
 				return p, nil, &authorizeError{
 					status: http.StatusBadRequest, code: "invalid_scope", desc: "unsupported scope",
-					redirectURI: p.RedirectURI, state: p.State,
+					redirectURI: trustedRedirect, state: p.State,
 				}
 			}
 		}
@@ -233,13 +249,15 @@ func (s *Server) loadAuthorizeParams(r *http.Request, values interface {
 	return p, client, nil
 }
 
-func redirectURIAllowed(c *store.OAuthClient, uri string) bool {
+// matchRedirectURI returns the registered redirect URI string when uri exactly
+// matches a client registration entry (OAuth exact-match, no open redirect).
+func matchRedirectURI(c *store.OAuthClient, uri string) (string, bool) {
 	for _, u := range c.RedirectURIs {
 		if u == uri {
-			return true
+			return u, true
 		}
 	}
-	return false
+	return "", false
 }
 
 func resourceEqual(a, b string) bool {
