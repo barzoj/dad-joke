@@ -384,7 +384,7 @@ func TestPasswordReset_RateLimit(t *testing.T) {
 		Clock:                func() time.Time { return clock.UTC() },
 	})
 
-	code, hdr, _ := doJSON(t, http.MethodPost, base+"/v1/auth/password-reset/request", "", map[string]any{
+	code, _, _ := doJSON(t, http.MethodPost, base+"/v1/auth/password-reset/request", "", map[string]any{
 		"email": "a@example.com",
 	})
 	if code != 200 {

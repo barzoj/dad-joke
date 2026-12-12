@@ -246,3 +246,76 @@ func TestIntegration_SessionRevokeIdempotent(t *testing.T) {
 		t.Fatalf("revoked session: %v %+v", err, got)
 	}
 }
+
+func TestIntegration_PasswordResetAndRevokeAll(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	ten := &store.Tenant{Name: "pwreset-" + uuid.NewString()[:8]}
+	if err := st.Tenants().Create(ctx, ten); err != nil {
+		t.Fatal(err)
+	}
+	user := &store.User{TenantID: ten.ID, Email: "pw-" + uuid.NewString()[:8] + "@example.com", PasswordHash: "old"}
+	if err := st.Users().Create(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	_, sesHash, err := tokenhash.GenerateSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	ses := &store.Session{
+		UserID: user.ID, TenantID: ten.ID, Hash: sesHash,
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}
+	if err := st.Sessions().Create(ctx, ses); err != nil {
+		t.Fatal(err)
+	}
+	refresh := &store.OAuthToken{
+		Kind: store.OAuthTokenKindRefresh, Hash: "rh-" + uuid.NewString(), Prefix: "dj_ort_xx",
+		ClientID: "c", UserID: user.ID, TenantID: ten.ID, ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}
+	if err := st.OAuthTokens().Create(ctx, refresh); err != nil {
+		t.Fatal(err)
+	}
+	tok := &store.PasswordResetToken{
+		UserID: user.ID, TenantID: ten.ID, TokenHash: "th-" + uuid.NewString(),
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}
+	if err := st.PasswordResets().Create(ctx, tok); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.PasswordResets().GetByHash(ctx, tok.TokenHash)
+	if err != nil || got.ID != tok.ID {
+		t.Fatalf("get by hash: %v %+v", err, got)
+	}
+	if err := st.PasswordResets().MarkUsed(ctx, tok.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PasswordResets().MarkUsed(ctx, tok.ID, now); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("reuse: %v", err)
+	}
+	if err := st.Users().UpdatePasswordHash(ctx, ten.ID, user.ID, "new-hash"); err != nil {
+		t.Fatal(err)
+	}
+	u2, err := st.Users().GetByID(ctx, ten.ID, user.ID)
+	if err != nil || u2.PasswordHash != "new-hash" {
+		t.Fatalf("password update: %v %+v", err, u2)
+	}
+	if err := st.Sessions().RevokeAllForUser(ctx, user.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	ses2, err := st.Sessions().GetByID(ctx, ses.ID)
+	if err != nil || ses2.RevokedAt == nil {
+		t.Fatalf("sessions revoke all: %v %+v", err, ses2)
+	}
+	if err := st.OAuthTokens().RevokeAllForUser(ctx, user.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	r2, err := st.OAuthTokens().GetByID(ctx, refresh.ID)
+	if err != nil || r2.RevokedAt == nil {
+		t.Fatalf("oauth revoke all: %v %+v", err, r2)
+	}
+	if err := st.PasswordResets().InvalidateUnusedForUser(ctx, user.ID, now); err != nil {
+		t.Fatal(err)
+	}
+}
