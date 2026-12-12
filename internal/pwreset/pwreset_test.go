@@ -3,6 +3,7 @@ package pwreset_test
 import (
 	"context"
 	"errors"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -63,6 +64,18 @@ func TestService_EnabledAndResetURL(t *testing.T) {
 	u := svc.ResetURL("abc")
 	if u != "http://pwreset.test.invalid/oauth/reset-password?token=abc" {
 		t.Fatalf("url=%q", u)
+	}
+	extra := url.Values{"client_id": {"cid"}, "state": {"s1"}, "token": {"ignore-me"}}
+	u2 := svc.ResetURL("abc", extra)
+	parsed, err := url.Parse(u2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Query().Get("token") != "abc" || parsed.Query().Get("client_id") != "cid" || parsed.Query().Get("state") != "s1" {
+		t.Fatalf("extra query url=%q", u2)
+	}
+	if !strings.HasPrefix(parsed.RawQuery, "token=abc&") {
+		t.Fatalf("token must be first query key: %q", parsed.RawQuery)
 	}
 }
 

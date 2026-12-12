@@ -79,10 +79,22 @@ func TestOAuthSignup_HappyPathCreatesSessionAndContinuesAuthorize(t *testing.T) 
 	}
 	sBody, _ := io.ReadAll(s1.Body)
 	_ = s1.Body.Close()
+	signupHTML := string(sBody)
 	if s1.StatusCode != 200 {
-		t.Fatalf("signup get status=%d body=%s", s1.StatusCode, sBody)
+		t.Fatalf("signup get status=%d body=%s", s1.StatusCode, signupHTML)
 	}
-	csrf := formValue(string(sBody), "csrf")
+	back := hrefAttr(signupHTML, "Already have an account? Sign in")
+	if !strings.HasPrefix(back, "/oauth/authorize?") {
+		t.Fatalf("signup back link landing: %q", back)
+	}
+	bu, err := url.Parse(back)
+	if err != nil || bu.Query().Get("client_id") != clientID || bu.Query().Get("state") != "signup-state" {
+		t.Fatalf("signup back link params: %q", back)
+	}
+	if strings.Contains(signupHTML, `href="/oauth/authorize"`) {
+		t.Fatalf("signup must not link bare authorize: %s", signupHTML)
+	}
+	csrf := formValue(signupHTML, "csrf")
 	if csrf == "" {
 		t.Fatal("missing csrf on signup form")
 	}
@@ -461,5 +473,39 @@ func TestOAuthSignup_RateLimit(t *testing.T) {
 	}
 	if _, err := st.Users().GetByEmail(t.Context(), limitedEmail); err == nil {
 		t.Fatal("rate-limited signup must not create account")
+	}
+}
+
+func TestOAuthSignup_StandaloneSuccessLanding(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	public := "http://oauth.test.invalid"
+	on := true
+	base, _ := startOAuthServerCfg(t, st, server.Config{PublicBaseURL: public, AllowSignup: &on})
+	jar, _ := cookiejar.New(nil)
+	c := &http.Client{Jar: jar}
+	g1, err := c.Get(base + "/oauth/signup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := io.ReadAll(g1.Body)
+	_ = g1.Body.Close()
+	csrf := formValue(string(b1), "csrf")
+	email := "standalone-signup-" + uuid.NewString()[:8] + "@example.com"
+	post, err := c.PostForm(base+"/oauth/signup", url.Values{
+		"csrf": {csrf}, "email": {email},
+		"password": {"password123"}, "password_confirm": {"password123"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(post.Body)
+	_ = post.Body.Close()
+	success := string(body)
+	if post.StatusCode != 200 || !strings.Contains(success, "Account created") {
+		t.Fatalf("standalone signup status=%d body=%s", post.StatusCode, success)
+	}
+	if hasMetaRefresh(success) || hasBareAuthorize(success) || strings.Contains(success, "/oauth/authorize") {
+		t.Fatalf("standalone signup success must not link/refresh authorize: %s", success)
 	}
 }

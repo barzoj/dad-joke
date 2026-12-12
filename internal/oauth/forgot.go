@@ -4,6 +4,7 @@ import (
 	"errors"
 	"html/template"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -12,17 +13,77 @@ import (
 )
 
 type forgotView struct {
-	CSRF    string
-	Error   string
-	Sent    bool
-	LoginURL string
+	ClientID            string
+	RedirectURI         string
+	State               string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	Resource            string
+	Scope               string
+	ResponseType        string
+	CSRF                string
+	Error               string
+	Sent                bool
+	LoginURL            string
+	HasAuthorize        bool
 }
 
 type resetView struct {
-	CSRF    string
-	Token   string
-	Error   string
-	LoginURL string
+	ClientID            string
+	RedirectURI         string
+	State               string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	Resource            string
+	Scope               string
+	ResponseType        string
+	CSRF                string
+	Token               string
+	Error               string
+	LoginURL            string
+	HasAuthorize        bool
+}
+
+func forgotViewFromParams(p authorizeParams, csrf, errMsg string, sent, hasAuthorize bool) forgotView {
+	v := forgotView{
+		ClientID:            p.ClientID,
+		RedirectURI:         p.RedirectURI,
+		State:               p.State,
+		CodeChallenge:       p.CodeChallenge,
+		CodeChallengeMethod: p.CodeChallengeMethod,
+		Resource:            p.Resource,
+		Scope:               p.Scope,
+		ResponseType:        "code",
+		CSRF:                csrf,
+		Error:               errMsg,
+		Sent:                sent,
+		HasAuthorize:        hasAuthorize,
+	}
+	if hasAuthorize {
+		v.LoginURL = "/oauth/authorize?" + authorizeQuery(p).Encode()
+	}
+	return v
+}
+
+func resetViewFromParams(p authorizeParams, csrf, token, errMsg string, hasAuthorize bool) resetView {
+	v := resetView{
+		ClientID:            p.ClientID,
+		RedirectURI:         p.RedirectURI,
+		State:               p.State,
+		CodeChallenge:       p.CodeChallenge,
+		CodeChallengeMethod: p.CodeChallengeMethod,
+		Resource:            p.Resource,
+		Scope:               p.Scope,
+		ResponseType:        "code",
+		CSRF:                csrf,
+		Token:               token,
+		Error:               errMsg,
+		HasAuthorize:        hasAuthorize,
+	}
+	if hasAuthorize {
+		v.LoginURL = "/oauth/authorize?" + authorizeQuery(p).Encode()
+	}
+	return v
 }
 
 var forgotTmpl = template.Must(template.New("oauth-forgot").Parse(`<!DOCTYPE html>
@@ -59,12 +120,20 @@ var forgotTmpl = template.Must(template.New("oauth-forgot").Parse(`<!DOCTYPE htm
   {{if not .Sent}}
   <form method="post" action="/oauth/forgot-password" autocomplete="on">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="response_type" value="{{.ResponseType}}">
+    <input type="hidden" name="client_id" value="{{.ClientID}}">
+    <input type="hidden" name="redirect_uri" value="{{.RedirectURI}}">
+    <input type="hidden" name="state" value="{{.State}}">
+    <input type="hidden" name="code_challenge" value="{{.CodeChallenge}}">
+    <input type="hidden" name="code_challenge_method" value="{{.CodeChallengeMethod}}">
+    <input type="hidden" name="resource" value="{{.Resource}}">
+    <input type="hidden" name="scope" value="{{.Scope}}">
     <label for="email">Email</label>
     <input id="email" name="email" type="email" required autocomplete="username">
     <button type="submit">Send reset link</button>
   </form>
   {{end}}
-  <p class="login"><a href="{{.LoginURL}}">Back to sign in</a></p>
+  {{if .LoginURL}}<p class="login"><a href="{{.LoginURL}}">Back to sign in</a></p>{{end}}
 </main>
 </body>
 </html>`))
@@ -100,6 +169,14 @@ var resetTmpl = template.Must(template.New("oauth-reset").Parse(`<!DOCTYPE html>
   <form method="post" action="/oauth/reset-password" autocomplete="on">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <input type="hidden" name="token" value="{{.Token}}">
+    <input type="hidden" name="response_type" value="{{.ResponseType}}">
+    <input type="hidden" name="client_id" value="{{.ClientID}}">
+    <input type="hidden" name="redirect_uri" value="{{.RedirectURI}}">
+    <input type="hidden" name="state" value="{{.State}}">
+    <input type="hidden" name="code_challenge" value="{{.CodeChallenge}}">
+    <input type="hidden" name="code_challenge_method" value="{{.CodeChallengeMethod}}">
+    <input type="hidden" name="resource" value="{{.Resource}}">
+    <input type="hidden" name="scope" value="{{.Scope}}">
     <label for="password">New password</label>
     <input id="password" name="password" type="password" required autocomplete="new-password" minlength="8">
     <label for="password_confirm">Confirm password</label>
@@ -131,13 +208,16 @@ var resetSuccessTmpl = template.Must(template.New("oauth-reset-ok").Parse(`<!DOC
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="0;url={{.LoginURL}}">
 <title>Dad Joke — Password updated</title>
 </head>
 <body>
 <main>
   <h1>Password updated</h1>
-  <p>Your password was changed. All web sessions and OAuth tokens for this account were revoked. <a href="{{.LoginURL}}">Sign in</a>.</p>
+  {{if .HasAuthorize}}
+  <p>Your password was changed. All web sessions and OAuth tokens for this account were revoked. <a href="{{.LoginURL}}">Sign in</a> to finish connecting your client.</p>
+  {{else}}
+  <p>Password changed. Return to your app or client to sign in. All web sessions and OAuth tokens for this account were revoked.</p>
+  {{end}}
 </main>
 </body>
 </html>`))
@@ -146,9 +226,35 @@ func (s *Server) passwordResetEnabled() bool {
 	return s.pwreset != nil && s.pwreset.Enabled()
 }
 
+func authorizeInfraError(e *authorizeError) bool {
+	return e != nil && (e.status >= http.StatusInternalServerError || e.code == "server_error")
+}
+
+// loadResetAuthorizeParams validates pending authorize params when present.
+// Client/validation errors fall back to standalone so a still-valid reset token
+// remains usable. Store/infra failures (5xx / server_error) are returned so the
+// caller can surface them instead of silently dropping OAuth resume.
+func (s *Server) loadResetAuthorizeParams(r *http.Request, values interface {
+	Get(string) string
+}) (authorizeParams, bool, *authorizeError) {
+	p, _, hasAuthorize, errResp := s.loadOptionalAuthorizeParams(r, values)
+	if errResp == nil {
+		return p, hasAuthorize, nil
+	}
+	if authorizeInfraError(errResp) {
+		return authorizeParams{}, false, errResp
+	}
+	return authorizeParams{}, false, nil
+}
+
 func (s *Server) handleForgotGet(w http.ResponseWriter, r *http.Request) {
 	if !s.passwordResetEnabled() {
 		s.renderResetDisabled(w)
+		return
+	}
+	p, hasAuthorize, errResp := s.loadResetAuthorizeParams(r, r.URL.Query())
+	if errResp != nil {
+		s.writeAuthorizeError(w, r, errResp)
 		return
 	}
 	csrf, err := newCSRF()
@@ -157,7 +263,7 @@ func (s *Server) handleForgotGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-	s.renderForgot(w, http.StatusOK, forgotView{CSRF: csrf, LoginURL: "/oauth/authorize"})
+	s.renderForgot(w, http.StatusOK, forgotViewFromParams(p, csrf, "", false, hasAuthorize))
 }
 
 func (s *Server) handleForgotPost(w http.ResponseWriter, r *http.Request) {
@@ -174,6 +280,12 @@ func (s *Server) handleForgotPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	p, hasAuthorize, errResp := s.loadResetAuthorizeParams(r, r.Form)
+	if errResp != nil {
+		s.writeAuthorizeError(w, r, errResp)
+		return
+	}
+
 	if s.pwresetLimit != nil {
 		ipKey := "pwreset:ip:" + clientIP(r)
 		if retry, ok := s.pwresetLimit.Allow(ipKey); !ok {
@@ -184,23 +296,23 @@ func (s *Server) handleForgotPost(w http.ResponseWriter, r *http.Request) {
 				secs = 1
 			}
 			w.Header().Set("Retry-After", strconv.Itoa(secs))
-			s.renderForgot(w, http.StatusTooManyRequests, forgotView{
-				CSRF: csrf, Error: "too many reset requests", LoginURL: "/oauth/authorize",
-			})
+			s.renderForgot(w, http.StatusTooManyRequests, forgotViewFromParams(p, csrf, "too many reset requests", false, hasAuthorize))
 			return
 		}
 	}
 
 	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
-	err := s.pwreset.Request(r.Context(), email)
+	var extra url.Values
+	if hasAuthorize {
+		extra = authorizeQuery(p)
+	}
+	err := s.pwreset.Request(r.Context(), email, extra)
 	if err != nil {
 		switch {
 		case errors.Is(err, pwreset.ErrInvalidEmail):
 			csrf, _ := newCSRF()
 			http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-			s.renderForgot(w, http.StatusOK, forgotView{
-				CSRF: csrf, Error: err.Error(), LoginURL: "/oauth/authorize",
-			})
+			s.renderForgot(w, http.StatusOK, forgotViewFromParams(p, csrf, err.Error(), false, hasAuthorize))
 			return
 		case errors.Is(err, pwreset.ErrDisabled):
 			s.renderResetDisabled(w)
@@ -212,7 +324,7 @@ func (s *Server) handleForgotPost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	http.SetCookie(w, s.clearCSRFCookie())
-	s.renderForgot(w, http.StatusOK, forgotView{Sent: true, LoginURL: "/oauth/authorize"})
+	s.renderForgot(w, http.StatusOK, forgotViewFromParams(p, "", "", true, hasAuthorize))
 }
 
 func (s *Server) handleResetGet(w http.ResponseWriter, r *http.Request) {
@@ -225,13 +337,18 @@ func (s *Server) handleResetGet(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "missing token")
 		return
 	}
+	p, hasAuthorize, errResp := s.loadResetAuthorizeParams(r, r.URL.Query())
+	if errResp != nil {
+		s.writeAuthorizeError(w, r, errResp)
+		return
+	}
 	csrf, err := newCSRF()
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "csrf failed")
 		return
 	}
 	http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-	s.renderResetForm(w, http.StatusOK, resetView{CSRF: csrf, Token: token, LoginURL: "/oauth/authorize"})
+	s.renderResetForm(w, http.StatusOK, resetViewFromParams(p, csrf, token, "", hasAuthorize))
 }
 
 func (s *Server) handleResetPost(w http.ResponseWriter, r *http.Request) {
@@ -247,6 +364,11 @@ func (s *Server) handleResetPost(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "csrf mismatch")
 		return
 	}
+	p, hasAuthorize, errResp := s.loadResetAuthorizeParams(r, r.Form)
+	if errResp != nil {
+		s.writeAuthorizeError(w, r, errResp)
+		return
+	}
 	token := strings.TrimSpace(r.FormValue("token"))
 	pass := r.FormValue("password")
 	confirm := r.FormValue("password_confirm")
@@ -258,9 +380,7 @@ func (s *Server) handleResetPost(w http.ResponseWriter, r *http.Request) {
 			errors.Is(err, pwreset.ErrPasswordTooShort):
 			csrf, _ := newCSRF()
 			http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-			s.renderResetForm(w, http.StatusOK, resetView{
-				CSRF: csrf, Token: token, Error: err.Error(), LoginURL: "/oauth/authorize",
-			})
+			s.renderResetForm(w, http.StatusOK, resetViewFromParams(p, csrf, token, err.Error(), hasAuthorize))
 			return
 		case errors.Is(err, pwreset.ErrDisabled):
 			s.renderResetDisabled(w)
@@ -275,13 +395,10 @@ func (s *Server) handleResetPost(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_ = resetSuccessTmpl.Execute(w, resetView{LoginURL: "/oauth/authorize"})
+	_ = resetSuccessTmpl.Execute(w, resetViewFromParams(p, "", "", "", hasAuthorize))
 }
 
 func (s *Server) renderForgot(w http.ResponseWriter, status int, v forgotView) {
-	if v.LoginURL == "" {
-		v.LoginURL = "/oauth/authorize"
-	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
@@ -289,9 +406,6 @@ func (s *Server) renderForgot(w http.ResponseWriter, status int, v forgotView) {
 }
 
 func (s *Server) renderResetForm(w http.ResponseWriter, status int, v resetView) {
-	if v.LoginURL == "" {
-		v.LoginURL = "/oauth/authorize"
-	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)

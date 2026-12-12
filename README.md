@@ -72,7 +72,7 @@ curl -fsS -X POST http://127.0.0.1:8080/v1/auth/register \
   -d '{"email":"you@example.com","password":"choose-a-strong-password","tenant_name":"home"}'
 ```
 
-With `DAD_JOKE_PUBLIC_BASE_URL` set and `ALLOW_SIGNUP=true`, the OAuth login page also links to `/oauth/signup`. With email delivery configured (SMTP or `DAD_JOKE_PASSWORD_RESET_LOG_LINK`), it links to forgot-password. Auth details: [`docs/FEATURES.md`](docs/FEATURES.md#control-plane--auth).
+With `DAD_JOKE_PUBLIC_BASE_URL` set and `ALLOW_SIGNUP=true`, the OAuth login page also links to `/oauth/signup`. With email delivery configured (SMTP or `DAD_JOKE_PASSWORD_RESET_LOG_LINK`), it links to forgot-password and preserves any pending authorize query through reset so a mid-connect password change can finish at `/oauth/authorize?<params>` (standalone reset lands on a stable “return to your app/client” page with no bare authorize link). Auth details: [`docs/FEATURES.md`](docs/FEATURES.md#control-plane--auth).
 
 Or run the full smoke path the CI job uses (register → PAT → agent token → heartbeat → MCP):
 
