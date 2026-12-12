@@ -17,14 +17,32 @@ import (
 	"time"
 
 	"github.com/barzoj/dad-joke/internal/mailer"
+	"github.com/barzoj/dad-joke/internal/ratelimit"
 	"github.com/barzoj/dad-joke/internal/server"
 	mongostore "github.com/barzoj/dad-joke/internal/store/mongo"
 	"github.com/google/uuid"
 )
 
+// e2eGenerousLimiters returns process-local limiters with a high ceiling so the
+// linux-e2e suite does not flake on product defaults (DCR/login/auth). Product
+// rate-limit code is unchanged; this only configures the live test server.
+func e2eGenerousLimiters(clock func() time.Time) (
+	authFail, mutations, loginFail, dcr, pwReset *ratelimit.Limiter,
+) {
+	cfg := ratelimit.Config{Window: time.Minute, MaxHits: 100_000, Clock: clock}
+	return ratelimit.New(cfg), ratelimit.New(cfg), ratelimit.New(cfg), ratelimit.New(cfg), ratelimit.New(cfg)
+}
+
 // startLiveServerOAuth listens first so PublicBaseURL matches the real origin,
 // then serves with OAuth + password-reset (RecordingMailer) enabled.
 func startLiveServerOAuth(t *testing.T, st *mongostore.Store, rec *mailer.RecordingMailer, clock *time.Time) string {
+	t.Helper()
+	return startLiveServerOAuthCfg(t, st, rec, clock, nil)
+}
+
+// startLiveServerOAuthCfg is like startLiveServerOAuth but merges optional
+// overrides (e.g. AllowSignup=false). PublicBaseURL always matches the listener.
+func startLiveServerOAuthCfg(t *testing.T, st *mongostore.Store, rec *mailer.RecordingMailer, clock *time.Time, override *server.Config) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -33,17 +51,56 @@ func startLiveServerOAuth(t *testing.T, st *mongostore.Store, rec *mailer.Record
 	base := "http://" + ln.Addr().String()
 	secure := false
 	allow := true
-	cfg := server.Config{
-		Addr:                  ln.Addr().String(),
-		Store:                 st,
-		CookieSecure:          &secure,
-		AllowSignup:           &allow,
-		PublicBaseURL:         base,
-		Mailer:                rec,
-		PasswordResetTokenTTL: 30 * time.Minute,
-	}
+	clockFn := time.Now
 	if clock != nil {
-		cfg.Clock = func() time.Time { return clock.UTC() }
+		clockFn = func() time.Time { return clock.UTC() }
+	}
+	authFail, mutations, loginFail, dcr, pwReset := e2eGenerousLimiters(clockFn)
+	cfg := server.Config{
+		Addr:                   ln.Addr().String(),
+		Store:                  st,
+		CookieSecure:           &secure,
+		AllowSignup:            &allow,
+		PublicBaseURL:          base,
+		Mailer:                 rec,
+		PasswordResetTokenTTL:  30 * time.Minute,
+		Clock:                  clockFn,
+		AuthFailureLimiter:     authFail,
+		MutationLimiter:        mutations,
+		LoginFailureLimiter:    loginFail,
+		DCRLimiter:             dcr,
+		PasswordResetLimiter:   pwReset,
+	}
+	if override != nil {
+		if override.AllowSignup != nil {
+			cfg.AllowSignup = override.AllowSignup
+		}
+		if override.Mailer != nil {
+			cfg.Mailer = override.Mailer
+		}
+		if override.PasswordResetTokenTTL > 0 {
+			cfg.PasswordResetTokenTTL = override.PasswordResetTokenTTL
+		}
+		if override.CookieSecure != nil {
+			cfg.CookieSecure = override.CookieSecure
+		}
+		// Callers may inject tighter limiters when explicitly testing limits
+		// (out of scope for #109); empty override keeps generous defaults.
+		if override.AuthFailureLimiter != nil {
+			cfg.AuthFailureLimiter = override.AuthFailureLimiter
+		}
+		if override.MutationLimiter != nil {
+			cfg.MutationLimiter = override.MutationLimiter
+		}
+		if override.LoginFailureLimiter != nil {
+			cfg.LoginFailureLimiter = override.LoginFailureLimiter
+		}
+		if override.DCRLimiter != nil {
+			cfg.DCRLimiter = override.DCRLimiter
+		}
+		if override.PasswordResetLimiter != nil {
+			cfg.PasswordResetLimiter = override.PasswordResetLimiter
+		}
 	}
 	srv, err := server.New(cfg)
 	if err != nil {
