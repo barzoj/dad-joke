@@ -1,0 +1,111 @@
+package oauth
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/barzoj/dad-joke/internal/ratelimit"
+	"github.com/barzoj/dad-joke/internal/store"
+)
+
+// Server is the OAuth 2.1 authorization server + protected-resource metadata.
+type Server struct {
+	store         store.Store
+	baseURL       string
+	cookieSecure  bool
+	clock         func() time.Time
+	loginFailures *ratelimit.Limiter
+	log           *log.Logger
+}
+
+// New builds an OAuth server. An empty PublicBaseURL disables OAuth (Enabled=false).
+func New(cfg Config) (*Server, error) {
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("oauth: Store is required")
+	}
+	base, err := NormalizePublicBaseURL(cfg.PublicBaseURL)
+	if err != nil {
+		return nil, err
+	}
+	logger := cfg.Log
+	if logger == nil {
+		logger = log.Default()
+	}
+	return &Server{
+		store:         cfg.Store,
+		baseURL:       base,
+		cookieSecure:  cfg.CookieSecure,
+		clock:         cfg.clock(),
+		loginFailures: cfg.LoginFailures,
+		log:           logger,
+	}, nil
+}
+
+// Enabled reports whether OAuth endpoints are active.
+func (s *Server) Enabled() bool {
+	return s != nil && s.baseURL != ""
+}
+
+// PublicBaseURL returns the configured public base (empty when disabled).
+func (s *Server) PublicBaseURL() string {
+	if s == nil {
+		return ""
+	}
+	return s.baseURL
+}
+
+// MCPResource returns the canonical MCP resource URI (base + "/mcp").
+func (s *Server) MCPResource() string {
+	if !s.Enabled() {
+		return ""
+	}
+	return s.baseURL + "/mcp"
+}
+
+// ResourceMetadataURL is the RFC 9728 well-known URL for the MCP resource.
+func (s *Server) ResourceMetadataURL() string {
+	if !s.Enabled() {
+		return ""
+	}
+	return s.baseURL + "/.well-known/oauth-protected-resource"
+}
+
+// Issuer returns the authorization server issuer (the public base URL).
+func (s *Server) Issuer() string {
+	return s.baseURL
+}
+
+// Mount registers OAuth routes on mux. No-op when disabled.
+func (s *Server) Mount(mux *http.ServeMux) {
+	if !s.Enabled() {
+		return
+	}
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.handleProtectedResourceMetadata)
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", s.handleProtectedResourceMetadata)
+	mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.handleAuthorizationServerMetadata)
+	mux.HandleFunc("POST /oauth/register", s.handleRegister)
+	mux.HandleFunc("GET /oauth/authorize", s.handleAuthorizeGet)
+	mux.HandleFunc("POST /oauth/authorize", s.handleAuthorizePost)
+	mux.HandleFunc("POST /oauth/token", s.handleToken)
+}
+
+func (s *Server) now() time.Time {
+	return s.clock().UTC()
+}
+
+func (s *Server) abs(path string) string {
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return s.baseURL + path
+}
+
+func (s *Server) logf(format string, args ...any) {
+	if s.log == nil {
+		return
+	}
+	s.log.Printf(format, args...)
+}

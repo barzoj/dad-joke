@@ -117,3 +117,34 @@ func TestGenerateUnique(t *testing.T) {
 		t.Fatal("expected unique secrets")
 	}
 }
+
+func TestGenerateOAuthAccessAndRefresh(t *testing.T) {
+	t.Parallel()
+	raw, prefix, hash, err := tokenhash.GenerateOAuthAccess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tokenhash.IsOAuthAccess(raw) || !strings.HasPrefix(raw, prefix) {
+		t.Fatalf("access raw=%q prefix=%q", raw, prefix)
+	}
+	if !tokenhash.EqualHash(hash, raw) {
+		t.Fatal("access hash mismatch")
+	}
+	rr, rp, rh, err := tokenhash.GenerateOAuthRefresh()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tokenhash.IsOAuthRefresh(rr) || !strings.HasPrefix(rr, rp) {
+		t.Fatalf("refresh raw=%q prefix=%q", rr, rp)
+	}
+	if !tokenhash.EqualHash(rh, rr) {
+		t.Fatal("refresh hash mismatch")
+	}
+	code, ch, err := tokenhash.GenerateAuthCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(code) != 64 || !tokenhash.EqualHash(ch, code) {
+		t.Fatalf("auth code raw/hash bad: len=%d", len(code))
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 
 	"github.com/barzoj/dad-joke/gen/go/controlapi"
 	"github.com/barzoj/dad-joke/internal/buildinfo"
@@ -20,13 +21,26 @@ type Config struct {
 	Client controlapi.ClientWithResponsesInterface
 	// Log receives redacted diagnostic lines (optional).
 	Log *log.Logger
+	// ResourceMetadataURL, when set, is advertised on 401 via WWW-Authenticate
+	// (RFC 9728 resource_metadata) so OAuth clients can discover the AS.
+	ResourceMetadataURL string
+	// ExpectedResource is the canonical MCP resource URI (RFC 8707). When set,
+	// OAuthAccessCheck should enforce audience binding for dj_oat_ tokens.
+	ExpectedResource string
+	// OAuthAccessCheck, when set, validates opaque OAuth access tokens (audience,
+	// expiry) before the ControlAPI probe. Return nil to accept; non-nil rejects.
+	// PAT/session credentials skip this hook.
+	OAuthAccessCheck func(ctx context.Context, rawToken string) error
 }
 
 // Server wraps the MCP Streamable HTTP handler and tool registration.
 type Server struct {
-	client controlapi.ClientWithResponsesInterface
-	log    *log.Logger
-	http   http.Handler
+	client              controlapi.ClientWithResponsesInterface
+	log                 *log.Logger
+	http                http.Handler
+	resourceMetadataURL string
+	expectedResource    string
+	oauthAccessCheck    func(ctx context.Context, rawToken string) error
 }
 
 // New builds a Streamable HTTP MCP handler that authorizes every request and
@@ -39,7 +53,13 @@ func New(cfg Config) (*Server, error) {
 	if logger == nil {
 		logger = log.Default()
 	}
-	s := &Server{client: cfg.Client, log: logger}
+	s := &Server{
+		client:              cfg.Client,
+		log:                 logger,
+		resourceMetadataURL: strings.TrimSpace(cfg.ResourceMetadataURL),
+		expectedResource:    strings.TrimSpace(cfg.ExpectedResource),
+		oauthAccessCheck:    cfg.OAuthAccessCheck,
+	}
 
 	impl := &mcpsdk.Implementation{
 		Name:    "dad-joke",
@@ -74,6 +94,13 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// Missing/invalid/revoked credentials are rejected at the HTTP layer.
 		if r.Method == http.MethodPost || r.Method == http.MethodGet || r.Method == http.MethodDelete {
 			raw, fromCookie := extractCredential(r)
+			if raw != "" && !fromCookie && s.oauthAccessCheck != nil && looksLikeOAuthAccess(raw) {
+				if err := s.oauthAccessCheck(ctx, raw); err != nil {
+					s.logf("mcp oauth audience rejected: %s", redactErr(err, raw))
+					s.writeAuthFailure(w, &ToolError{Code: "unauthorized", Message: "invalid or expired credentials", Status: http.StatusUnauthorized})
+					return
+				}
+			}
 			// Always probe ControlAPI — including empty credentials — so the
 			// shared AuthFailureLimiter is charged by peer IP (DRY with ControlAPI).
 			if err := s.probeAuth(ctx, raw, fromCookie); err != nil {
@@ -84,6 +111,10 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func looksLikeOAuthAccess(raw string) bool {
+	return strings.HasPrefix(raw, "dj_oat_")
 }
 
 // probeAuth validates credentials via ControlAPI (ListMachines works for both
@@ -136,6 +167,13 @@ func (s *Server) writeAuthFailure(w http.ResponseWriter, err error) {
 
 	if retryAfter != "" {
 		w.Header().Set("Retry-After", retryAfter)
+	}
+	if status == http.StatusUnauthorized && s.resourceMetadataURL != "" {
+		// RFC 9728 §5.1 — advertise protected resource metadata for OAuth discovery.
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(
+			`Bearer realm="mcp", resource_metadata=%q, scope=%q`,
+			s.resourceMetadataURL, "mcp",
+		))
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

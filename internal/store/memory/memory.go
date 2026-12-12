@@ -23,11 +23,16 @@ type Store struct {
 	users       map[string]store.User
 	byEmail     map[string]string
 	idents      map[string]store.UserIdentity // provider\0subject
-	sessions    map[string]store.Session
-	sessionHash map[string]string // hash -> id
-	tokens      map[string]store.Token
-	tokenHash   map[string]string // kind+"|"+hash -> id
-	machines    map[string]store.Machine
+	sessions       map[string]store.Session
+	sessionHash    map[string]string // hash -> id
+	oauthClients   map[string]store.OAuthClient
+	oauthCodes     map[string]store.OAuthAuthCode
+	oauthCodeHash  map[string]string // hash -> id
+	oauthTokens    map[string]store.OAuthToken
+	oauthTokenHash map[string]string // kind+"|"+hash -> id
+	tokens         map[string]store.Token
+	tokenHash      map[string]string // kind+"|"+hash -> id
+	machines       map[string]store.Machine
 	policies    map[string]store.Policy
 	assignments map[string]store.Assignment // tenant|machine → assignment
 	definitions map[string]store.PolicyDefinition // id → definition (global)
@@ -56,11 +61,16 @@ func New() *Store {
 		users:       make(map[string]store.User),
 		byEmail:     make(map[string]string),
 		idents:      make(map[string]store.UserIdentity),
-		sessions:    make(map[string]store.Session),
-		sessionHash: make(map[string]string),
-		tokens:      make(map[string]store.Token),
-		tokenHash:   make(map[string]string),
-		machines:    make(map[string]store.Machine),
+		sessions:       make(map[string]store.Session),
+		sessionHash:    make(map[string]string),
+		oauthClients:   make(map[string]store.OAuthClient),
+		oauthCodes:     make(map[string]store.OAuthAuthCode),
+		oauthCodeHash:  make(map[string]string),
+		oauthTokens:    make(map[string]store.OAuthToken),
+		oauthTokenHash: make(map[string]string),
+		tokens:         make(map[string]store.Token),
+		tokenHash:      make(map[string]string),
+		machines:       make(map[string]store.Machine),
 		policies:    make(map[string]store.Policy),
 		assignments: make(map[string]store.Assignment),
 		definitions: make(map[string]store.PolicyDefinition),
@@ -92,6 +102,9 @@ func (s *Store) Close(context.Context) error { return nil }
 func (s *Store) Tenants() store.TenantStore                     { return tenantStore{s} }
 func (s *Store) Users() store.UserStore                         { return userStore{s} }
 func (s *Store) Sessions() store.SessionStore                   { return sessionStore{s} }
+func (s *Store) OAuthClients() store.OAuthClientStore           { return oauthClientStore{s} }
+func (s *Store) OAuthAuthCodes() store.OAuthAuthCodeStore       { return oauthAuthCodeStore{s} }
+func (s *Store) OAuthTokens() store.OAuthTokenStore             { return oauthTokenStore{s} }
 func (s *Store) Tokens() store.TokenStore                       { return tokenStore{s} }
 func (s *Store) Machines() store.MachineStore                   { return machineStore{s} }
 func (s *Store) Policies() store.PolicyStore                    { return policyStore{s} }
@@ -307,6 +320,193 @@ func (ss sessionStore) Revoke(_ context.Context, id string, at time.Time) error 
 		ts := at.UTC()
 		ses.RevokedAt = &ts
 		ss.s.sessions[id] = ses
+	}
+	return nil
+}
+
+type oauthClientStore struct{ s *Store }
+
+func (o oauthClientStore) Create(_ context.Context, c *store.OAuthClient) error {
+	if c == nil || strings.TrimSpace(c.ID) == "" || len(c.RedirectURIs) == 0 {
+		return store.ErrInvalid
+	}
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	if _, ok := o.s.oauthClients[c.ID]; ok {
+		return store.ErrConflict
+	}
+	cp := *c
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = time.Now().UTC()
+	}
+	if cp.RedirectURIs != nil {
+		cp.RedirectURIs = append([]string(nil), cp.RedirectURIs...)
+	}
+	if cp.GrantTypes != nil {
+		cp.GrantTypes = append([]string(nil), cp.GrantTypes...)
+	}
+	if cp.ResponseTypes != nil {
+		cp.ResponseTypes = append([]string(nil), cp.ResponseTypes...)
+	}
+	o.s.oauthClients[cp.ID] = cp
+	*c = cp
+	return nil
+}
+
+func (o oauthClientStore) GetByID(_ context.Context, clientID string) (*store.OAuthClient, error) {
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	c, ok := o.s.oauthClients[clientID]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	cp := c
+	if cp.RedirectURIs != nil {
+		cp.RedirectURIs = append([]string(nil), cp.RedirectURIs...)
+	}
+	if cp.GrantTypes != nil {
+		cp.GrantTypes = append([]string(nil), cp.GrantTypes...)
+	}
+	if cp.ResponseTypes != nil {
+		cp.ResponseTypes = append([]string(nil), cp.ResponseTypes...)
+	}
+	return &cp, nil
+}
+
+type oauthAuthCodeStore struct{ s *Store }
+
+func (o oauthAuthCodeStore) Create(_ context.Context, c *store.OAuthAuthCode) error {
+	if c == nil || c.Hash == "" || c.ClientID == "" || c.UserID == "" || c.TenantID == "" || c.RedirectURI == "" {
+		return store.ErrInvalid
+	}
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	if _, ok := o.s.oauthCodeHash[c.Hash]; ok {
+		return store.ErrConflict
+	}
+	cp := *c
+	if cp.ID == "" {
+		cp.ID = uuid.NewString()
+	}
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = time.Now().UTC()
+	}
+	if _, ok := o.s.oauthCodes[cp.ID]; ok {
+		return store.ErrConflict
+	}
+	o.s.oauthCodes[cp.ID] = cp
+	o.s.oauthCodeHash[cp.Hash] = cp.ID
+	*c = cp
+	return nil
+}
+
+func (o oauthAuthCodeStore) GetByHash(_ context.Context, hash string) (*store.OAuthAuthCode, error) {
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	id, ok := o.s.oauthCodeHash[hash]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	cp := o.s.oauthCodes[id]
+	return &cp, nil
+}
+
+func (o oauthAuthCodeStore) MarkUsed(_ context.Context, id string, at time.Time) error {
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	c, ok := o.s.oauthCodes[id]
+	if !ok {
+		return store.ErrNotFound
+	}
+	if c.UsedAt != nil {
+		return store.ErrConflict
+	}
+	ts := at.UTC()
+	c.UsedAt = &ts
+	o.s.oauthCodes[id] = c
+	return nil
+}
+
+type oauthTokenStore struct{ s *Store }
+
+func (o oauthTokenStore) Create(_ context.Context, tok *store.OAuthToken) error {
+	if tok == nil || tok.Hash == "" || tok.Kind == "" || tok.ClientID == "" || tok.UserID == "" || tok.TenantID == "" {
+		return store.ErrInvalid
+	}
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	hk := tok.Kind + "|" + tok.Hash
+	if _, ok := o.s.oauthTokenHash[hk]; ok {
+		return store.ErrConflict
+	}
+	cp := *tok
+	if cp.ID == "" {
+		cp.ID = uuid.NewString()
+	}
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = time.Now().UTC()
+	}
+	if _, ok := o.s.oauthTokens[cp.ID]; ok {
+		return store.ErrConflict
+	}
+	o.s.oauthTokens[cp.ID] = cp
+	o.s.oauthTokenHash[hk] = cp.ID
+	*tok = cp
+	return nil
+}
+
+func (o oauthTokenStore) GetByHash(_ context.Context, kind, hash string) (*store.OAuthToken, error) {
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	id, ok := o.s.oauthTokenHash[kind+"|"+hash]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	cp := o.s.oauthTokens[id]
+	return &cp, nil
+}
+
+func (o oauthTokenStore) GetByID(_ context.Context, id string) (*store.OAuthToken, error) {
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	cp, ok := o.s.oauthTokens[id]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return &cp, nil
+}
+
+func (o oauthTokenStore) Revoke(_ context.Context, id string, at time.Time) error {
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	tok, ok := o.s.oauthTokens[id]
+	if !ok {
+		return store.ErrNotFound
+	}
+	if tok.RevokedAt == nil {
+		ts := at.UTC()
+		tok.RevokedAt = &ts
+		o.s.oauthTokens[id] = tok
+	}
+	return nil
+}
+
+func (o oauthTokenStore) RevokeFamily(_ context.Context, refreshID string, at time.Time) error {
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	ts := at.UTC()
+	found := false
+	for id, tok := range o.s.oauthTokens {
+		if tok.ID == refreshID || tok.RefreshTokenID == refreshID {
+			found = true
+			if tok.RevokedAt == nil {
+				tok.RevokedAt = &ts
+				o.s.oauthTokens[id] = tok
+			}
+		}
+	}
+	if !found {
+		return store.ErrNotFound
 	}
 	return nil
 }

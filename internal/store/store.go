@@ -44,6 +44,30 @@ type SessionStore interface {
 	Revoke(ctx context.Context, id string, at time.Time) error
 }
 
+// OAuthClientStore persists OAuth client registrations (DCR / static).
+type OAuthClientStore interface {
+	Create(ctx context.Context, c *OAuthClient) error
+	GetByID(ctx context.Context, clientID string) (*OAuthClient, error)
+}
+
+// OAuthAuthCodeStore persists single-use authorization codes.
+type OAuthAuthCodeStore interface {
+	Create(ctx context.Context, c *OAuthAuthCode) error
+	GetByHash(ctx context.Context, hash string) (*OAuthAuthCode, error)
+	// MarkUsed sets UsedAt when unused. Already used → ErrConflict; missing → ErrNotFound.
+	MarkUsed(ctx context.Context, id string, at time.Time) error
+}
+
+// OAuthTokenStore persists opaque OAuth access and refresh tokens.
+type OAuthTokenStore interface {
+	Create(ctx context.Context, t *OAuthToken) error
+	GetByHash(ctx context.Context, kind, hash string) (*OAuthToken, error)
+	GetByID(ctx context.Context, id string) (*OAuthToken, error)
+	Revoke(ctx context.Context, id string, at time.Time) error
+	// RevokeFamily revokes a refresh token and access tokens linked to it.
+	RevokeFamily(ctx context.Context, refreshID string, at time.Time) error
+}
+
 // TokenStore persists hashed agent tokens and control-plane PATs.
 type TokenStore interface {
 	Create(ctx context.Context, t *Token) error
@@ -275,6 +299,9 @@ type Store interface {
 	Tenants() TenantStore
 	Users() UserStore
 	Sessions() SessionStore
+	OAuthClients() OAuthClientStore
+	OAuthAuthCodes() OAuthAuthCodeStore
+	OAuthTokens() OAuthTokenStore
 	Tokens() TokenStore
 	Machines() MachineStore
 	Policies() PolicyStore

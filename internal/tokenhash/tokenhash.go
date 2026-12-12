@@ -16,10 +16,12 @@ import (
 )
 
 const (
-	prefixAgent   = "dj_agt_"
-	prefixPAT     = "dj_pat_"
-	prefixSession = "dj_ses_"
-	entropyBytes  = 32 // 256-bit
+	prefixAgent        = "dj_agt_"
+	prefixPAT          = "dj_pat_"
+	prefixSession      = "dj_ses_"
+	prefixOAuthAccess  = "dj_oat_"
+	prefixOAuthRefresh = "dj_ort_"
+	entropyBytes       = 32 // 256-bit
 	// prefixLen is the non-secret identifying prefix length stored in the DB
 	// (scheme prefix + 8 hex chars of entropy).
 	prefixLen = len(prefixPAT) + 8
@@ -43,6 +45,47 @@ func IsSession(raw string) bool {
 	return strings.HasPrefix(raw, prefixSession)
 }
 
+// IsOAuthAccess reports whether raw looks like an OAuth access token.
+func IsOAuthAccess(raw string) bool {
+	return strings.HasPrefix(raw, prefixOAuthAccess)
+}
+
+// IsOAuthRefresh reports whether raw looks like an OAuth refresh token.
+func IsOAuthRefresh(raw string) bool {
+	return strings.HasPrefix(raw, prefixOAuthRefresh)
+}
+
+// GenerateAuthCode creates a raw authorization code (64 hex chars) and its hash.
+func GenerateAuthCode() (raw, hash string, err error) {
+	var buf [entropyBytes]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", "", fmt.Errorf("tokenhash: rand: %w", err)
+	}
+	raw = hex.EncodeToString(buf[:])
+	return raw, Hash(raw), nil
+}
+
+// GenerateOAuthAccess creates a raw dj_oat_... access token, stored prefix, and hash.
+func GenerateOAuthAccess() (raw, prefix, hash string, err error) {
+	return generatePrefixed(prefixOAuthAccess)
+}
+
+// GenerateOAuthRefresh creates a raw dj_ort_... refresh token, stored prefix, and hash.
+func GenerateOAuthRefresh() (raw, prefix, hash string, err error) {
+	return generatePrefixed(prefixOAuthRefresh)
+}
+
+func generatePrefixed(scheme string) (raw, prefix, hash string, err error) {
+	var buf [entropyBytes]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", "", "", fmt.Errorf("tokenhash: rand: %w", err)
+	}
+	raw = scheme + hex.EncodeToString(buf[:])
+	prefix = raw[:prefixLen]
+	hash = Hash(raw)
+	return raw, prefix, hash, nil
+}
+
 // Generate creates a new raw credential for kind, its stored prefix, and the
 // SHA-256 hex hash of the raw secret. The raw value must be shown once and discarded.
 func Generate(kind store.TokenKind) (raw, prefix, hash string, err error) {
@@ -55,14 +98,7 @@ func Generate(kind store.TokenKind) (raw, prefix, hash string, err error) {
 	default:
 		return "", "", "", fmt.Errorf("tokenhash: unknown kind %q", kind)
 	}
-	var buf [entropyBytes]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		return "", "", "", fmt.Errorf("tokenhash: rand: %w", err)
-	}
-	raw = scheme + hex.EncodeToString(buf[:])
-	prefix = raw[:prefixLen]
-	hash = Hash(raw)
-	return raw, prefix, hash, nil
+	return generatePrefixed(scheme)
 }
 
 // Hash returns the lowercase hex SHA-256 digest of raw.

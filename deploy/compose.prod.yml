@@ -42,6 +42,8 @@ services:
       DAD_JOKE_FACTS_RETENTION_DAYS: ${DAD_JOKE_FACTS_RETENTION_DAYS:-30}
       ALLOW_SIGNUP: ${ALLOW_SIGNUP:-false}
       COOKIE_SECURE: "true"
+      # When set (e.g. https://$MCP_DOMAIN), enables MCP OAuth discovery + login.
+      DAD_JOKE_PUBLIC_BASE_URL: ${DAD_JOKE_PUBLIC_BASE_URL:-}
     read_only: true
     security_opt:
       - no-new-privileges:true

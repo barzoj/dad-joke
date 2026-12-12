@@ -1,0 +1,313 @@
+package oauth
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/barzoj/dad-joke/internal/password"
+	"github.com/barzoj/dad-joke/internal/store"
+	"github.com/barzoj/dad-joke/internal/tokenhash"
+)
+
+type authorizeParams struct {
+	ClientID            string
+	RedirectURI         string
+	State               string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	Resource            string
+	Scope               string
+}
+
+func (s *Server) handleAuthorizeGet(w http.ResponseWriter, r *http.Request) {
+	p, client, errResp := s.loadAuthorizeParams(r, r.URL.Query())
+	if errResp != nil {
+		s.writeAuthorizeError(w, r, errResp)
+		return
+	}
+	csrf, err := newCSRF()
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "csrf failed")
+		return
+	}
+	http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
+	s.renderLogin(w, loginViewFromParams(client, p, csrf, ""))
+}
+
+func (s *Server) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "invalid form")
+		return
+	}
+	if !s.checkCSRF(r) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "csrf mismatch")
+		return
+	}
+
+	p, client, errResp := s.loadAuthorizeParams(r, r.Form)
+	if errResp != nil {
+		s.writeAuthorizeError(w, r, errResp)
+		return
+	}
+
+	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
+	pass := r.FormValue("password")
+	ip := clientIP(r)
+	ipKey := "oauthloginfail:ip:" + ip
+	emailKey := "oauthloginfail:email:" + email
+	if s.loginFailures != nil {
+		if _, exceeded := s.loginFailures.Exceeded(ipKey); exceeded {
+			csrf, _ := newCSRF()
+			http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
+			s.renderLogin(w, loginViewFromParams(client, p, csrf, "too many login attempts"))
+			return
+		}
+		if email != "" {
+			if _, exceeded := s.loginFailures.Exceeded(emailKey); exceeded {
+				csrf, _ := newCSRF()
+				http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
+				s.renderLogin(w, loginViewFromParams(client, p, csrf, "too many login attempts"))
+				return
+			}
+		}
+	}
+
+	user, err := s.store.Users().GetByEmail(r.Context(), email)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "authentication unavailable")
+		return
+	}
+	hash := ""
+	if user != nil {
+		hash = user.PasswordHash
+	}
+	if !password.VerifyOrDummy(hash, pass) {
+		if s.loginFailures != nil {
+			s.loginFailures.Record(ipKey)
+			if email != "" {
+				s.loginFailures.Record(emailKey)
+			}
+		}
+		csrf, _ := newCSRF()
+		http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
+		s.renderLogin(w, loginViewFromParams(client, p, csrf, "invalid email or password"))
+		return
+	}
+
+	rawCode, codeHash, err := tokenhash.GenerateAuthCode()
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "code issue failed")
+		return
+	}
+	now := s.now()
+	scope := p.Scope
+	if scope == "" {
+		scope = defaultScope
+	}
+	code := &store.OAuthAuthCode{
+		Hash:                codeHash,
+		ClientID:            p.ClientID,
+		UserID:              user.ID,
+		TenantID:            user.TenantID,
+		RedirectURI:         p.RedirectURI,
+		CodeChallenge:       p.CodeChallenge,
+		CodeChallengeMethod: p.CodeChallengeMethod,
+		Resource:            p.Resource,
+		Scope:               scope,
+		ExpiresAt:           now.Add(authCodeTTL),
+		CreatedAt:           now,
+	}
+	if err := s.store.OAuthAuthCodes().Create(r.Context(), code); err != nil {
+		s.logf("oauth auth code: %v", err)
+		writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "code store failed")
+		return
+	}
+
+	ru, err := url.Parse(p.RedirectURI)
+	if err != nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "redirect_uri invalid")
+		return
+	}
+	q := ru.Query()
+	q.Set("code", rawCode)
+	if p.State != "" {
+		q.Set("state", p.State)
+	}
+	ru.RawQuery = q.Encode()
+	http.SetCookie(w, s.clearCSRFCookie())
+	http.Redirect(w, r, ru.String(), http.StatusFound)
+}
+
+type authorizeError struct {
+	status     int
+	code       string
+	desc       string
+	redirectURI string // when set and trusted, redirect with error=
+	state      string
+}
+
+func (s *Server) writeAuthorizeError(w http.ResponseWriter, r *http.Request, e *authorizeError) {
+	if e.redirectURI != "" {
+		ru, err := url.Parse(e.redirectURI)
+		if err == nil {
+			q := ru.Query()
+			q.Set("error", e.code)
+			if e.desc != "" {
+				q.Set("error_description", e.desc)
+			}
+			if e.state != "" {
+				q.Set("state", e.state)
+			}
+			ru.RawQuery = q.Encode()
+			http.Redirect(w, r, ru.String(), http.StatusFound)
+			return
+		}
+	}
+	writeOAuthError(w, e.status, e.code, e.desc)
+}
+
+func (s *Server) loadAuthorizeParams(r *http.Request, values interface {
+	Get(string) string
+}) (authorizeParams, *store.OAuthClient, *authorizeError) {
+	p := authorizeParams{
+		ClientID:            strings.TrimSpace(values.Get("client_id")),
+		RedirectURI:         strings.TrimSpace(values.Get("redirect_uri")),
+		State:               values.Get("state"),
+		CodeChallenge:       strings.TrimSpace(values.Get("code_challenge")),
+		CodeChallengeMethod: strings.TrimSpace(values.Get("code_challenge_method")),
+		Resource:            strings.TrimSpace(values.Get("resource")),
+		Scope:               strings.TrimSpace(values.Get("scope")),
+	}
+	if rt := values.Get("response_type"); rt != "" && rt != "code" {
+		return p, nil, &authorizeError{status: http.StatusBadRequest, code: "unsupported_response_type", desc: "response_type must be code"}
+	}
+	if p.ClientID == "" {
+		return p, nil, &authorizeError{status: http.StatusBadRequest, code: "invalid_request", desc: "client_id required"}
+	}
+	client, err := s.store.OAuthClients().GetByID(r.Context(), p.ClientID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return p, nil, &authorizeError{status: http.StatusBadRequest, code: "invalid_client", desc: "unknown client_id"}
+		}
+		return p, nil, &authorizeError{status: http.StatusServiceUnavailable, code: "server_error", desc: "client lookup failed"}
+	}
+	if p.RedirectURI == "" || !redirectURIAllowed(client, p.RedirectURI) {
+		// Do not redirect to an untrusted URI.
+		return p, nil, &authorizeError{status: http.StatusBadRequest, code: "invalid_request", desc: "redirect_uri mismatch"}
+	}
+	if p.CodeChallenge == "" || p.CodeChallengeMethod != "S256" {
+		return p, nil, &authorizeError{
+			status: http.StatusBadRequest, code: "invalid_request", desc: "PKCE S256 required",
+			redirectURI: p.RedirectURI, state: p.State,
+		}
+	}
+	wantResource := s.MCPResource()
+	if p.Resource == "" {
+		p.Resource = wantResource
+	}
+	if !resourceEqual(p.Resource, wantResource) {
+		return p, nil, &authorizeError{
+			status: http.StatusBadRequest, code: "invalid_target", desc: "resource must be the MCP endpoint",
+			redirectURI: p.RedirectURI, state: p.State,
+		}
+	}
+	p.Resource = wantResource
+	if p.Scope != "" {
+		for _, sc := range strings.Fields(p.Scope) {
+			if sc != defaultScope {
+				return p, nil, &authorizeError{
+					status: http.StatusBadRequest, code: "invalid_scope", desc: "unsupported scope",
+					redirectURI: p.RedirectURI, state: p.State,
+				}
+			}
+		}
+	}
+	return p, client, nil
+}
+
+func redirectURIAllowed(c *store.OAuthClient, uri string) bool {
+	for _, u := range c.RedirectURIs {
+		if u == uri {
+			return true
+		}
+	}
+	return false
+}
+
+func resourceEqual(a, b string) bool {
+	na := strings.TrimRight(a, "/")
+	nb := strings.TrimRight(b, "/")
+	return strings.EqualFold(na, nb)
+}
+
+func redirectHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	return u.Host
+}
+
+func newCSRF() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func (s *Server) csrfCookie(value string, expires time.Time) *http.Cookie {
+	maxAge := int(time.Until(expires).Seconds())
+	if maxAge < 1 {
+		maxAge = 1
+	}
+	return &http.Cookie{
+		Name:     csrfCookieName,
+		Value:    value,
+		Path:     "/oauth",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   s.cookieSecure,
+		Expires:  expires,
+		MaxAge:   maxAge,
+	}
+}
+
+func (s *Server) clearCSRFCookie() *http.Cookie {
+	return &http.Cookie{
+		Name:     csrfCookieName,
+		Value:    "",
+		Path:     "/oauth",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   s.cookieSecure,
+		MaxAge:   -1,
+	}
+}
+
+func (s *Server) checkCSRF(r *http.Request) bool {
+	c, err := r.Cookie(csrfCookieName)
+	if err != nil || c == nil || c.Value == "" {
+		return false
+	}
+	form := r.FormValue("csrf")
+	if form == "" || len(form) != len(c.Value) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(form), []byte(c.Value)) == 1
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}

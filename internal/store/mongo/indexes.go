@@ -60,6 +60,35 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 			},
 		},
 		{
+			coll: collOAuthAuthCodes,
+			models: []mongo.IndexModel{
+				{
+					Keys:    bson.D{{Key: "hash", Value: 1}},
+					Options: options.Index().SetUnique(true).SetName("uniq_oauth_auth_code_hash"),
+				},
+				{
+					Keys:    bson.D{{Key: "expires_at", Value: 1}},
+					Options: options.Index().SetExpireAfterSeconds(0).SetName("ttl_oauth_auth_codes"),
+				},
+			},
+		},
+		{
+			coll: collOAuthTokens,
+			models: []mongo.IndexModel{
+				{
+					Keys: bson.D{
+						{Key: "kind", Value: 1},
+						{Key: "hash", Value: 1},
+					},
+					Options: options.Index().SetUnique(true).SetName("uniq_oauth_token_kind_hash"),
+				},
+				{
+					Keys:    bson.D{{Key: "refresh_token_id", Value: 1}},
+					Options: options.Index().SetName("idx_oauth_token_refresh_id"),
+				},
+			},
+		},
+		{
 			coll: collTokens,
 			models: []mongo.IndexModel{
 				{

@@ -47,7 +47,7 @@ Only what exists on `main` today:
 - **Multi-tenant backend** — local email/password auth, revocable sessions (`dj_ses_…`), agent tokens (`dj_agt_…`), API keys (`dj_pat_…`).
 - **Builtin policy catalog** — product-global definitions (`GET /v1/policy-definitions`, optional `?q=`; `GET /v1/policy-definitions/{id}`) seeded at server startup (`builtin:logon_hours` with optional `warn_minutes` before logoff toast, `builtin:applocker.block_exe`, `builtin:applocker.block_apps_scheduled`, `builtin:disable_taskmgr`, `builtin:no_control_panel`). Keys exist only as emit of a known definition; privileged SIDs and unsafe AppLocker path-only rules are refused. MCP `search_policy_catalog` lists/searches the same set. Assignment is the sole writer of compiled T-25 documents (no direct ControlAPI PUT of a raw `PolicyDocument`).
 - **Builtin policy profiles (blueprints)** — product-global named compositions of catalog settings (`GET /v1/profiles`; `GET /v1/profiles/{id}`) seeded at server startup (`builtin:school_hours`, `builtin:block_exe`, `builtin:lockdown_ui`, `builtin:games_evening`). Settings reference `definition_id` only; child-specific params use `$CHILD_SID` / `$EXE_SHA256` placeholders bound at assignment time. **Builtin-only** (no tenant CRUD). `builtin:games_evening` is schedule-only (20:00–08:00 daily, warn 10m) with no concrete apps — assign with a `rules` override. MCP `manage_profile` (`action=list|get`); MCP `assign_policy` / ControlAPI assignment PUT compile profiles onto a machine.
-- **Remote MCP** — Streamable HTTP at `/mcp` with twelve tools: `list_machines`, `get_machine`, `assign_policy`, `run_script`, `get_job`, `list_events`, `list_facts`, `get_usage`, `manage_agent_tokens`, `search_policy_catalog`, `manage_profile`, `get_policy_status`.
+- **Remote MCP** — Streamable HTTP at `/mcp` with twelve tools: `list_machines`, `get_machine`, `assign_policy`, `run_script`, `get_job`, `list_events`, `list_facts`, `get_usage`, `manage_agent_tokens`, `search_policy_catalog`, `manage_profile`, `get_policy_status`. Optional OAuth 2.1 + PKCE (own authorization server) when `DAD_JOKE_PUBLIC_BASE_URL` is set; bearer PAT/session auth always remains available.
 
 ## Architecture at a glance
 
@@ -138,6 +138,7 @@ Compose / `.env` values and server process env (defaults from `cmd/server` and `
 | `DAD_JOKE_HTTP_ADDR` | `:8080` | server / compose | HTTP listen address (stay internal behind the proxy) |
 | `ALLOW_SIGNUP` | `true` in process default; prod compose / `.env` prefer `false` | server / compose / `.env` | When `false`, `POST /v1/auth/register` returns `403` |
 | `COOKIE_SECURE` | `true` | server / compose | Session cookie `Secure` flag (`false` only for local HTTP) |
+| `DAD_JOKE_PUBLIC_BASE_URL` | (empty) | server / compose / `.env` | Absolute public base URL for OAuth issuer + MCP resource metadata (no trailing slash). Empty disables OAuth; PAT/session auth still works |
 | `DAD_JOKE_CREATE_USER_PASSWORD` | (empty) | server (`create-user`) | Password for `server create-user` when `--password` is omitted |
 
 <!-- /docs-check:env-vars -->
@@ -229,9 +230,10 @@ Release artifacts on each `v0.0.x` tag: Windows `dad-joke-windows-amd64.exe` (+ 
 ## Connect an MCP client
 
 - **Endpoint:** `https://mcp.your-server.example/mcp` (Streamable HTTP)
-- **Auth:** `Authorization: Bearer dj_pat_…` (or a user session `dj_ses_…`)
+- **Auth (PAT):** `Authorization: Bearer dj_pat_…` (or a user session `dj_ses_…`)
+- **Auth (OAuth):** When `DAD_JOKE_PUBLIC_BASE_URL` is set to the public origin clients use (for example `https://mcp.your-server.example`), the server is its own OAuth 2.1 authorization server with PKCE. MCP clients discover protected-resource metadata (and get `WWW-Authenticate: … resource_metadata=…` on `401`), register via dynamic client registration if needed, and complete authorize + token. The login/consent page accepts the existing parent email/password. Access tokens are opaque `dj_oat_…` bound to `{DAD_JOKE_PUBLIC_BASE_URL}/mcp`. No third-party IdP is required. PAT auth keeps working with OAuth on or off.
 
-Example generic client config:
+Example generic client config (PAT):
 
 ```json
 {
@@ -245,6 +247,8 @@ Example generic client config:
   }
 }
 ```
+
+For Claude Connectors / ChatGPT-style OAuth clients, point the connector at the MCP URL above and complete the browser login/consent with a parent account. Set `DAD_JOKE_PUBLIC_BASE_URL` to that same public origin (scheme + host, optional path; no trailing slash).
 
 **Tools:** `list_machines`, `get_machine`, `assign_policy`, `run_script`, `get_job`, `list_events`, `list_facts`, `get_usage`, `manage_agent_tokens`, `search_policy_catalog`, `manage_profile`, `get_policy_status`.
 

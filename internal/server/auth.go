@@ -81,6 +81,11 @@ func (a *Authenticator) Middleware(wantKind store.TokenKind) func(http.Handler) 
 				a.authenticateSession(w, r, next, raw, failKey, reqID)
 				return
 			}
+			// OAuth access tokens (ControlAPI / MCP probe path).
+			if a.cfg.AcceptSessions && tokenhash.IsOAuthAccess(raw) && !fromCookie {
+				a.authenticateOAuthAccess(w, r, next, raw, failKey, reqID)
+				return
+			}
 
 			kind := tokenhash.KindOf(raw)
 			hash := tokenhash.Hash(raw)
@@ -144,6 +149,52 @@ func (a *Authenticator) Middleware(wantKind store.TokenKind) func(http.Handler) 
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+func (a *Authenticator) authenticateOAuthAccess(w http.ResponseWriter, r *http.Request, next http.Handler, raw, failKey, reqID string) {
+	hash := tokenhash.Hash(raw)
+	hashFailKey := "authfail:hash:oauth:" + hash
+
+	if a.cfg.AuthFailures != nil {
+		if retry, exceeded := a.cfg.AuthFailures.Exceeded(hashFailKey); exceeded {
+			writeTooManyRequests(w, reqID, retry)
+			return
+		}
+	}
+
+	tok, err := a.cfg.Store.OAuthTokens().GetByHash(r.Context(), store.OAuthTokenKindAccess, hash)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			a.recordAuthFailure(failKey, hashFailKey)
+			if a.authFailureLimited(w, reqID, failKey) || a.authFailureLimited(w, reqID, hashFailKey) {
+				return
+			}
+			writeUnauthorized(w, reqID)
+			return
+		}
+		writeServiceUnavailable(w, reqID)
+		return
+	}
+	now := a.cfg.Clock().UTC()
+	if tok == nil || !tokenhash.EqualHash(tok.Hash, raw) || tok.RevokedAt != nil || !tok.ExpiresAt.After(now) {
+		a.recordAuthFailure(failKey, hashFailKey)
+		if a.authFailureLimited(w, reqID, failKey) || a.authFailureLimited(w, reqID, hashFailKey) {
+			return
+		}
+		writeUnauthorized(w, reqID)
+		return
+	}
+
+	if isMutating(r.Method) && a.cfg.Mutations != nil {
+		mutKey := "mut:oauth:" + tok.ID
+		if retry, ok := a.cfg.Mutations.Allow(mutKey); !ok {
+			writeTooManyRequests(w, reqID, retry)
+			return
+		}
+	}
+
+	ctx := authctx.WithUser(r.Context(), tok.TenantID, tok.UserID, tok.ID)
+	next.ServeHTTP(w, r.WithContext(ctx))
 }
 
 func (a *Authenticator) authenticateSession(w http.ResponseWriter, r *http.Request, next http.Handler, raw, failKey, reqID string) {
