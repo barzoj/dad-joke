@@ -100,8 +100,10 @@ type fakeHost struct {
 	fileIdents    map[string]FileIdent
 	sha256Calls   int
 	publisherCalls int
-	notifications []string
-	notifyErr     error
+	notifications   []string
+	notifyErr       error
+	notifyCalls     int
+	notifyFailAfter int // if >0, NotifySession fails after this many successes
 }
 
 func newFakeHost() *fakeHost {
@@ -478,6 +480,10 @@ func (h *fakeHost) NotifySession(_ context.Context, sessionID uint32, title, bod
 	defer h.mu.Unlock()
 	if h.notifyErr != nil {
 		return h.notifyErr
+	}
+	h.notifyCalls++
+	if h.notifyFailAfter > 0 && h.notifyCalls > h.notifyFailAfter {
+		return fmt.Errorf("notify failed after %d", h.notifyFailAfter)
 	}
 	h.notifications = append(h.notifications, fmt.Sprintf("%d|%s|%s", sessionID, title, body))
 	return nil

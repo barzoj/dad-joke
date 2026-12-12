@@ -229,12 +229,13 @@ func (l *Loop) enforceOwnedLogonHours(ctx context.Context, man *Manifest, doc po
 		shown, err := l.warnSessions(ctx, sid, title, body)
 		if err != nil {
 			l.logf("policyapply: logon_hours warn: %v", err)
-			continue
 		}
 		if !shown {
-			// No Active/Locked session yet — retry next tick; do not mark or fact.
+			// No successful toast yet — retry next tick; do not mark or fact.
 			continue
 		}
+		// Mark once any toast succeeded (even if another session failed) so we
+		// do not re-spam the session that already got the warning.
 		rt.mu.Lock()
 		rt.warnFired[key] = struct{}{}
 		rt.mu.Unlock()

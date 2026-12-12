@@ -346,7 +346,10 @@ func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.T
 				shown, err := l.warnSessions(ctx, block.SID, title, body)
 				if err != nil {
 					l.logf("policyapply: scheduled warn: %v", err)
-				} else if shown {
+				}
+				if shown {
+					// Mark once any toast succeeded so a partial multi-session
+					// failure does not re-spam the session that already got it.
 					rt.mu.Lock()
 					rt.warnFired[key] = struct{}{}
 					rt.mu.Unlock()
