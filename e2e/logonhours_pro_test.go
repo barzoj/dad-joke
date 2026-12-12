@@ -3,6 +3,7 @@
 package e2e_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -139,19 +140,46 @@ if ($p) { 'alive' } else { 'dead' }
 }
 
 func TestLogonHoursPro_ActiveForbiddenLogsOff(t *testing.T) {
-	user, sid, _ := requireActiveConsoleUser(t)
+	user, sid, sessionID := requireActiveConsoleUser(t)
 	backupLocalGPO(t)
-	t.Cleanup(func() { restoreUserHoursAll(t, user) })
+	_ = os.Remove(e2eLastNotifyPath)
+	t.Cleanup(func() {
+		_ = os.Remove(e2eLastNotifyPath)
+		restoreUserHoursAll(t, user)
+	})
 
 	pid := startConsoleProbe(t, user)
 	if !processAliveByPID(t, pid) {
 		t.Fatal("probe not alive before apply")
 	}
 
+	// Phase 1: current hour still allowed, next hour forbidden, warn_minutes=60
+	// so install is already inside the warn window (same pattern as scheduled-block).
+	now := time.Now()
+	mask := policy.AllAllowedHours()
+	nextHour := (now.Hour() + 1) % 24
+	nextDay := now.Weekday()
+	if now.Hour() == 23 {
+		nextDay = time.Weekday((int(now.Weekday()) + 1) % 7)
+	}
+	policy.SetHourBit(mask, nextDay, nextHour, false)
+
 	mock := startMockPolicyAPI(t)
-	mock.SetDocument(1, hoursDocForSID(sid, policy.AllDeniedHours()))
+	mock.SetDocument(1, hoursDocForSIDWarn(sid, mask, 60))
 	installPolicyAgent(t, mock)
 	mock.waitApplied(t, 1, 180*time.Second)
+
+	waitLogonHoursWarnNotify(t, sessionID, 90*time.Second)
+	if sessionGone(t, user) {
+		t.Fatal("session must still be present after warn (before forbidden apply)")
+	}
+	if !processAliveByPID(t, pid) {
+		t.Fatal("probe must still be alive after warn")
+	}
+
+	// Phase 2: forbid now → WTSLogoffSession (logoff behaviour unchanged).
+	mock.SetDocument(2, hoursDocForSID(sid, policy.AllDeniedHours()))
+	mock.waitApplied(t, 2, 180*time.Second)
 
 	deadline := time.Now().Add(90 * time.Second)
 	for {
@@ -171,6 +199,31 @@ func TestLogonHoursPro_ActiveForbiddenLogsOff(t *testing.T) {
 	st, err := powershell(t, fmt.Sprintf(`(Get-Service -Name '%s').Status`, serviceName))
 	if err != nil || !strings.EqualFold(strings.TrimSpace(st), "Running") {
 		t.Fatalf("service status=%q err=%v", st, err)
+	}
+}
+
+func waitLogonHoursWarnNotify(t *testing.T, sessionID uint32, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var raw []byte
+	for {
+		var err error
+		raw, err = os.ReadFile(e2eLastNotifyPath)
+		if err == nil {
+			var n e2eLastNotify
+			if json.Unmarshal(raw, &n) == nil &&
+				n.SessionID == sessionID &&
+				(strings.Contains(n.Body, "выйдет из системы") ||
+					strings.Contains(strings.ToLower(n.Body), "logoff") ||
+					strings.Contains(n.Body, "мин")) {
+				t.Logf("logon-hours warn notify ok session=%d title=%q body=%q", n.SessionID, n.Title, n.Body)
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected logon-hours warn toast in console session %d before logoff; notify=%s", sessionID, string(raw))
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
 }
 

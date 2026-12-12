@@ -87,6 +87,9 @@ func TestResolve_Table(t *testing.T) {
 				if err != nil || len(raw) != 21 {
 					t.Fatalf("hours bytes=%d err=%v", len(raw), err)
 				}
+				if h["warn_minutes"] != float64(10) {
+					t.Fatalf("warn_minutes=%v want default 10", h["warn_minutes"])
+				}
 			},
 		},
 		{

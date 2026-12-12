@@ -208,12 +208,14 @@ func (l *Loop) safeEnforceLogonHoursLocked(ctx context.Context) {
 	if err != nil || len(man.LogonHours) == 0 {
 		return
 	}
-	if err := l.enforceOwnedLogonHours(ctx, &man); err != nil {
+	doc, _ := l.appliedDocLocked()
+	if err := l.enforceOwnedLogonHours(ctx, &man, doc); err != nil {
 		l.logf("policyapply: logon_hours enforce: %v", err)
 	}
 }
 
-func (l *Loop) scheduledDocLocked() (policy.Document, bool) {
+// appliedDocLocked returns the last applied PolicyDocument (from memory or disk).
+func (l *Loop) appliedDocLocked() (policy.Document, bool) {
 	doc := l.lastDoc
 	ok := l.lastDocOK
 	if !ok {
@@ -223,6 +225,11 @@ func (l *Loop) scheduledDocLocked() (policy.Document, bool) {
 			l.lastDocOK = true
 		}
 	}
+	return doc, ok
+}
+
+func (l *Loop) scheduledDocLocked() (policy.Document, bool) {
+	doc, ok := l.appliedDocLocked()
 	if !ok || len(doc.ScheduledAppBlocks) == 0 {
 		return policy.Document{}, false
 	}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/barzoj/dad-joke/internal/policy"
+	"github.com/barzoj/dad-joke/internal/schedule"
 )
 
 const logonHoursEnforceInterval = time.Minute
@@ -84,10 +85,10 @@ func (l *Loop) applyLogonHours(ctx context.Context, doc policy.Document, man *Ma
 		}
 	}
 
-	// Logoff pass after SAM writes (even if some SID sets failed, still try
-	// owned SIDs whose mask forbids now — only for SIDs still in desired).
+	// Warn + logoff pass after SAM writes (even if some SID sets failed, still
+	// try owned SIDs — only for SIDs still in desired / owned).
 	if len(errs) == 0 {
-		if err := l.enforceOwnedLogonHours(ctx, man); err != nil {
+		if err := l.enforceOwnedLogonHours(ctx, man, doc); err != nil {
 			errs = append(errs, elementError{Element: "logon_hours.logoff", Err: err})
 		}
 	}
@@ -167,7 +168,7 @@ func (l *Loop) restoreLogonHours(sid string, man *Manifest) error {
 	return nil
 }
 
-func (l *Loop) enforceOwnedLogonHours(ctx context.Context, man *Manifest) error {
+func (l *Loop) enforceOwnedLogonHours(ctx context.Context, man *Manifest, doc policy.Document) error {
 	if len(man.LogonHours) == 0 {
 		return nil
 	}
@@ -185,8 +186,56 @@ func (l *Loop) enforceOwnedLogonHours(ctx context.Context, man *Manifest) error 
 	}
 	l.logoffs.clearMissing(alive)
 
+	warnBySID := logonWarnMinutesBySID(doc)
 	now := l.now()
 	var first error
+
+	// Warn pass first (allowed→forbidden approaching); never AutoLogon/unlock.
+	for sid, owned := range man.LogonHours {
+		if err := l.refuseHoursSID(sid); err != nil {
+			continue
+		}
+		warnMins := warnBySID[sid]
+		if warnMins <= 0 {
+			continue
+		}
+		ev, err := schedule.EvaluateLogonHours(owned.Hours, now, warnMins)
+		if err != nil {
+			if first == nil {
+				first = fmt.Errorf("logon_hours warn eval %s: %w", sid, err)
+			}
+			continue
+		}
+		if !ev.Allowed || ev.WarnAt.IsZero() || ev.NextForbidden.IsZero() {
+			continue
+		}
+		if now.Before(ev.WarnAt) || !now.Before(ev.NextForbidden) {
+			continue
+		}
+		key := warnKey(sid, ev.NextForbidden)
+		rt := l.ensureSched()
+		rt.mu.Lock()
+		_, fired := rt.warnFired[key]
+		rt.mu.Unlock()
+		if fired {
+			continue
+		}
+		mins := int(ev.NextForbidden.Sub(now).Round(time.Minute) / time.Minute)
+		if mins < 1 {
+			mins = 1
+		}
+		title := "Dad Joke"
+		body := fmt.Sprintf("Компьютер выйдет из системы через %d мин", mins)
+		if err := l.warnSessions(ctx, sid, title, body); err != nil {
+			l.logf("policyapply: logon_hours warn: %v", err)
+			continue
+		}
+		rt.mu.Lock()
+		rt.warnFired[key] = struct{}{}
+		rt.mu.Unlock()
+		l.emitLogonWarnFact(sid, mins, ev.NextForbidden)
+	}
+
 	for sid, owned := range man.LogonHours {
 		if err := l.refuseHoursSID(sid); err != nil {
 			continue // never log off privileged / self
@@ -215,6 +264,14 @@ func (l *Loop) enforceOwnedLogonHours(ctx context.Context, man *Manifest) error 
 		}
 	}
 	return first
+}
+
+func logonWarnMinutesBySID(doc policy.Document) map[string]int {
+	out := make(map[string]int, len(doc.LogonHours))
+	for _, e := range doc.LogonHours {
+		out[e.SID] = e.WarnMinutes
+	}
+	return out
 }
 
 func sessionExistsForLogoff(state string) bool {

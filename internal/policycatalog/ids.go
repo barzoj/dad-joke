@@ -10,7 +10,7 @@ const (
 )
 
 // ImportRev is the seed revision for all builtins in this ticket.
-const ImportRev int32 = 3
+const ImportRev int32 = 4
 
 // ExpectedBuiltinIDs is the exact sorted set of seeded definition ids (AC1).
 var ExpectedBuiltinIDs = []string{

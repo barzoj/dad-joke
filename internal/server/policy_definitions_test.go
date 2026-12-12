@@ -81,4 +81,22 @@ func TestPolicyDefinitions_ListGetSearchAuth(t *testing.T) {
 	if len(defs) != 1 || defs[0]["id"] != policycatalog.IDNoControlPanel {
 		t.Fatalf("search Control Panel = %v", defs)
 	}
+
+	code, _, raw = doJSON(t, http.MethodGet, base+"/v1/policy-definitions/"+url.PathEscape(policycatalog.IDLogonHours), pat, nil)
+	if code != http.StatusOK {
+		t.Fatalf("get logon_hours: %d %s", code, raw)
+	}
+	var logon map[string]any
+	if err := json.Unmarshal(raw, &logon); err != nil {
+		t.Fatal(err)
+	}
+	schema, _ := logon["params_schema"].(map[string]any)
+	props, _ := schema["properties"].(map[string]any)
+	wm, ok := props["warn_minutes"].(map[string]any)
+	if !ok {
+		t.Fatalf("logon_hours params_schema missing warn_minutes: %v", schema)
+	}
+	if wm["minimum"] != float64(0) || wm["maximum"] != float64(60) {
+		t.Fatalf("warn_minutes bounds=%v", wm)
+	}
 }

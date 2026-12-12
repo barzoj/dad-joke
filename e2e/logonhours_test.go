@@ -17,14 +17,22 @@ import (
 const errorInvalidLogonHours syscall.Errno = 1328 // ERROR_INVALID_LOGON_HOURS
 
 func hoursDocForSID(sid string, mask []byte) map[string]any {
+	return hoursDocForSIDWarn(sid, mask, -1)
+}
+
+// hoursDocForSIDWarn builds extras.logon_hours. warnMinutes < 0 omits the field
+// (agent default 10); otherwise the value is written explicitly.
+func hoursDocForSIDWarn(sid string, mask []byte, warnMinutes int) map[string]any {
 	doc := e2eEmptyDoc()
+	entry := map[string]any{
+		"sid":   sid,
+		"hours": base64.StdEncoding.EncodeToString(mask),
+	}
+	if warnMinutes >= 0 {
+		entry["warn_minutes"] = warnMinutes
+	}
 	doc["extras"] = map[string]any{
-		"logon_hours": []any{
-			map[string]any{
-				"sid":   sid,
-				"hours": base64.StdEncoding.EncodeToString(mask),
-			},
-		},
+		"logon_hours": []any{entry},
 	}
 	return doc
 }

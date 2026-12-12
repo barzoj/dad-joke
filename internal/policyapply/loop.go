@@ -312,6 +312,30 @@ func (l *Loop) emitLogoffFact(userSID string, sessionID uint32) {
 	})
 }
 
+func (l *Loop) emitLogonWarnFact(userSID string, mins int, at time.Time) {
+	cfg, err := l.loadConfig()
+	if err != nil {
+		l.logf("policyapply: skip logon_hours warn fact (config): %v", err)
+		return
+	}
+	title := truncateRunes(fmt.Sprintf(
+		"logon_hours warn %s in %d min at=%s",
+		userSID, mins, at.UTC().Format(time.RFC3339),
+	), 256)
+	ok := true
+	l.enqueueFact(cfg, agentapi.FactItem{
+		Ts:      l.now().UTC(),
+		Kind:    agentapi.PolicyResult,
+		Plugin:  pluginName,
+		DurS:    0,
+		UserSid: &userSID,
+		Data: agentapi.FactData{
+			Ok:    &ok,
+			Title: &title,
+		},
+	})
+}
+
 func (l *Loop) enqueueFact(cfg config.Config, item agentapi.FactItem) {
 	if l.Queue == nil {
 		return
