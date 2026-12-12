@@ -92,7 +92,7 @@ The machine should appear via ControlAPI `GET /v1/machines` or MCP `list_machine
 
 ### 6. Connect an MCP client
 
-Point Cursor / Claude custom connectors at the Streamable HTTP endpoint with a **PAT** bearer (not the agent token):
+When OAuth is enabled (`DAD_JOKE_PUBLIC_BASE_URL` set), prefer pointing Claude / ChatGPT / Cursor remote MCP at `/mcp` and completing browser login. For local compose without OAuth, or clients that only accept a header, use a **PAT** bearer (not the agent token):
 
 ```json
 {
@@ -107,7 +107,7 @@ Point Cursor / Claude custom connectors at the Streamable HTTP endpoint with a *
 }
 ```
 
-For production, use `https://mcp.your-server.example/mcp` and the same header shape. When `DAD_JOKE_PUBLIC_BASE_URL` is set, OAuth 2.1 + PKCE browser login is also available; PAT/session bearer auth remains valid either way. Details: [Connect an MCP client](../README.md#connect-an-mcp-client).
+For production, use `https://mcp.your-server.example/mcp` (OAuth and/or the same header shape). PAT/session bearer auth remains valid with OAuth on or off. Details: [Connect an MCP client](../README.md#connect-an-mcp-client). Hosted parent walkthrough: [`HOSTED_GETTING_STARTED.md`](HOSTED_GETTING_STARTED.md).
 
 Smoke the same path CI uses:
 
@@ -242,7 +242,9 @@ Do not pass a PAT, session token, or local hex placeholder when you intend cloud
 
 ## 5. MCP client snippet (Cursor / Claude)
 
-Bearer header (works with or without OAuth enabled). Existing docs treat **Cursor** (and Claude custom connectors that take headers) as the PAT-header path; **Claude Connectors / ChatGPT-style** clients as OAuth. Parent-oriented hosted steps: [`HOSTED_GETTING_STARTED.md`](HOSTED_GETTING_STARTED.md).
+Prefer **OAuth** (browser login) for Claude Connectors, ChatGPT-style clients, and Cursor remote MCP when `DAD_JOKE_PUBLIC_BASE_URL` is set: point the client at `/mcp` and complete authorize in the browser. Parent-oriented hosted steps: [`HOSTED_GETTING_STARTED.md`](HOSTED_GETTING_STARTED.md).
+
+Bearer PAT header (works with or without OAuth; use when a client has no OAuth path):
 
 ```json
 {
@@ -258,8 +260,6 @@ Bearer header (works with or without OAuth enabled). Existing docs treat **Curso
 ```
 
 Required HTTP `Accept` for raw Streamable calls: `application/json, text/event-stream`. Clients that speak MCP Streamable HTTP set this themselves.
-
-OAuth connectors: point at the same `/mcp` URL and complete browser login when `DAD_JOKE_PUBLIC_BASE_URL` is configured.
 
 ---
 

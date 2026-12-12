@@ -14,86 +14,74 @@ import (
 
 // Exercises the hosted getting-started server-side path
 // (docs/HOSTED_GETTING_STARTED.md) on a deployment with signup + OAuth enabled:
-// OAuth signup → authorize continue → MCP manage_agent_tokens (create) →
-// AgentAPI heartbeat → MCP list_machines. Reuses #88/#90/#108/#109/#94 coverage
-// for metadata, connect, signup landings, and PAT-on-heartbeat 401; this test
-// only fills the gap where an OAuth MCP session creates the agent token.
+// standalone GET|POST /oauth/signup (Account created) → OAuth authorize login →
+// MCP manage_agent_tokens (create) → AgentAPI heartbeat → MCP list_machines.
+// Reuses #88/#90/#108/#109/#94 helpers and coverage for metadata, mid-authorize
+// signup, and PAT-on-heartbeat 401; this test matches the parent doc's primary
+// order (account first, then connect).
 func TestE2E_HostedGettingStarted_SignupOAuthAgentTokenListMachines(t *testing.T) {
 	st := openStore(t)
 	rec := &mailer.RecordingMailer{}
 	base := startLiveServerOAuth(t, st, rec, nil)
 
+	email := "hosted-gs-" + uuid.NewString()[:8] + "@example.com"
+	pass := "password123"
+
+	c := cookieClient()
+	g1, err := c.Get(base + "/oauth/signup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sBody := readBody(t, g1)
+	if g1.StatusCode != 200 {
+		t.Fatalf("standalone signup get status=%d body=%s", g1.StatusCode, sBody)
+	}
+	assertHTMLNotJSONError(t, g1.StatusCode, sBody)
+	if !strings.Contains(sBody, "Create parent account") || !strings.Contains(sBody, "Create account") {
+		t.Fatalf("standalone signup missing Create parent account / Create account: %s", sBody)
+	}
+	if htmlFormValue(sBody, "client_id") != "" || htmlFormValue(sBody, "redirect_uri") != "" {
+		t.Fatalf("standalone signup must not carry authorize params: %s", sBody)
+	}
+	csrf := htmlFormValue(sBody, "csrf")
+	if csrf == "" {
+		t.Fatal("missing csrf on standalone signup form")
+	}
+
+	s2, err := c.PostForm(base+"/oauth/signup", url.Values{
+		"csrf": {csrf}, "email": {email},
+		"password": {pass}, "password_confirm": {pass},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	success := readBody(t, s2)
+	if s2.StatusCode != http.StatusOK {
+		t.Fatalf("standalone signup post status=%d body=%s", s2.StatusCode, success)
+	}
+	assertHTMLNotJSONError(t, s2.StatusCode, success)
+	if !strings.Contains(success, "Account created") {
+		t.Fatalf("standalone signup success missing Account created: %s", success)
+	}
+	if hasBareOAuthAuthorizeTarget(success) || strings.Contains(success, "/oauth/authorize") {
+		t.Fatalf("standalone signup success must not link to authorize: %s", success)
+	}
+	if hasMetaRefresh(success) {
+		t.Fatalf("standalone signup success must not meta-refresh: %s", success)
+	}
+
+	// Separate OAuth connect after standalone account creation (doc steps 2–3).
 	redir := "http://127.0.0.1:39120/callback"
 	clientID := e2eRegisterClient(t, base, redir)
 	verifier, challenge := e2ePKCE(t)
 	state := "hosted-gs-" + uuid.NewString()[:8]
-	authQ := authorizeQueryValues(clientID, redir, challenge, e2eResource(base), state)
-
-	c := cookieClient()
-	loginResp, err := c.Get(base + "/oauth/authorize?" + authQ.Encode())
-	if err != nil {
-		t.Fatal(err)
-	}
-	loginBody := readBody(t, loginResp)
-	if loginResp.StatusCode != 200 {
-		t.Fatalf("authorize get status=%d body=%s", loginResp.StatusCode, loginBody)
-	}
-	if !strings.Contains(loginBody, "Dad Joke") || !strings.Contains(loginBody, "Allow access") {
-		t.Fatalf("authorize page missing brand/Allow access: %s", loginBody)
-	}
-	signupHref := hrefFor(loginBody, "No account? Sign up")
-	if signupHref == "" || !strings.Contains(signupHref, "/oauth/signup?") {
-		t.Fatalf("missing signup link: %q body=%s", signupHref, loginBody)
-	}
-
-	signupURL := signupHref
-	if strings.HasPrefix(signupHref, "/") {
-		signupURL = base + signupHref
-	}
-	s1, err := c.Get(signupURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sBody := readBody(t, s1)
-	if s1.StatusCode != 200 {
-		t.Fatalf("signup get status=%d body=%s", s1.StatusCode, sBody)
-	}
-	assertHTMLNotJSONError(t, s1.StatusCode, sBody)
-	if !strings.Contains(sBody, "Create parent account") || !strings.Contains(sBody, "Create account") {
-		t.Fatalf("signup page missing Create parent account / Create account: %s", sBody)
-	}
-	if htmlFormValue(sBody, "client_id") != clientID || htmlFormValue(sBody, "state") != state {
-		t.Fatalf("signup form dropped OAuth params: %s", sBody)
-	}
-	csrf := htmlFormValue(sBody, "csrf")
-	if csrf == "" {
-		t.Fatal("missing csrf on signup form")
-	}
-
-	email := "hosted-gs-" + uuid.NewString()[:8] + "@example.com"
-	pass := "password123"
-	s2, err := c.PostForm(base+"/oauth/signup", mergeForm(authQ, url.Values{
-		"csrf": {csrf}, "email": {email},
-		"password": {pass}, "password_confirm": {pass},
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s2Body := readBody(t, s2)
-	if s2.StatusCode != http.StatusFound {
-		t.Fatalf("signup post status=%d body=%s", s2.StatusCode, s2Body)
-	}
-	loc := s2.Header.Get("Location")
+	code, loc := completeAuthCodeE2E(t, base, clientID, redir, challenge, email, pass, state)
 	lu, err := url.Parse(loc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(loc, redir) {
-		t.Fatalf("signup continue Location=%s want prefix %s", loc, redir)
-	}
-	code := lu.Query().Get("code")
-	if code == "" || lu.Query().Get("state") != state {
-		t.Fatalf("signup continue loc=%s", loc)
+	if !strings.HasPrefix(loc, redir) || lu.Query().Get("code") != code || lu.Query().Get("state") != state {
+		t.Fatalf("authorize continue loc=%s code=%s", loc, code)
 	}
 
 	tokens := exchangeCodeE2E(t, base, clientID, redir, code, verifier)
@@ -118,7 +106,7 @@ func TestE2E_HostedGettingStarted_SignupOAuthAgentTokenListMachines(t *testing.T
 		t.Fatalf("created name=%q want living-room-pc full=%#v", name, created)
 	}
 
-	// Same failure mode as docs: PAT/session must not work on AgentAPI heartbeat.
+	// Same failure mode as docs: non-dj_agt_ must not work on AgentAPI heartbeat.
 	assertPATRejectedOnHeartbeat(t, base, tokens.AccessToken)
 
 	machineID := uuid.NewString()
