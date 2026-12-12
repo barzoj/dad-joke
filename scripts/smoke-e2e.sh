@@ -12,8 +12,11 @@
 #   SMOKE_COMPOSE_FILE=docker-compose.yml       # unused by exec; documented for operators
 #
 # Optional signup-closed probe (separate process with ALLOW_SIGNUP=false):
-#   SMOKE_SIGNUP_CLOSED_BASE_URL=http://127.0.0.1:…   # expect register 403
+#   SMOKE_SIGNUP_CLOSED_BASE_URL=http://127.0.0.1:…   # expect register 403 JSON
 #   SMOKE_SIGNUP_CLOSED_DOCKER_SERVER=<container>      # create-user on that container + login
+#   When OAuth is enabled on that base (DAD_JOKE_PUBLIC_BASE_URL), also asserts
+#   GET|POST /oauth/signup → 403 HTML. When OAuth is off, those routes 404 and
+#   the HTML probe is skipped.
 
 set -euo pipefail
 
@@ -364,9 +367,20 @@ print("oauth signup", sys.argv[2], "HTML 403 ok")
 ' "${body}" "${method}"
     rm -f "${hdr}" "${body}"
   }
-  echo "==> GET|POST /oauth/signup must 403 HTML when ALLOW_SIGNUP=false (OAuth on)"
-  assert_oauth_signup_disabled_html GET "${CLOSED_BASE}/oauth/signup"
-  assert_oauth_signup_disabled_html POST "${CLOSED_BASE}/oauth/signup"
+  # OAuth HTML probe only when OAuth is mounted (PUBLIC_BASE_URL set).
+  OAUTH_AS_CODE=$(curl -sS -o /tmp/dj-smoke-oauth-as.json -w '%{http_code}' \
+    "${CLOSED_BASE}/.well-known/oauth-authorization-server" || true)
+  if [[ "${OAUTH_AS_CODE}" == "200" ]]; then
+    echo "==> GET|POST /oauth/signup must 403 HTML when ALLOW_SIGNUP=false (OAuth on)"
+    assert_oauth_signup_disabled_html GET "${CLOSED_BASE}/oauth/signup"
+    assert_oauth_signup_disabled_html POST "${CLOSED_BASE}/oauth/signup"
+  elif [[ "${OAUTH_AS_CODE}" == "404" ]]; then
+    echo "==> OAuth off on signup-closed target (AS metadata 404); skip HTML /oauth/signup probe"
+  else
+    echo "unexpected oauth-authorization-server status=${OAUTH_AS_CODE} (want 200 or 404)" >&2
+    cat /tmp/dj-smoke-oauth-as.json >&2 || true
+    exit 1
+  fi
   if [[ -n "${SMOKE_SIGNUP_CLOSED_DOCKER_SERVER}" ]]; then
     need_cmd docker
     CU_PASS="Closed!${CLOSED_SUFFIX}Aa1"
