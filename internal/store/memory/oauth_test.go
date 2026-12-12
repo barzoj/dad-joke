@@ -37,10 +37,14 @@ func TestOAuthStores_CodeMarkUsedAndTokenFamily(t *testing.T) {
 	if err := st.OAuthAuthCodes().Create(ctx, code); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.OAuthAuthCodes().MarkUsed(ctx, code.ID, now); err != nil {
+	if err := st.OAuthAuthCodes().MarkUsed(ctx, code.ID, now, "refresh-1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.OAuthAuthCodes().MarkUsed(ctx, code.ID, now); !errors.Is(err, store.ErrConflict) {
+	gotCode, err := st.OAuthAuthCodes().GetByHash(ctx, "h1")
+	if err != nil || gotCode.IssuedRefreshID != "refresh-1" {
+		t.Fatalf("issued refresh bind: %v %#v", err, gotCode)
+	}
+	if err := st.OAuthAuthCodes().MarkUsed(ctx, code.ID, now, "refresh-2"); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("second mark: %v", err)
 	}
 

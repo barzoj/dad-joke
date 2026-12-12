@@ -64,7 +64,7 @@ func (s *Server) tokenAuthorizationCode(w http.ResponseWriter, r *http.Request) 
 	now := s.now()
 	if code.UsedAt != nil || !code.ExpiresAt.After(now) {
 		s.revokeIssuedRefresh(r, code)
-		_ = s.store.OAuthAuthCodes().MarkUsed(r.Context(), code.ID, now)
+		_ = s.store.OAuthAuthCodes().MarkUsed(r.Context(), code.ID, now, "")
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "authorization code expired or already used")
 		return
 	}
@@ -84,9 +84,12 @@ func (s *Server) tokenAuthorizationCode(w http.ResponseWriter, r *http.Request) 
 		writeOAuthError(w, http.StatusBadRequest, "invalid_target", "resource mismatch")
 		return
 	}
-	if err := s.store.OAuthAuthCodes().MarkUsed(r.Context(), code.ID, now); err != nil {
+
+	// Pre-allocate refresh id and bind it atomically with MarkUsed so a concurrent
+	// replay can always revoke the winning grant's family.
+	refreshID := uuid.NewString()
+	if err := s.store.OAuthAuthCodes().MarkUsed(r.Context(), code.ID, now, refreshID); err != nil {
 		if errors.Is(err, store.ErrConflict) {
-			// Lost race / replay: re-read and revoke any tokens from the winner.
 			if again, gerr := s.store.OAuthAuthCodes().GetByHash(r.Context(), tokenhash.Hash(rawCode)); gerr == nil {
 				s.revokeIssuedRefresh(r, again)
 			}
@@ -97,16 +100,11 @@ func (s *Server) tokenAuthorizationCode(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	resp, refreshID, err := s.issueTokenPair(r, clientID, code.UserID, code.TenantID, wantResource, code.Scope, "")
+	resp, err := s.issueTokenPair(r, clientID, code.UserID, code.TenantID, wantResource, code.Scope, "", refreshID)
 	if err != nil {
 		s.logf("oauth issue tokens: %v", err)
-		writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "token issue failed")
-		return
-	}
-	if err := s.store.OAuthAuthCodes().SetIssuedRefresh(r.Context(), code.ID, refreshID); err != nil {
-		s.logf("oauth bind refresh to code: %v", err)
 		_ = s.store.OAuthTokens().RevokeFamily(r.Context(), refreshID, now)
-		writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "token bind failed")
+		writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "token issue failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -166,10 +164,9 @@ func (s *Server) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "refresh revoke failed")
 		return
 	}
-	// Revoke access tokens tied to this refresh (descendants none yet).
 	_ = s.store.OAuthTokens().RevokeFamily(r.Context(), old.ID, now)
 
-	resp, _, err := s.issueTokenPair(r, clientID, old.UserID, old.TenantID, wantResource, old.Scope, old.ID)
+	resp, err := s.issueTokenPair(r, clientID, old.UserID, old.TenantID, wantResource, old.Scope, old.ID, "")
 	if err != nil {
 		s.logf("oauth refresh issue: %v", err)
 		writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "token issue failed")
@@ -178,17 +175,23 @@ func (s *Server) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) issueTokenPair(r *http.Request, clientID, userID, tenantID, resource, scope, parentRefreshID string) (*tokenResponse, string, error) {
+// issueTokenPair creates refresh+access. refreshID, when non-empty, is the
+// predetermined refresh document id (auth-code binding). parentRefreshID links
+// rotation.
+func (s *Server) issueTokenPair(r *http.Request, clientID, userID, tenantID, resource, scope, parentRefreshID, refreshID string) (*tokenResponse, error) {
 	now := s.now()
 	if scope == "" {
 		scope = defaultScope
 	}
 	rawRefresh, refreshPrefix, refreshHash, err := tokenhash.GenerateOAuthRefresh()
 	if err != nil {
-		return nil, "", err
+		return nil, err
+	}
+	if refreshID == "" {
+		refreshID = uuid.NewString()
 	}
 	refresh := &store.OAuthToken{
-		ID:              uuid.NewString(),
+		ID:              refreshID,
 		Kind:            store.OAuthTokenKindRefresh,
 		Hash:            refreshHash,
 		Prefix:          refreshPrefix,
@@ -202,12 +205,12 @@ func (s *Server) issueTokenPair(r *http.Request, clientID, userID, tenantID, res
 		CreatedAt:       now,
 	}
 	if err := s.store.OAuthTokens().Create(r.Context(), refresh); err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
 	rawAccess, accessPrefix, accessHash, err := tokenhash.GenerateOAuthAccess()
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	access := &store.OAuthToken{
 		ID:             uuid.NewString(),
@@ -224,7 +227,7 @@ func (s *Server) issueTokenPair(r *http.Request, clientID, userID, tenantID, res
 		CreatedAt:      now,
 	}
 	if err := s.store.OAuthTokens().Create(r.Context(), access); err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	return &tokenResponse{
 		AccessToken:  rawAccess,
@@ -232,5 +235,5 @@ func (s *Server) issueTokenPair(r *http.Request, clientID, userID, tenantID, res
 		ExpiresIn:    int64(accessTokenTTL / time.Second),
 		RefreshToken: rawRefresh,
 		Scope:        scope,
-	}, refresh.ID, nil
+	}, nil
 }

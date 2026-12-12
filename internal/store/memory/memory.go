@@ -411,7 +411,7 @@ func (o oauthAuthCodeStore) GetByHash(_ context.Context, hash string) (*store.OA
 	return &cp, nil
 }
 
-func (o oauthAuthCodeStore) MarkUsed(_ context.Context, id string, at time.Time) error {
+func (o oauthAuthCodeStore) MarkUsed(_ context.Context, id string, at time.Time, issuedRefreshID string) error {
 	o.s.mu.Lock()
 	defer o.s.mu.Unlock()
 	c, ok := o.s.oauthCodes[id]
@@ -423,21 +423,9 @@ func (o oauthAuthCodeStore) MarkUsed(_ context.Context, id string, at time.Time)
 	}
 	ts := at.UTC()
 	c.UsedAt = &ts
-	o.s.oauthCodes[id] = c
-	return nil
-}
-
-func (o oauthAuthCodeStore) SetIssuedRefresh(_ context.Context, id, refreshID string) error {
-	if id == "" || refreshID == "" {
-		return store.ErrInvalid
+	if issuedRefreshID != "" {
+		c.IssuedRefreshID = issuedRefreshID
 	}
-	o.s.mu.Lock()
-	defer o.s.mu.Unlock()
-	c, ok := o.s.oauthCodes[id]
-	if !ok {
-		return store.ErrNotFound
-	}
-	c.IssuedRefreshID = refreshID
 	o.s.oauthCodes[id] = c
 	return nil
 }

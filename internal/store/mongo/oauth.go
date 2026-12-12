@@ -146,13 +146,17 @@ func (o oauthAuthCodeStore) GetByHash(ctx context.Context, hash string) (*store.
 	return oauthAuthCodeFromDoc(d), nil
 }
 
-func (o oauthAuthCodeStore) MarkUsed(ctx context.Context, id string, at time.Time) error {
+func (o oauthAuthCodeStore) MarkUsed(ctx context.Context, id string, at time.Time, issuedRefreshID string) error {
+	set := bson.D{{Key: "used_at", Value: at.UTC()}}
+	if issuedRefreshID != "" {
+		set = append(set, bson.E{Key: "issued_refresh_id", Value: issuedRefreshID})
+	}
 	res, err := o.s.coll(collOAuthAuthCodes).UpdateOne(ctx,
 		bson.D{
 			{Key: "_id", Value: id},
 			{Key: "used_at", Value: bson.D{{Key: "$exists", Value: false}}},
 		},
-		bson.D{{Key: "$set", Value: bson.D{{Key: "used_at", Value: at.UTC()}}}},
+		bson.D{{Key: "$set", Value: set}},
 	)
 	if err != nil {
 		return err
@@ -169,23 +173,6 @@ func (o oauthAuthCodeStore) MarkUsed(ctx context.Context, id string, at time.Tim
 		return findErr
 	}
 	return store.ErrConflict
-}
-
-func (o oauthAuthCodeStore) SetIssuedRefresh(ctx context.Context, id, refreshID string) error {
-	if id == "" || refreshID == "" {
-		return store.ErrInvalid
-	}
-	res, err := o.s.coll(collOAuthAuthCodes).UpdateOne(ctx,
-		bson.D{{Key: "_id", Value: id}},
-		bson.D{{Key: "$set", Value: bson.D{{Key: "issued_refresh_id", Value: refreshID}}}},
-	)
-	if err != nil {
-		return err
-	}
-	if res.MatchedCount == 0 {
-		return store.ErrNotFound
-	}
-	return nil
 }
 
 type oauthTokenDoc struct {

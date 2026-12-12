@@ -54,10 +54,10 @@ type OAuthClientStore interface {
 type OAuthAuthCodeStore interface {
 	Create(ctx context.Context, c *OAuthAuthCode) error
 	GetByHash(ctx context.Context, hash string) (*OAuthAuthCode, error)
-	// MarkUsed sets UsedAt when unused. Already used → ErrConflict; missing → ErrNotFound.
-	MarkUsed(ctx context.Context, id string, at time.Time) error
-	// SetIssuedRefresh records the refresh token issued for this code (replay revoke).
-	SetIssuedRefresh(ctx context.Context, id, refreshID string) error
+	// MarkUsed sets UsedAt when unused. When issuedRefreshID is non-empty it is
+	// bound in the same update so a concurrent replay can revoke that family.
+	// Already used → ErrConflict; missing → ErrNotFound.
+	MarkUsed(ctx context.Context, id string, at time.Time, issuedRefreshID string) error
 }
 
 // OAuthTokenStore persists opaque OAuth access and refresh tokens.
