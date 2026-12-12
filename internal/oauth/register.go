@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/barzoj/dad-joke/internal/store"
 	"github.com/google/uuid"
@@ -31,6 +32,14 @@ type registerResponse struct {
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if s.registrations != nil {
+		ipKey := "oauthdcr:ip:" + clientIP(r)
+		if retry, ok := s.registrations.Allow(ipKey); !ok {
+			writeOAuthErrorRetryAfter(w, retry, "temporarily_unavailable", "too many registration attempts")
+			return
+		}
+	}
+
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "cannot read body")
@@ -50,6 +59,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, ru := range req.RedirectURIs {
+		if utf8.RuneCountInString(ru) > maxRedirectURILen {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect_uri too long")
+			return
+		}
 		if err := validateRedirectURI(ru); err != nil {
 			writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", err.Error())
 			return
@@ -57,6 +70,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	authMethod := strings.TrimSpace(req.TokenEndpointAuthMethod)
+	if utf8.RuneCountInString(authMethod) > 64 {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "token_endpoint_auth_method too long")
+		return
+	}
 	if authMethod == "" {
 		authMethod = "none"
 	}
@@ -69,8 +86,12 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if len(grantTypes) == 0 {
 		grantTypes = []string{"authorization_code", "refresh_token"}
 	}
+	if len(grantTypes) > 8 {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "too many grant_types")
+		return
+	}
 	for _, g := range grantTypes {
-		if g != "authorization_code" && g != "refresh_token" {
+		if utf8.RuneCountInString(g) > 64 || (g != "authorization_code" && g != "refresh_token") {
 			writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "unsupported grant_type")
 			return
 		}
@@ -79,14 +100,35 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if len(responseTypes) == 0 {
 		responseTypes = []string{"code"}
 	}
+	if len(responseTypes) > 8 {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "too many response_types")
+		return
+	}
 	for _, rt := range responseTypes {
-		if rt != "code" {
+		if utf8.RuneCountInString(rt) > 64 || rt != "code" {
 			writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "unsupported response_type")
 			return
 		}
 	}
 
+	if scope := strings.TrimSpace(req.Scope); scope != "" {
+		if utf8.RuneCountInString(scope) > maxScopeLen {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "scope too long")
+			return
+		}
+		for _, sc := range strings.Fields(scope) {
+			if sc != defaultScope {
+				writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "unsupported scope")
+				return
+			}
+		}
+	}
+
 	name := strings.TrimSpace(req.ClientName)
+	if utf8.RuneCountInString(name) > maxClientNameLen {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "client_name too long")
+		return
+	}
 	if name == "" {
 		name = "MCP client"
 	}

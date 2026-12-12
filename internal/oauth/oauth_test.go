@@ -16,22 +16,30 @@ import (
 
 	"github.com/barzoj/dad-joke/internal/createuser"
 	"github.com/barzoj/dad-joke/internal/oauth"
+	"github.com/barzoj/dad-joke/internal/ratelimit"
 	"github.com/barzoj/dad-joke/internal/server"
 	"github.com/barzoj/dad-joke/internal/store"
 	"github.com/barzoj/dad-joke/internal/store/memory"
 	"github.com/barzoj/dad-joke/internal/tokenhash"
+	"github.com/google/uuid"
 )
 
 func startOAuthServer(t *testing.T, st store.Store, publicBase string) (baseURL string, clock *time.Time) {
 	t.Helper()
+	return startOAuthServerCfg(t, st, server.Config{PublicBaseURL: publicBase})
+}
+
+func startOAuthServerCfg(t *testing.T, st store.Store, cfg server.Config) (baseURL string, clock *time.Time) {
+	t.Helper()
 	now := time.Date(2026, 3, 15, 12, 0, 0, 0, time.UTC)
 	clock = &now
 	secure := false
-	cfg := server.Config{
-		Store:         st,
-		PublicBaseURL: publicBase,
-		CookieSecure:  &secure,
-		Clock:         func() time.Time { return clock.UTC() },
+	cfg.Store = st
+	if cfg.CookieSecure == nil {
+		cfg.CookieSecure = &secure
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = func() time.Time { return clock.UTC() }
 	}
 	srv, err := server.New(cfg)
 	if err != nil {
@@ -88,12 +96,14 @@ func jsonString(s string) string {
 	return string(b)
 }
 
-func seedUser(t *testing.T, st store.Store, email, pass string) {
+func seedUser(t *testing.T, st store.Store, email, pass string) string {
 	t.Helper()
 	// Tenant name defaults to email so parallel tenants never collide.
-	if _, err := createuser.Run(context.Background(), st, email, pass, ""); err != nil {
+	res, err := createuser.Run(context.Background(), st, email, pass, "")
+	if err != nil {
 		t.Fatal(err)
 	}
+	return res.TenantID
 }
 
 func TestOAuth_MetadataAndDisabledWithoutBaseURL(t *testing.T) {
@@ -264,9 +274,9 @@ func TestOAuth_HappyPathAndMCPWithPATStillWorks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = mcpResp.Body.Close() }()
-	if mcpResp.StatusCode == http.StatusUnauthorized {
+	if mcpResp.StatusCode < 200 || mcpResp.StatusCode >= 300 {
 		b, _ := io.ReadAll(mcpResp.Body)
-		t.Fatalf("mcp oauth unauthorized: %s", b)
+		t.Fatalf("mcp oauth status=%d body=%s", mcpResp.StatusCode, b)
 	}
 
 	// Bearer PAT path unchanged: issue PAT via session-equivalent ControlAPI login then MCP.
@@ -310,9 +320,9 @@ func TestOAuth_HappyPathAndMCPWithPATStillWorks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = patMCPResp.Body.Close() }()
-	if patMCPResp.StatusCode == http.StatusUnauthorized {
+	if patMCPResp.StatusCode < 200 || patMCPResp.StatusCode >= 300 {
 		b, _ := io.ReadAll(patMCPResp.Body)
-		t.Fatalf("mcp pat unauthorized: %s", b)
+		t.Fatalf("mcp pat status=%d body=%s", patMCPResp.StatusCode, b)
 	}
 
 	// WWW-Authenticate present on missing auth when OAuth is enabled.
@@ -478,8 +488,15 @@ func TestOAuth_FailureModes(t *testing.T) {
 func TestOAuth_CrossTenantIsolation(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
-	seedUser(t, st, "a@example.com", "password123")
-	seedUser(t, st, "b@example.com", "password123")
+	_ = seedUser(t, st, "a@example.com", "password123")
+	tenantB := seedUser(t, st, "b@example.com", "password123")
+	machineBID := uuid.NewString()
+	if err := st.Machines().Upsert(context.Background(), &store.Machine{
+		ID: machineBID, TenantID: tenantB, Hostname: "b-host",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	public := "http://oauth.test.invalid"
 	base, _ := startOAuthServer(t, st, public)
 	redir := "http://127.0.0.1:39997/cb"
@@ -491,17 +508,23 @@ func TestOAuth_CrossTenantIsolation(t *testing.T) {
 	codeB := completeAuthCode(t, base, public, clientID, redir, challenge, "b@example.com", "password123")
 	tokB := exchangeCode(t, base, clientID, redir, codeB, verifier)
 
-	// Each token sees only its tenant machines (empty lists, different tenants).
-	machinesA := getMachines(t, base, tokA)
-	machinesB := getMachines(t, base, tokB)
-	if machinesA == nil || machinesB == nil {
-		t.Fatal("expected machine lists")
-	}
-	// Confirm auth contexts differ via /v1/auth/me
 	meA := getMe(t, base, tokA)
 	meB := getMe(t, base, tokB)
 	if meA["email"] == meB["email"] || meA["tenant_id"] == meB["tenant_id"] {
 		t.Fatalf("expected distinct tenants: %#v %#v", meA, meB)
+	}
+
+	machinesA := getMachines(t, base, tokA)
+	machinesB := getMachines(t, base, tokB)
+	if len(machinesA) != 0 {
+		t.Fatalf("tenant A OAuth token must not see tenant B machines, got %#v", machinesA)
+	}
+	if len(machinesB) != 1 {
+		t.Fatalf("tenant B should see its seeded machine, got %#v", machinesB)
+	}
+	row, _ := machinesB[0].(map[string]any)
+	if row["machine_id"] != machineBID {
+		t.Fatalf("tenant B machine_id=%v want %q", row["machine_id"], machineBID)
 	}
 }
 
@@ -632,15 +655,116 @@ func TestOAuth_LogoutRevokesOAuthAccess(t *testing.T) {
 
 func TestNormalizePublicBaseURL(t *testing.T) {
 	t.Parallel()
-	got, err := oauth.NormalizePublicBaseURL(" https://Example.COM/base/ ")
+	got, err := oauth.NormalizePublicBaseURL(" https://Example.COM:8443/ ")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != "https://Example.COM/base" {
+	if got != "https://Example.COM:8443" {
 		t.Fatalf("got %q", got)
 	}
+	if _, err := oauth.NormalizePublicBaseURL("https://Example.COM/base"); err == nil {
+		t.Fatal("expected path rejection")
+	}
 	if _, err := oauth.NormalizePublicBaseURL("ftp://x"); err == nil {
-		t.Fatal("expected error")
+		t.Fatal("expected scheme error")
+	}
+}
+
+func TestOAuth_PKCEPlainAndMissingChallengeRejected(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	seedUser(t, st, "parent@example.com", "password123")
+	public := "http://oauth.test.invalid"
+	base, _ := startOAuthServer(t, st, public)
+	redir := "http://127.0.0.1:39996/cb"
+	clientID := registerClient(t, base, redir)
+	_, challenge := pkcePair(t)
+	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	plain, err := c.Get(base + "/oauth/authorize?" + url.Values{
+		"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {redir},
+		"code_challenge": {challenge}, "code_challenge_method": {"plain"},
+		"resource": {public + "/mcp"},
+	}.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = plain.Body.Close() }()
+	if plain.StatusCode != http.StatusFound {
+		t.Fatalf("plain PKCE status=%d", plain.StatusCode)
+	}
+	if loc := plain.Header.Get("Location"); !strings.Contains(loc, "error=") {
+		t.Fatalf("plain PKCE redirect missing error: %s", loc)
+	}
+
+	missing, err := c.Get(base + "/oauth/authorize?" + url.Values{
+		"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {redir},
+		"code_challenge_method": {"S256"}, "resource": {public + "/mcp"},
+	}.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = missing.Body.Close() }()
+	if missing.StatusCode != http.StatusFound {
+		t.Fatalf("missing challenge status=%d", missing.StatusCode)
+	}
+	if loc := missing.Header.Get("Location"); !strings.Contains(loc, "error=") {
+		t.Fatalf("missing challenge redirect missing error: %s", loc)
+	}
+}
+
+func TestOAuth_DCRRateLimitAndClientNameBound(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	now := time.Date(2026, 3, 15, 12, 0, 0, 0, time.UTC)
+	clock := &now
+	secure := false
+	lim := ratelimit.New(ratelimit.Config{Window: time.Minute, MaxHits: 2, Clock: func() time.Time { return clock.UTC() }})
+	base, _ := startOAuthServerCfg(t, st, server.Config{
+		PublicBaseURL: "http://oauth.test.invalid",
+		CookieSecure:  &secure,
+		DCRLimiter:    lim,
+		Clock:         func() time.Time { return clock.UTC() },
+	})
+	redir := "http://127.0.0.1:39995/cb"
+	bodyOK := `{"redirect_uris":[` + jsonString(redir) + `],"client_name":"ok","token_endpoint_auth_method":"none"}`
+	for i := 0; i < 2; i++ {
+		resp, err := http.Post(base+"/oauth/register", "application/json", strings.NewReader(bodyOK))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("register[%d] status=%d", i, resp.StatusCode)
+		}
+	}
+	limited, err := http.Post(base+"/oauth/register", "application/json", strings.NewReader(bodyOK))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = limited.Body.Close() }()
+	if limited.StatusCode != http.StatusTooManyRequests {
+		b, _ := io.ReadAll(limited.Body)
+		t.Fatalf("want 429 got %d body=%s", limited.StatusCode, b)
+	}
+	if limited.Header.Get("Retry-After") == "" {
+		t.Fatal("missing Retry-After")
+	}
+
+	// Fresh limiter for oversize name (avoid shared IP budget).
+	st2 := memory.New()
+	base2, _ := startOAuthServer(t, st2, "http://oauth.test.invalid")
+	longName := strings.Repeat("n", 200)
+	over, err := http.Post(base2+"/oauth/register", "application/json", strings.NewReader(
+		`{"redirect_uris":[`+jsonString(redir)+`],"client_name":`+jsonString(longName)+`,"token_endpoint_auth_method":"none"}`,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = over.Body.Close() }()
+	if over.StatusCode != http.StatusBadRequest {
+		b, _ := io.ReadAll(over.Body)
+		t.Fatalf("oversize name status=%d body=%s", over.StatusCode, b)
 	}
 }
 

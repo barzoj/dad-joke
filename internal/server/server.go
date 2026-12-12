@@ -32,6 +32,7 @@ const (
 	defaultAuthFailMax  = 30
 	defaultMutationMax  = 120
 	defaultLoginFailMax = 10
+	defaultDCRMax       = 10
 	defaultLimitWindow  = time.Minute
 )
 
@@ -45,6 +46,7 @@ type Config struct {
 	AuthFailureLimiter  *ratelimit.Limiter
 	MutationLimiter     *ratelimit.Limiter
 	LoginFailureLimiter *ratelimit.Limiter
+	DCRLimiter          *ratelimit.Limiter
 	Clock               func() time.Time
 
 	// AllowSignup controls POST /v1/auth/register (default true when unset via pointer).
@@ -57,8 +59,9 @@ type Config struct {
 	// Must match the Mongo facts TTL configured at store open.
 	FactsRetentionDays int
 
-	// PublicBaseURL is the absolute public origin (optional path) used as the
-	// OAuth issuer and to derive the MCP resource URI. Empty disables OAuth.
+	// PublicBaseURL is the absolute public origin (scheme://host[:port]) used as
+	// the OAuth issuer and to derive the MCP resource URI. Empty disables OAuth.
+	// A non-empty path is rejected at startup.
 	PublicBaseURL string
 }
 
@@ -109,6 +112,14 @@ func New(cfg Config) (*Server, error) {
 		loginFail = ratelimit.New(ratelimit.Config{
 			Window:  defaultLimitWindow,
 			MaxHits: defaultLoginFailMax,
+			Clock:   clock,
+		})
+	}
+	dcrLimit := cfg.DCRLimiter
+	if dcrLimit == nil {
+		dcrLimit = ratelimit.New(ratelimit.Config{
+			Window:  defaultLimitWindow,
+			MaxHits: defaultDCRMax,
 			Clock:   clock,
 		})
 	}
@@ -163,6 +174,7 @@ func New(cfg Config) (*Server, error) {
 		CookieSecure:  cookieSecure,
 		Clock:         clock,
 		LoginFailures: loginFail,
+		Registrations: dcrLimit,
 		Log:           logger,
 	})
 	if err != nil {

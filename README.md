@@ -138,7 +138,7 @@ Compose / `.env` values and server process env (defaults from `cmd/server` and `
 | `DAD_JOKE_HTTP_ADDR` | `:8080` | server / compose | HTTP listen address (stay internal behind the proxy) |
 | `ALLOW_SIGNUP` | `true` in process default; prod compose / `.env` prefer `false` | server / compose / `.env` | When `false`, `POST /v1/auth/register` returns `403` |
 | `COOKIE_SECURE` | `true` | server / compose | Session cookie `Secure` flag (`false` only for local HTTP) |
-| `DAD_JOKE_PUBLIC_BASE_URL` | (empty) | server / compose / `.env` | Absolute public base URL for OAuth issuer + MCP resource metadata (no trailing slash). Empty disables OAuth; PAT/session auth still works |
+| `DAD_JOKE_PUBLIC_BASE_URL` | (empty) | server / compose / `.env` | Absolute public origin (`https://host[:port]`, no path) for OAuth issuer + MCP resource metadata. Empty disables OAuth; PAT/session auth still works |
 | `DAD_JOKE_CREATE_USER_PASSWORD` | (empty) | server (`create-user`) | Password for `server create-user` when `--password` is omitted |
 
 <!-- /docs-check:env-vars -->
@@ -248,7 +248,7 @@ Example generic client config (PAT):
 }
 ```
 
-For Claude Connectors / ChatGPT-style OAuth clients, point the connector at the MCP URL above and complete the browser login/consent with a parent account. Set `DAD_JOKE_PUBLIC_BASE_URL` to that same public origin (scheme + host, optional path; no trailing slash).
+For Claude Connectors / ChatGPT-style OAuth clients, point the connector at the MCP URL above and complete the browser login/consent with a parent account. Set `DAD_JOKE_PUBLIC_BASE_URL` to that same public origin (scheme + host [+ port] only; no path).
 
 **Tools:** `list_machines`, `get_machine`, `assign_policy`, `run_script`, `get_job`, `list_events`, `list_facts`, `get_usage`, `manage_agent_tokens`, `search_policy_catalog`, `manage_profile`, `get_policy_status`.
 

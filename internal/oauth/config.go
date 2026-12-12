@@ -12,26 +12,33 @@ import (
 )
 
 const (
-	defaultScope           = "mcp"
-	authCodeTTL            = 5 * time.Minute
-	accessTokenTTL         = time.Hour
-	refreshTokenTTL        = 30 * 24 * time.Hour
-	csrfCookieName         = "dj_oauth_csrf"
-	csrfTTL                = 30 * time.Minute
+	defaultScope             = "mcp"
+	authCodeTTL              = 5 * time.Minute
+	accessTokenTTL           = time.Hour
+	refreshTokenTTL          = 30 * 24 * time.Hour
+	csrfCookieName           = "dj_oauth_csrf"
+	csrfTTL                  = 30 * time.Minute
 	maxRedirectURIsPerClient = 16
+	maxClientNameLen         = 128
+	maxRedirectURILen        = 2048
+	maxScopeLen              = 64
 )
 
 // Config configures the OAuth authorization server.
 type Config struct {
 	Store         store.Store
-	PublicBaseURL string // absolute http(s) base, no trailing slash; empty disables OAuth
+	PublicBaseURL string // absolute http(s) origin (scheme+host[+port]); empty disables OAuth
 	CookieSecure  bool
 	Clock         func() time.Time
 	LoginFailures *ratelimit.Limiter
+	// Registrations rate-limits POST /oauth/register per client IP (like login).
+	Registrations *ratelimit.Limiter
 	Log           *log.Logger
 }
 
-// NormalizePublicBaseURL validates and canonicalizes a public base URL.
+// NormalizePublicBaseURL validates and canonicalizes a public origin URL.
+// Only scheme + host [+ port] are accepted (RFC 8414 issuer as origin); a
+// non-empty path is rejected.
 func NormalizePublicBaseURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -45,9 +52,12 @@ func NormalizePublicBaseURL(raw string) (string, error) {
 		return "", fmt.Errorf("oauth: PublicBaseURL must be http or https")
 	}
 	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", fmt.Errorf("oauth: PublicBaseURL must be an absolute origin (optional path)")
+		return "", fmt.Errorf("oauth: PublicBaseURL must be an absolute origin (scheme://host[:port])")
 	}
-	u.Path = strings.TrimRight(u.Path, "/")
+	if path := strings.TrimRight(u.Path, "/"); path != "" {
+		return "", fmt.Errorf("oauth: PublicBaseURL must be an origin only (no path); got %q", u.Path)
+	}
+	u.Path = ""
 	u.RawPath = ""
 	return u.String(), nil
 }

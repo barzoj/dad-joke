@@ -18,6 +18,7 @@ type Server struct {
 	cookieSecure  bool
 	clock         func() time.Time
 	loginFailures *ratelimit.Limiter
+	registrations *ratelimit.Limiter
 	log           *log.Logger
 }
 
@@ -40,6 +41,7 @@ func New(cfg Config) (*Server, error) {
 		cookieSecure:  cfg.CookieSecure,
 		clock:         cfg.clock(),
 		loginFailures: cfg.LoginFailures,
+		registrations: cfg.Registrations,
 		log:           logger,
 	}, nil
 }
