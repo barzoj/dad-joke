@@ -32,6 +32,8 @@ type UserStore interface {
 	Create(ctx context.Context, u *User) error
 	GetByID(ctx context.Context, tenantID, id string) (*User, error)
 	GetByEmail(ctx context.Context, email string) (*User, error)
+	// Delete removes a user by tenant+id (compensating rollback for failed registration).
+	Delete(ctx context.Context, tenantID, id string) error
 	CreateIdentity(ctx context.Context, id *UserIdentity) error
 	GetIdentity(ctx context.Context, provider, subject string) (*UserIdentity, error)
 }

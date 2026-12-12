@@ -31,9 +31,11 @@ type Config struct {
 	CookieSecure  bool
 	Clock         func() time.Time
 	LoginFailures *ratelimit.Limiter
-	// Registrations rate-limits POST /oauth/register per client IP (like login).
+	// Registrations rate-limits POST /oauth/register and HTML signup per client IP.
 	Registrations *ratelimit.Limiter
-	Log           *log.Logger
+	// AllowSignup gates GET|POST /oauth/signup and the login-page signup link.
+	AllowSignup bool
+	Log         *log.Logger
 }
 
 // NormalizePublicBaseURL validates and canonicalizes a public origin URL.
