@@ -1,17 +1,17 @@
 # Dad Joke
 
-Open-source parental control and native policy enforcement for **Windows Home** — a hardened LocalSystem agent plus a self-hosted control plane you can drive from an API or a remote MCP client.
+**Parental control like never before — drive your child's Windows PC from Claude, ChatGPT, or Cursor.**
 
-[![CI](https://github.com/barzoj/dad-joke/actions/workflows/ci.yml/badge.svg)](https://github.com/barzoj/dad-joke/actions/workflows/ci.yml)
-[![Security](https://github.com/barzoj/dad-joke/actions/workflows/security.yml/badge.svg)](https://github.com/barzoj/dad-joke/actions/workflows/security.yml)
-[![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/barzoj/dad-joke/badges/coverage.json)](https://github.com/barzoj/dad-joke/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/barzoj/dad-joke)](https://github.com/barzoj/dad-joke/releases/latest)
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
+Dad Joke is open-source parental control for **Windows Home** (Pro/Enterprise compatible). A small hardened agent on the child's PC enforces native Windows limits; you manage machines, policies, and usage by talking to the AI assistant you already use — or via the HTTP API. Run the control plane yourself, or use the hosted service.
+
+| | |
+| --- | --- |
+| **Self-host** | Deploy the open-source server and agent. Start at [Install the server (self-host)](#install-the-server-self-host). |
+| **Hosted** | Connect in minutes at [https://dj.barzoj.co](https://dj.barzoj.co). |
 
 ## Table of contents
 
-- [What & why](#what--why)
-- [Features](#features)
+- [What it does](#what-it-does)
 - [Architecture at a glance](#architecture-at-a-glance)
 - [Quick start](#quick-start)
 - [Install the server (self-host)](#install-the-server-self-host)
@@ -22,38 +22,24 @@ Open-source parental control and native policy enforcement for **Windows Home** 
 - [Development](#development)
 - [License](#license)
 
-## What & why
+## What it does
 
-Windows Home families need real parental controls without buying Enterprise tooling or sending traffic to a vendor cloud. Dad Joke is built for that:
+Only what exists on `main` today. Technical inventory: [`docs/FEATURES.md`](docs/FEATURES.md).
 
-- The **child session** is a Standard User.
-- The **agent** is a Windows Service under `LocalSystem`, with binaries and config locked to `SYSTEM` + `Administrators`.
-- A **self-hosted control plane** (AgentAPI + ControlAPI + remote MCP) lets a parent — or an assistant talking MCP — manage machines, policies, jobs, and tokens.
-- Everything is **open source** and **self-hosted**. There is no Dad Joke SaaS; you run the server.
+- **Drive the PC from your AI** — remote MCP at `/mcp` with twelve tools (human titles + annotations). When `DAD_JOKE_PUBLIC_BASE_URL` is set, clients use OAuth 2.1 + PKCE (browser login); no manual token paste. Bearer PAT/session auth still works. Details: [`docs/FEATURES.md`](docs/FEATURES.md#remote-mcp), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#remote-mcp-streamable-http).
+- **Set limits parents care about** — school-hours / logon windows (with optional warn-before-logoff), block apps by hash/publisher/path, scheduled evening app blocks, hide Task Manager / Control Panel. Built-in catalog + blueprints; assign via MCP or API. Details: [`docs/FEATURES.md`](docs/FEATURES.md#agent--enforcement), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#policy-composition-gpo-port-model).
+- **See usage** — per-app time and foreground time for a machine-local day; raw session/process/window facts over a range. Details: [`docs/FEATURES.md`](docs/FEATURES.md#agent--enforcement).
+- **Hardened Windows agent** — `LocalSystem` service + per-session helper; install paths locked to `SYSTEM` + `Administrators`; SHA-256–verified self-update from GitHub Releases. Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#two-process-windows-agent).
+- **Accounts you control** — email/password auth; optional self-serve signup (`ALLOW_SIGNUP`); password reset when SMTP (or explicit dev log-link) and a public base URL are configured. Details: [`docs/FEATURES.md`](docs/FEATURES.md#control-plane--auth).
+- **One-shot remote scripts** — enqueue `powershell` / `cmd` jobs with hard timeouts and I/O caps. Details: [`docs/FEATURES.md`](docs/FEATURES.md#agent--enforcement).
 
-Design and threat-model details live in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md), and [`SECURITY.md`](SECURITY.md).
-
-## Features
-
-Only what exists on `main` today:
-
-- **Windows service agent** — delayed auto-start under `LocalSystem`, SCM failure recovery (restart), outbound firewall allow rule for the agent binary, strict `SYSTEM` + `Administrators` ACLs on install and data directories.
-- **Heartbeat & machine inventory** — agent posts `POST /v1/heartbeat` (includes `time_zone` / `utc_offset_minutes`); ControlAPI lists machines with computed `online` / `offline` status.
-- **Versioned low-level policies** — typed `PolicyDocument` desired state per machine (`schema: 1`, `machine[]` / `users` SID map of MS-GPREG registry entries, optional `extras.logon_hours` / `extras.scheduled_app_blocks`). The assignment is the source of truth; `policies` is a derived document recomputed by the pure resolver. ControlAPI `PUT /v1/machines/{id}/assignment` and MCP `assign_policy` resolve before any write; `preview=true` returns the would-be document and writes nothing. Invalid assignment → `400` (nothing written); assignment `expected_version` mismatch → client `409` only; internal policy version conflicts are retried and never surface as client `409` (persistent failure → `5xx`, repaired by startup reconcile of all assignments). `policies.version` bumps only on semantic change; semantic no-ops refresh `source_rev`. Compiled policy is read-only via ControlAPI `GET .../policy` and AgentAPI `GET /v1/policy`. The Windows service fetches the document via AgentAPI when `desired_policy_version` is ahead of `applied_policy_version` and reconciles Administrative Templates into Local GPO `Registry.pol` (machine + per-user), with live `HKU\<SID>` writes when that hive is loaded. Ordinary `machine[]` AppLocker `SrpV2\Exe` entries are also applied on Pro/Server (`AppIDSvc` + effective `Set-AppLockerPolicy` + policy conversion); a stopped `AppIDSvc` is started, a running one is left running (never restarted); Deny is SID-scoped; teardown removes only our rules and flushes via `gpupdate` + conversion (no service restart). `applied_policy_version` advances only after a clean apply. `extras.logon_hours` is applied to the local SAM via `NetUserGetInfo`/`NetUserSetInfo` (single API; Get returns raw GMT; Set converts local→GMT; equal-skip/drift compare in the GMT domain; removal always writes); the product 168-bit mask is local wall-clock (bit 0 = Sunday 00:00). When a listed SID has an Active/Disc interactive session and the mask forbids now, the service ends that session with `WTSLogoffSession` (never `WTSDisconnectSession`, never AutoLogon/`LogonUser` to create a session). Privileged SIDs and the agent service account are refused. Removal always writes the captured previous hours (or all-allowed); re-applying the same owned mask is a no-op. `extras.scheduled_app_blocks` is evaluated locally by the agent (offline-capable): while a weekly window is active it synthesizes the same AppLocker Exe path as `block_exe` (allow baseline guaranteed), warns in the child's session `warn_minutes` before start (`WTSQueryUserToken` + `CreateProcessAsUser`), and at window start applies AppLocker first (stamp immediately before that write), confirms enforcement (event 8001 strictly after the stamp and effective deny rules present; no lookback; bounded timeout + unconfirmed fact + retry), then terminates only matching processes in that SID's session (confirm/terminate `policy.result` facts carry timestamps; never other users / protected / the agent). `get_policy_status` reports scheduled-block active/next-transition. Every ~5 minutes the same serialized apply path compares live owned state (registry `.pol` + live HKLM/HKU when loaded, AppLocker Exe rule IDs, SAM hours) against the manifest; on drift it re-applies and emits one `policy.drift` fact (clean ticks emit none; foreign entries are ignored; registry/AppLocker drift never logs anyone off). The session agent does not apply policy.
-- **One-shot jobs** — enqueue `powershell` or `cmd` scripts; agent claims under a Job Object with hard timeouts, 64 KiB I/O caps, and local JSONL audit.
-- **Events** — agent telemetry ingest with idempotent `event_id`s and a 30-day MongoDB TTL.
-- **Facts & usage** — Windows agent samples interactive sessions (`session.state`) and per-user processes (`proc.sample`) on `sample_interval_seconds` (default 60), queues batches under `ProgramData\DadJoke\facts\` (20 MiB cap, `SYSTEM`+`Administrators` ACL), and uploads to AgentAPI `POST /v1/facts` with durable retry. The per-session agent also tracks the **foreground app** (`fg.sample`: exe/path/pid/title≤256 runes/raw `idle_s`) over versioned IPC; the service validates and enqueues into the same queue (no agent → no fabricated samples). Ingest is append-only and idempotent on `(stream_id, seq)` (retention via `DAD_JOKE_FACTS_RETENTION_DAYS`, default 30 days). ControlAPI `GET /v1/machines/{machine_id}/facts?from&to` (and MCP `list_facts`) returns raw facts including window titles over a time range and accepts kinds `policy.result` / `policy.drift` (`dur_s` must be 0; optional `version` / `ok`); `GET /v1/machines/{machine_id}/usage?date=` returns per-app `seconds` / `fg_seconds` for one machine-local calendar day.
-- **Self-update** — SHA-256–verified updates from GitHub Releases (poll interval default 60s); automatic service restart after apply.
-- **Multi-tenant backend** — local email/password auth, revocable sessions (`dj_ses_…`), agent tokens (`dj_agt_…`), API keys (`dj_pat_…`).
-- **Builtin policy catalog** — product-global definitions (`GET /v1/policy-definitions`, optional `?q=`; `GET /v1/policy-definitions/{id}`) seeded at server startup (`builtin:logon_hours` with optional `warn_minutes` before logoff toast, `builtin:applocker.block_exe`, `builtin:applocker.block_apps_scheduled`, `builtin:disable_taskmgr`, `builtin:no_control_panel`). Keys exist only as emit of a known definition; privileged SIDs and unsafe AppLocker path-only rules are refused. MCP `search_policy_catalog` lists/searches the same set. Assignment is the sole writer of compiled T-25 documents (no direct ControlAPI PUT of a raw `PolicyDocument`).
-- **Builtin policy profiles (blueprints)** — product-global named compositions of catalog settings (`GET /v1/profiles`; `GET /v1/profiles/{id}`) seeded at server startup (`builtin:school_hours`, `builtin:block_exe`, `builtin:lockdown_ui`, `builtin:games_evening`). Settings reference `definition_id` only; child-specific params use `$CHILD_SID` / `$EXE_SHA256` placeholders bound at assignment time. **Builtin-only** (no tenant CRUD). `builtin:games_evening` is schedule-only (20:00–08:00 daily, warn 10m) with no concrete apps — assign with a `rules` override. MCP `manage_profile` (`action=list|get`); MCP `assign_policy` / ControlAPI assignment PUT compile profiles onto a machine.
-- **Remote MCP** — Streamable HTTP at `/mcp` with twelve tools (each with a human `title` and MCP annotations: `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`): `list_machines`, `get_machine`, `assign_policy`, `run_script`, `get_job`, `list_events`, `list_facts`, `get_usage`, `manage_agent_tokens`, `search_policy_catalog`, `manage_profile`, `get_policy_status`. Optional OAuth 2.1 + PKCE (own authorization server) when `DAD_JOKE_PUBLIC_BASE_URL` is set; bearer PAT/session auth always remains available.
+Threat model: [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md). Reporting: [`SECURITY.md`](SECURITY.md).
 
 ## Architecture at a glance
 
-AgentAPI and ControlAPI share a single `cmd/server` binary and one MongoDB-backed DAL: agents speak **AgentAPI** with `dj_agt_…` bearer tokens; parents and MCP clients speak **ControlAPI** / **MCP** with `dj_pat_…` or session credentials. The Windows agent never applies product logic itself beyond reconciling desired state and running claimed jobs.
+AgentAPI and ControlAPI share a single `cmd/server` binary and one MongoDB-backed DAL: agents speak **AgentAPI** with `dj_agt_…` bearer tokens; parents and MCP clients speak **ControlAPI** / **MCP** with `dj_pat_…`, session credentials, or OAuth access tokens. The Windows agent reconciles desired state and runs claimed jobs — it does not own product schedules or quotas.
 
-On Windows the agent is **two processes, one binary**: a `LocalSystem` service in Session 0 (network, secrets, facts queue, job worker, **session supervision**, IPC server, **Administrative Templates + AppLocker Exe + logon-hours apply**) and a per-user `dad-joke.exe session` process in each interactive session (GUI access; no token, no network, no `config.json`; IPC client). The service launches, restarts, and stops session agents, and speaks a versioned named-pipe protocol (`ProtocolVersion` = 1) with each session agent.
+On Windows the agent is **two processes, one binary**: a `LocalSystem` service in Session 0 (network, secrets, facts queue, job worker, session supervision, IPC, policy apply) and a per-user `dad-joke.exe session` process in each interactive session (GUI access; no token, no network, no `config.json`).
 
 ```mermaid
 flowchart LR
@@ -66,7 +52,7 @@ flowchart LR
   DAL --> Mongo[(MongoDB)]
 ```
 
-Full design: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Threat model: [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md). Reporting: [`SECURITY.md`](SECURITY.md).
+Full design: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Quick start
 
@@ -86,9 +72,7 @@ curl -fsS -X POST http://127.0.0.1:8080/v1/auth/register \
   -d '{"email":"you@example.com","password":"choose-a-strong-password","tenant_name":"home"}'
 ```
 
-When OAuth is enabled (`DAD_JOKE_PUBLIC_BASE_URL` set) and `ALLOW_SIGNUP=true`, the authorize login page also links to a server-rendered **Sign up** form at `/oauth/signup` (email, password, confirmation). Success creates the same tenant + parent + session, then continues the pending OAuth authorize redirect when authorize parameters were preserved through signup.
-
-When email delivery is configured (SMTP or explicit dev log-link mode) and `DAD_JOKE_PUBLIC_BASE_URL` is set, the login page shows **Forgot password?** → `/oauth/forgot-password`. The emailed link opens `/oauth/reset-password?token=…` to set a new password. Matching JSON APIs: `POST /v1/auth/password-reset/request` (`{"email":…}` → identical `{"ok":true}` whether or not the address exists, and the same ack when token store or mail delivery fails after lookup) and `POST /v1/auth/password-reset/confirm` (`token`, `password`, `password_confirm` → `204`). Confirm claims the single-use token, then writes the new argon2id hash and `password_changed_at` in one user-document update (no multi-document transaction). Web sessions and OAuth access/refresh tokens issued at or before that instant are rejected at auth time; outstanding reset tokens and auth codes with the same cutoff are likewise invalid. Login/authorize re-check the password hash after verify and after mint (fail closed on lookup errors), and mint credentials with `CreatedAt` strictly after `password_changed_at` so same-millisecond post-reset login works. Physical cleanup of old sessions/tokens is best-effort. Personal access tokens and agent tokens are unchanged. Without delivery configured, the feature is disabled (no login link; endpoints return `403`).
+With `DAD_JOKE_PUBLIC_BASE_URL` set and `ALLOW_SIGNUP=true`, the OAuth login page also links to `/oauth/signup`. With email delivery configured (SMTP or `DAD_JOKE_PASSWORD_RESET_LOG_LINK`), it links to forgot-password. Auth details: [`docs/FEATURES.md`](docs/FEATURES.md#control-plane--auth).
 
 Or run the full smoke path the CI job uses (register → PAT → agent token → heartbeat → MCP):
 
@@ -223,6 +207,7 @@ curl -fsS -X POST https://api.your-server.example/v1/agent-tokens \
   -H 'Content-Type: application/json' \
   -d '{"name":"living-room-pc"}'
 ```
+
 ### Backups and upgrades
 
 ```bash
@@ -242,8 +227,8 @@ Release artifacts on each `v0.0.x` tag: Windows `dad-joke-windows-amd64.exe` (+ 
 ## Connect an MCP client
 
 - **Endpoint:** `https://mcp.your-server.example/mcp` (Streamable HTTP)
-- **Auth (PAT):** `Authorization: Bearer dj_pat_…` (or a user session `dj_ses_…`)
-- **Auth (OAuth):** When `DAD_JOKE_PUBLIC_BASE_URL` is set to the public origin clients use (for example `https://mcp.your-server.example`), the server is its own OAuth 2.1 authorization server with PKCE. MCP clients discover protected-resource metadata (and get `WWW-Authenticate: … resource_metadata=…` on `401`), register via dynamic client registration if needed, and complete authorize + token. The login/consent page accepts the existing parent email/password. When `ALLOW_SIGNUP=true`, that page links to `/oauth/signup` for self-serve registration (same tenant + session as `POST /v1/auth/register`, then continues authorize). When email delivery is configured, that page also links to forgot-password (`/oauth/forgot-password` / `/oauth/reset-password`). Access tokens are opaque `dj_oat_…` bound to `{DAD_JOKE_PUBLIC_BASE_URL}/mcp`. No third-party IdP is required. PAT auth keeps working with OAuth on or off.
+- **Auth (OAuth):** When `DAD_JOKE_PUBLIC_BASE_URL` is set to the public origin clients use, the server is its own OAuth 2.1 authorization server with PKCE. MCP clients discover protected-resource metadata, register if needed, and complete authorize + token in the browser. No third-party IdP. When `ALLOW_SIGNUP=true`, login links to `/oauth/signup`. When email delivery is configured, login also links to forgot-password.
+- **Auth (PAT):** `Authorization: Bearer dj_pat_…` (or a user session `dj_ses_…`) always remains available, with OAuth on or off.
 
 Example generic client config (PAT):
 
@@ -260,9 +245,9 @@ Example generic client config (PAT):
 }
 ```
 
-For Claude Connectors / ChatGPT-style OAuth clients, point the connector at the MCP URL above and complete the browser login/consent with a parent account. Set `DAD_JOKE_PUBLIC_BASE_URL` to that same public origin (scheme + host [+ port] only; no path).
+For Claude Connectors / ChatGPT-style OAuth clients, point the connector at the MCP URL and complete browser login/consent with a parent account. Set `DAD_JOKE_PUBLIC_BASE_URL` to that same public origin (scheme + host [+ port] only; no path).
 
-**Tools (12):** each has a human `title` and MCP annotations (`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`). Read-only: `list_machines`, `get_machine`, `list_events`, `list_facts`, `get_usage`, `search_policy_catalog`, `manage_profile`, `get_policy_status`. Not read-only (destructive): `assign_policy`, `run_script` (`openWorldHint=true`; arbitrary script payload), `get_job` (includes `action=cancel`), `manage_agent_tokens` (`create`/`list`/`revoke`).
+**Tools (12):** each has a human `title` and MCP annotations (`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`). Read-only: `list_machines`, `get_machine`, `list_events`, `list_facts`, `get_usage`, `search_policy_catalog`, `manage_profile`, `get_policy_status`. Not read-only (destructive): `assign_policy`, `run_script` (`openWorldHint=true`; arbitrary script payload), `get_job` (includes `action=cancel`), `manage_agent_tokens` (`create`/`list`/`revoke`). Full contract: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#remote-mcp-streamable-http).
 
 Sample prompt: *List my machines, then create an agent token named `laptop` and show the new token id (not the secret if already shown).*
 
@@ -365,51 +350,19 @@ Stops the service and session agents, then removes the `DadJoke` service, firewa
 - Treat `dj_pat_…` / `dj_agt_…` / `dj_ses_…` as secrets; raw values appear only at creation time.
 - See [`SECURITY.md`](SECURITY.md) for reporting vulnerabilities and [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) for the threat model.
 
-The coverage badge is a free [shields.io endpoint](https://shields.io/badges/endpoint-badge) reading `coverage.json` from the orphan `badges` branch (updated on each push to `main` by the Coverage job; no third-party coverage SaaS or secrets).
-
-Dependency updates: install the free [Renovate GitHub App](https://github.com/apps/renovate) on this repository so `renovate.json` can open weekly grouped patch/minor PRs (and immediate security updates). PRs are also gated by GitHub Dependency Review (`fail-on-severity: high` plus a deny-list for licenses incompatible with AGPL-3.0).
-
 ## Development
 
 ```bash
 make generate   # TypeSpec → OpenAPI → oapi-codegen (gen/ is gitignored)
 make test       # go test ./...
 make vet
-make build      # local dad-joke binary
-make build-windows  # windows/amd64 exe + VERSIONINFO (go-winres from VERSION)
+make build
+make build-windows
 make build-server
 make cover      # race + coverage floor (needs CGO; set DAD_JOKE_MONGODB_URI for DAL tests)
 ```
 
-Windows agent builds (`scripts/build.ps1`, `make build-windows`, CI/release) embed a PE `VERSIONINFO` resource via pinned `go tool go-winres` so Explorer / Task Manager show `FileDescription` (`Dad Joke Parental Control Agent`), `ProductName` (`Dad Joke`), `CompanyName` / `LegalCopyright` (`Barzoj B.V.`), `OriginalFilename` (`dad-joke.exe`), and `FileVersion` / `ProductVersion` from the same build version as `-ldflags` (dev default `0.0.1-dev`; release tags strip a leading `v`). Generated `*.syso` files are gitignored and produced at build time; plain `go build` / `go test` without the generator still work (including non-Windows targets).
-
-Agent and review guidance: [`AGENTS.md`](AGENTS.md). Canonical architecture: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
-
-Native policy spike (T-24): `go test -tags=spike ./e2e/policy-spike/...` on Windows (CI workflow [`.github/workflows/policy-spike.yml`](.github/workflows/policy-spike.yml)); findings in [`docs/policy-spike-findings.md`](docs/policy-spike-findings.md).
-
-Windows E2E (`go test -tags=e2e ./e2e/...`) runs Administrative Templates apply, AppLocker Exe enforce, logon-hours SAM apply, scheduled app-block terminate (hosted), and policy drift restore against a mock AgentAPI on GitHub-hosted `windows-latest`. Hosted AppLocker cases require CreateProcess of the probe as the target user to fail to create after deny with AppLocker/group policy (Win32 1260 / `blocked by group policy`); 1314, scheduled-task registration failures, and `0xC0000142` (console init / no window station) are not a pass. Launch helpers use `CreateProcessWithLogonW` with `CREATE_NO_WINDOW` (not `CreateProcessAsUser` / `CREATE_NEW_CONSOLE`) so elevated Pro SSH without `SeAssignPrimaryTokenPrivilege` still creates the probe. Effective XML and `Test-AppLockerPolicy` are failure evidence only. Hosted logon-hours cases assert real `LogonUser` failure with Win32 **1328** (`ERROR_INVALID_LOGON_HOURS`) outside the window (not a mask read-back). Hosted drift cases assert the live registry value / effective AppLocker deny / SAM hours are restored and exactly one `policy.drift` is ingested (zero on no-op intervals). Hosted scheduled-block cases assert termination of only the target user's matching processes plus a `policy.result` terminate fact. Windows 11 Pro interactive cases (`TestPolicyApplyPro_*`, `TestAppLockerPro_*`, `TestLogonHoursPro_*`, `TestPolicyDriftPro_*`, `TestAssignmentPro_*`, `TestScheduledBlockPro_*`) are in the same package and `t.Skip` unless `DAD_JOKE_E2E_WIN11_PRO=1` (hosted CI must not set this; Pro is run by us after CI is green — SKIP when off, never vacuous PASS). AppLocker Pro restore/clear helpers use the product `SetAppLockerPolicyXML` convert-until-fresh path (stamp before Set, require `Exe.AppLocker` newer, bounded converter retry; never restart `AppIDSvc`; clear does not `FlushAppLockerCache`); `TestAppLockerPro_TeardownFlushRequired`'s restored control must allow launch within 10 s. Logon-hours / drift / assignment / scheduled-block Pro cases additionally require `DAD_JOKE_E2E_CONSOLE_USER` naming an already Active console standard user; when the Pro gate is on, a missing env var or no Active session fails the test (the product never AutoLogon / `LogonUser`-to-create-session / unlock / logoff / kill / restart AppIDSvc). `TestScheduledBlockPro_*` targets that console user's SID and launches the probe into their non-zero WTS session through an `e2ediag`-only agent control path (`WTSQueryUserToken` + `CreateProcessAsUser`, same as the warn toast) — a plain elevated remote shell lacks `SeTcbPrivilege`, and session-0 CPWL throwaway launches are skipped by the product on purpose. After terminate it launches again immediately (no test-side wait for enforcement) and requires AppLocker deny (1260) plus an 8004 event newer than the window start. Assignment Pro builds documents with the real resolver from builtin profiles + `vars` (including `builtin:block_exe` AppLocker then open):
-
-`go test` runs with the `e2e` directory as its working directory, so `DAD_JOKE_BIN` must be an absolute path to an `e2ediag`-built `dad-joke.exe` (same tags as CI Windows E2E).
-
-```powershell
-$env:DAD_JOKE_E2E_WIN11_PRO='1'
-$env:DAD_JOKE_E2E_CONSOLE_USER='consoleuser'
-$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
-go test -v -count=1 -tags=e2e -timeout 30m ./e2e -run 'TestPolicyApplyPro_|TestAppLockerPro_|TestLogonHoursPro_|TestPolicyDriftPro_|TestAssignmentPro_|TestScheduledBlockPro_'
-```
-
-Scheduled-block Pro only:
-
-```powershell
-$env:DAD_JOKE_E2E_WIN11_PRO='1'
-$env:DAD_JOKE_E2E_CONSOLE_USER='consoleuser'
-$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
-go test -v -count=1 -tags=e2e -timeout 30m ./e2e -run 'TestScheduledBlockPro_'
-```
-
-Contributions: open a PR against `main`. Any change that affects user-visible behaviour, install/upgrade steps, config keys, env vars, CLI flags, release artifacts, or an HTTP/MCP API **must** update this README (and `docs/` when design changes) in the same PR.
-
-Docs gate (links, install flags, env vars, Mermaid):
+Windows VERSIONINFO, Pro interactive E2E, docs gates, and contribution rules: [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md). Agent/review guidance: [`AGENTS.md`](AGENTS.md). Canonical architecture: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ```bash
 ./scripts/docs-check.sh
