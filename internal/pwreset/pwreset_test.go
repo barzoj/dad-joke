@@ -136,12 +136,13 @@ func TestService_ConcurrentRequestsLeaveLatestUsable(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(rec.Messages) == 0 {
+	msgs := rec.Snapshot()
+	if len(msgs) == 0 {
 		t.Fatal("expected at least one email")
 	}
 	// At least one emailed token must still confirm (ReplaceUnused is atomic).
 	var confirmed bool
-	for _, msg := range rec.Messages {
+	for _, msg := range msgs {
 		tok := extractToken(t, msg.Body)
 		if err := svc.Confirm(context.Background(), tok, "password456", "password456"); err == nil {
 			confirmed = true

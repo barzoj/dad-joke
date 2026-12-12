@@ -10,6 +10,7 @@ import (
 	"net/smtp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -227,7 +228,9 @@ func (l LogMailer) Send(_ context.Context, to, subject, body string) error {
 }
 
 // RecordingMailer is a test double that records Send calls.
+// Send and snapshot helpers are safe for concurrent use.
 type RecordingMailer struct {
+	mu       sync.Mutex
 	Messages []Message
 	Err      error
 }
@@ -241,6 +244,8 @@ type Message struct {
 
 // Send records the message (or returns Err).
 func (r *RecordingMailer) Send(_ context.Context, to, subject, body string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.Err != nil {
 		return r.Err
 	}
@@ -250,8 +255,26 @@ func (r *RecordingMailer) Send(_ context.Context, to, subject, body string) erro
 
 // Last returns the most recent message, or ok=false.
 func (r *RecordingMailer) Last() (Message, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if len(r.Messages) == 0 {
 		return Message{}, false
 	}
 	return r.Messages[len(r.Messages)-1], true
+}
+
+// Snapshot returns a copy of recorded messages.
+func (r *RecordingMailer) Snapshot() []Message {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]Message, len(r.Messages))
+	copy(out, r.Messages)
+	return out
+}
+
+// Reset clears recorded messages (keeps Err).
+func (r *RecordingMailer) Reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.Messages = nil
 }
