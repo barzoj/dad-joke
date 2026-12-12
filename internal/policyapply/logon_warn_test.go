@@ -87,6 +87,60 @@ func TestLogonHours_WarnMinutesZeroNoToast(t *testing.T) {
 	}
 }
 
+func TestLogonHours_DisconnectedNoWarnMark(t *testing.T) {
+	t.Parallel()
+	loc := time.FixedZone("test", 0)
+	now := time.Date(2026, time.March, 2, 14, 55, 0, 0, loc)
+	mask := policy.AllAllowedHours()
+	policy.SetHourBit(mask, time.Monday, 15, false)
+
+	host := newFakeHost()
+	host.processSID = "S-1-5-18"
+	host.sessions = []HostSession{{ID: 4, UserSID: testSID, State: "disconnected"}}
+	doc := hoursDoc(testSID, mask)
+	doc["extras"].(map[string]any)["logon_hours"].([]any)[0].(map[string]any)["warn_minutes"] = 10
+
+	l, q := testLoop(t, host, &fakeAPI{body: policyBody(1, doc)})
+	l.Now = func() time.Time { return now }
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	host.mu.Lock()
+	n := len(host.notifications)
+	host.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("disconnected must not toast; got %d", n)
+	}
+	if q.hasTitleContaining("logon_hours warn") {
+		t.Fatal("must not emit warn fact when no toast was shown")
+	}
+	rt := l.ensureSched()
+	rt.mu.Lock()
+	fired := len(rt.warnFired)
+	rt.mu.Unlock()
+	if fired != 0 {
+		t.Fatalf("warnFired must stay empty so a later Active session can warn; got %d", fired)
+	}
+
+	// Later Active in the same window → toast once.
+	host.mu.Lock()
+	host.sessions = []HostSession{{ID: 4, UserSID: testSID, State: "active"}}
+	host.mu.Unlock()
+	if err := l.enforceOwnedLogonHours(context.Background(), mustLoadMan(t, l), l.lastDoc); err != nil {
+		t.Fatal(err)
+	}
+	host.mu.Lock()
+	n = len(host.notifications)
+	host.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("want one toast after Active; got %d", n)
+	}
+	if !q.hasTitleContaining("logon_hours warn") {
+		t.Fatal("expected warn fact after toast")
+	}
+}
+
 func TestLogonHours_CurrentlyForbiddenNoWarn(t *testing.T) {
 	t.Parallel()
 	host := newFakeHost()

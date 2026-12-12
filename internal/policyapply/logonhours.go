@@ -212,7 +212,7 @@ func (l *Loop) enforceOwnedLogonHours(ctx context.Context, man *Manifest, doc po
 		if now.Before(ev.WarnAt) || !now.Before(ev.NextForbidden) {
 			continue
 		}
-		key := warnKey(sid, ev.NextForbidden)
+		key := warnKey("logon", sid, ev.NextForbidden)
 		rt := l.ensureSched()
 		rt.mu.Lock()
 		_, fired := rt.warnFired[key]
@@ -226,8 +226,13 @@ func (l *Loop) enforceOwnedLogonHours(ctx context.Context, man *Manifest, doc po
 		}
 		title := "Dad Joke"
 		body := fmt.Sprintf("Компьютер выйдет из системы через %d мин", mins)
-		if err := l.warnSessions(ctx, sid, title, body); err != nil {
+		shown, err := l.warnSessions(ctx, sid, title, body)
+		if err != nil {
 			l.logf("policyapply: logon_hours warn: %v", err)
+			continue
+		}
+		if !shown {
+			// No Active/Locked session yet — retry next tick; do not mark or fact.
 			continue
 		}
 		rt.mu.Lock()
