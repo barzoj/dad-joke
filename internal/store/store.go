@@ -32,6 +32,9 @@ type UserStore interface {
 	Create(ctx context.Context, u *User) error
 	GetByID(ctx context.Context, tenantID, id string) (*User, error)
 	GetByEmail(ctx context.Context, email string) (*User, error)
+	// UpdatePasswordHash replaces the argon2id hash for (tenantID, id).
+	// Missing user → ErrNotFound.
+	UpdatePasswordHash(ctx context.Context, tenantID, id, passwordHash string) error
 	// Delete removes a user by tenant+id (compensating rollback for failed registration).
 	Delete(ctx context.Context, tenantID, id string) error
 	CreateIdentity(ctx context.Context, id *UserIdentity) error
@@ -44,6 +47,18 @@ type SessionStore interface {
 	GetByHash(ctx context.Context, hash string) (*Session, error)
 	GetByID(ctx context.Context, id string) (*Session, error)
 	Revoke(ctx context.Context, id string, at time.Time) error
+	// RevokeAllForUser revokes every unrevoked session for userID.
+	RevokeAllForUser(ctx context.Context, userID string, at time.Time) error
+}
+
+// PasswordResetStore persists hashed single-use password-reset tokens.
+type PasswordResetStore interface {
+	Create(ctx context.Context, t *PasswordResetToken) error
+	GetByHash(ctx context.Context, hash string) (*PasswordResetToken, error)
+	// MarkUsed sets UsedAt when unused. Already used → ErrConflict; missing → ErrNotFound.
+	MarkUsed(ctx context.Context, id string, at time.Time) error
+	// InvalidateUnusedForUser marks every unused token for userID as used (at).
+	InvalidateUnusedForUser(ctx context.Context, userID string, at time.Time) error
 }
 
 // OAuthClientStore persists OAuth client registrations (DCR / static).
@@ -74,6 +89,8 @@ type OAuthTokenStore interface {
 	// RevokeFamily revokes a refresh token, its access tokens, and rotated
 	// descendants (parent_refresh_id chain).
 	RevokeFamily(ctx context.Context, refreshID string, at time.Time) error
+	// RevokeAllForUser revokes every unrevoked OAuth access/refresh token for userID.
+	RevokeAllForUser(ctx context.Context, userID string, at time.Time) error
 	// RetainUntil raises ExpiresAt to until when until is later (keeps revoked
 	// refresh tombstones alive for reuse detection under TTL cleanup).
 	RetainUntil(ctx context.Context, id string, until time.Time) error
@@ -310,6 +327,7 @@ type Store interface {
 	Tenants() TenantStore
 	Users() UserStore
 	Sessions() SessionStore
+	PasswordResets() PasswordResetStore
 	OAuthClients() OAuthClientStore
 	OAuthAuthCodes() OAuthAuthCodeStore
 	OAuthTokens() OAuthTokenStore

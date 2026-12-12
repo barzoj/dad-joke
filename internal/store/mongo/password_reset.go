@@ -1,0 +1,84 @@
+package mongo
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/barzoj/dad-joke/internal/store"
+	"github.com/google/uuid"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+)
+
+type passwordResetStore struct{ s *Store }
+
+func (p passwordResetStore) Create(ctx context.Context, t *store.PasswordResetToken) error {
+	if t == nil || t.UserID == "" || t.TenantID == "" || t.TokenHash == "" {
+		return store.ErrInvalid
+	}
+	cp := *t
+	if cp.ID == "" {
+		cp.ID = uuid.NewString()
+	}
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = time.Now().UTC()
+	}
+	_, err := p.s.coll(collPasswordResets).InsertOne(ctx, passwordResetToDoc(&cp))
+	if err != nil {
+		return mapWriteError(err)
+	}
+	*t = cp
+	return nil
+}
+
+func (p passwordResetStore) GetByHash(ctx context.Context, hash string) (*store.PasswordResetToken, error) {
+	var d passwordResetDoc
+	err := p.s.coll(collPasswordResets).FindOne(ctx, bson.D{{Key: "token_hash", Value: hash}}).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return passwordResetFromDoc(d), nil
+}
+
+func (p passwordResetStore) MarkUsed(ctx context.Context, id string, at time.Time) error {
+	res, err := p.s.coll(collPasswordResets).UpdateOne(ctx,
+		bson.D{
+			{Key: "_id", Value: id},
+			{Key: "used_at", Value: bson.D{{Key: "$exists", Value: false}}},
+		},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "used_at", Value: at.UTC()}}}},
+	)
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 1 {
+		return nil
+	}
+	var d passwordResetDoc
+	err = p.s.coll(collPasswordResets).FindOne(ctx, bson.D{{Key: "_id", Value: id}}).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return store.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return store.ErrConflict
+}
+
+func (p passwordResetStore) InvalidateUnusedForUser(ctx context.Context, userID string, at time.Time) error {
+	if userID == "" {
+		return store.ErrInvalid
+	}
+	_, err := p.s.coll(collPasswordResets).UpdateMany(ctx,
+		bson.D{
+			{Key: "user_id", Value: userID},
+			{Key: "used_at", Value: bson.D{{Key: "$exists", Value: false}}},
+		},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "used_at", Value: at.UTC()}}}},
+	)
+	return err
+}

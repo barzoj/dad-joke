@@ -22,9 +22,11 @@ type loginView struct {
 	Error               string
 	AllowSignup         bool
 	SignupURL           string
+	AllowPasswordReset  bool
+	ForgotURL           string
 }
 
-func loginViewFromParams(client *store.OAuthClient, p authorizeParams, csrf, errMsg string, allowSignup bool) loginView {
+func loginViewFromParams(client *store.OAuthClient, p authorizeParams, csrf, errMsg string, allowSignup, allowPasswordReset bool) loginView {
 	name := "MCP client"
 	if client != nil && client.Name != "" {
 		name = client.Name
@@ -42,9 +44,13 @@ func loginViewFromParams(client *store.OAuthClient, p authorizeParams, csrf, err
 		CSRF:                csrf,
 		Error:               errMsg,
 		AllowSignup:         allowSignup,
+		AllowPasswordReset:  allowPasswordReset,
 	}
 	if allowSignup {
 		v.SignupURL = "/oauth/signup?" + authorizeQuery(p).Encode()
+	}
+	if allowPasswordReset {
+		v.ForgotURL = "/oauth/forgot-password"
 	}
 	return v
 }
@@ -98,6 +104,8 @@ var loginTmpl = template.Must(template.New("oauth-login").Parse(`<!DOCTYPE html>
   .meta { font-size:.8rem; color:var(--muted); margin-top:1rem; }
   .signup { margin-top:1rem; font-size:.9rem; }
   .signup a { color:var(--accent); }
+  .forgot { margin-top:.75rem; font-size:.9rem; }
+  .forgot a { color:var(--accent); }
   /* Extension point for optional IdP buttons (e.g. Google) in a later release. */
   .alt-signin { margin-top:1rem; }
 </style>
@@ -124,6 +132,7 @@ var loginTmpl = template.Must(template.New("oauth-login").Parse(`<!DOCTYPE html>
     <input id="password" name="password" type="password" required autocomplete="current-password" minlength="8">
     <button type="submit">Allow access</button>
   </form>
+  {{if .AllowPasswordReset}}<p class="forgot"><a href="{{.ForgotURL}}">Forgot password?</a></p>{{end}}
   {{if .AllowSignup}}<p class="signup"><a href="{{.SignupURL}}">No account? Sign up</a></p>{{end}}
   <div class="alt-signin" hidden></div>
   <p class="meta">Only approve clients you trust. You can revoke access by rotating credentials on the server.</p>

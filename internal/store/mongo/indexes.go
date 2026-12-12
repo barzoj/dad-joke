@@ -60,6 +60,23 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 			},
 		},
 		{
+			coll: collPasswordResets,
+			models: []mongo.IndexModel{
+				{
+					Keys:    bson.D{{Key: "token_hash", Value: 1}},
+					Options: options.Index().SetUnique(true).SetName("uniq_password_reset_hash"),
+				},
+				{
+					Keys:    bson.D{{Key: "user_id", Value: 1}},
+					Options: options.Index().SetName("idx_password_reset_user"),
+				},
+				{
+					Keys:    bson.D{{Key: "expires_at", Value: 1}},
+					Options: options.Index().SetExpireAfterSeconds(0).SetName("ttl_password_reset_tokens"),
+				},
+			},
+		},
+		{
 			coll: collOAuthAuthCodes,
 			models: []mongo.IndexModel{
 				{
@@ -89,6 +106,10 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 				{
 					Keys:    bson.D{{Key: "parent_refresh_id", Value: 1}},
 					Options: options.Index().SetName("idx_oauth_token_parent_refresh_id"),
+				},
+				{
+					Keys:    bson.D{{Key: "user_id", Value: 1}},
+					Options: options.Index().SetName("idx_oauth_token_user"),
 				},
 				// TTL index is created/reconciled separately (CreateMany cannot
 				// change expireAfterSeconds on an existing index).

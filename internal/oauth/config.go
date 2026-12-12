@@ -33,6 +33,8 @@ type Config struct {
 	LoginFailures *ratelimit.Limiter
 	// Registrations rate-limits POST /oauth/register and HTML signup per client IP.
 	Registrations *ratelimit.Limiter
+	// PasswordResetLimits rate-limits HTML forgot-password posts per client IP.
+	PasswordResetLimits *ratelimit.Limiter
 	// AllowSignup gates GET|POST /oauth/signup and the login-page signup link.
 	AllowSignup bool
 	Log         *log.Logger

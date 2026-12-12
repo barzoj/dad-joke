@@ -23,15 +23,17 @@ type Store struct {
 	users       map[string]store.User
 	byEmail     map[string]string
 	idents      map[string]store.UserIdentity // provider\0subject
-	sessions       map[string]store.Session
-	sessionHash    map[string]string // hash -> id
-	oauthClients   map[string]store.OAuthClient
-	oauthCodes     map[string]store.OAuthAuthCode
-	oauthCodeHash  map[string]string // hash -> id
-	oauthTokens    map[string]store.OAuthToken
-	oauthTokenHash map[string]string // kind+"|"+hash -> id
-	tokens         map[string]store.Token
-	tokenHash      map[string]string // kind+"|"+hash -> id
+	sessions          map[string]store.Session
+	sessionHash       map[string]string // hash -> id
+	passwordResets    map[string]store.PasswordResetToken
+	passwordResetHash map[string]string // hash -> id
+	oauthClients      map[string]store.OAuthClient
+	oauthCodes        map[string]store.OAuthAuthCode
+	oauthCodeHash     map[string]string // hash -> id
+	oauthTokens       map[string]store.OAuthToken
+	oauthTokenHash    map[string]string // kind+"|"+hash -> id
+	tokens            map[string]store.Token
+	tokenHash         map[string]string // kind+"|"+hash -> id
 	machines       map[string]store.Machine
 	policies    map[string]store.Policy
 	assignments map[string]store.Assignment // tenant|machine → assignment
@@ -61,15 +63,17 @@ func New() *Store {
 		users:       make(map[string]store.User),
 		byEmail:     make(map[string]string),
 		idents:      make(map[string]store.UserIdentity),
-		sessions:       make(map[string]store.Session),
-		sessionHash:    make(map[string]string),
-		oauthClients:   make(map[string]store.OAuthClient),
-		oauthCodes:     make(map[string]store.OAuthAuthCode),
-		oauthCodeHash:  make(map[string]string),
-		oauthTokens:    make(map[string]store.OAuthToken),
-		oauthTokenHash: make(map[string]string),
-		tokens:         make(map[string]store.Token),
-		tokenHash:      make(map[string]string),
+		sessions:          make(map[string]store.Session),
+		sessionHash:       make(map[string]string),
+		passwordResets:    make(map[string]store.PasswordResetToken),
+		passwordResetHash: make(map[string]string),
+		oauthClients:      make(map[string]store.OAuthClient),
+		oauthCodes:        make(map[string]store.OAuthAuthCode),
+		oauthCodeHash:     make(map[string]string),
+		oauthTokens:       make(map[string]store.OAuthToken),
+		oauthTokenHash:    make(map[string]string),
+		tokens:            make(map[string]store.Token),
+		tokenHash:         make(map[string]string),
 		machines:       make(map[string]store.Machine),
 		policies:    make(map[string]store.Policy),
 		assignments: make(map[string]store.Assignment),
@@ -102,6 +106,7 @@ func (s *Store) Close(context.Context) error { return nil }
 func (s *Store) Tenants() store.TenantStore                     { return tenantStore{s} }
 func (s *Store) Users() store.UserStore                         { return userStore{s} }
 func (s *Store) Sessions() store.SessionStore                   { return sessionStore{s} }
+func (s *Store) PasswordResets() store.PasswordResetStore       { return passwordResetStore{s} }
 func (s *Store) OAuthClients() store.OAuthClientStore           { return oauthClientStore{s} }
 func (s *Store) OAuthAuthCodes() store.OAuthAuthCodeStore       { return oauthAuthCodeStore{s} }
 func (s *Store) OAuthTokens() store.OAuthTokenStore             { return oauthTokenStore{s} }
@@ -228,6 +233,21 @@ func (u userStore) GetByEmail(_ context.Context, email string) (*store.User, err
 	return &cp, nil
 }
 
+func (u userStore) UpdatePasswordHash(_ context.Context, tenantID, id, passwordHash string) error {
+	if strings.TrimSpace(passwordHash) == "" {
+		return store.ErrInvalid
+	}
+	u.s.mu.Lock()
+	defer u.s.mu.Unlock()
+	user, ok := u.s.users[id]
+	if !ok || user.TenantID != tenantID {
+		return store.ErrNotFound
+	}
+	user.PasswordHash = passwordHash
+	u.s.users[id] = user
+	return nil
+}
+
 func (u userStore) Delete(_ context.Context, tenantID, id string) error {
 	u.s.mu.Lock()
 	defer u.s.mu.Unlock()
@@ -332,6 +352,94 @@ func (ss sessionStore) Revoke(_ context.Context, id string, at time.Time) error 
 		ts := at.UTC()
 		ses.RevokedAt = &ts
 		ss.s.sessions[id] = ses
+	}
+	return nil
+}
+
+func (ss sessionStore) RevokeAllForUser(_ context.Context, userID string, at time.Time) error {
+	if userID == "" {
+		return store.ErrInvalid
+	}
+	ss.s.mu.Lock()
+	defer ss.s.mu.Unlock()
+	ts := at.UTC()
+	for id, ses := range ss.s.sessions {
+		if ses.UserID != userID || ses.RevokedAt != nil {
+			continue
+		}
+		ses.RevokedAt = &ts
+		ss.s.sessions[id] = ses
+	}
+	return nil
+}
+
+type passwordResetStore struct{ s *Store }
+
+func (p passwordResetStore) Create(_ context.Context, t *store.PasswordResetToken) error {
+	if t == nil || t.UserID == "" || t.TenantID == "" || t.TokenHash == "" {
+		return store.ErrInvalid
+	}
+	p.s.mu.Lock()
+	defer p.s.mu.Unlock()
+	if _, ok := p.s.passwordResetHash[t.TokenHash]; ok {
+		return store.ErrConflict
+	}
+	cp := *t
+	if cp.ID == "" {
+		cp.ID = uuid.NewString()
+	}
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = time.Now().UTC()
+	}
+	if _, ok := p.s.passwordResets[cp.ID]; ok {
+		return store.ErrConflict
+	}
+	p.s.passwordResets[cp.ID] = cp
+	p.s.passwordResetHash[cp.TokenHash] = cp.ID
+	*t = cp
+	return nil
+}
+
+func (p passwordResetStore) GetByHash(_ context.Context, hash string) (*store.PasswordResetToken, error) {
+	p.s.mu.Lock()
+	defer p.s.mu.Unlock()
+	id, ok := p.s.passwordResetHash[hash]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	cp := p.s.passwordResets[id]
+	return &cp, nil
+}
+
+func (p passwordResetStore) MarkUsed(_ context.Context, id string, at time.Time) error {
+	p.s.mu.Lock()
+	defer p.s.mu.Unlock()
+	tok, ok := p.s.passwordResets[id]
+	if !ok {
+		return store.ErrNotFound
+	}
+	if tok.UsedAt != nil {
+		return store.ErrConflict
+	}
+	ts := at.UTC()
+	tok.UsedAt = &ts
+	p.s.passwordResets[id] = tok
+	return nil
+}
+
+func (p passwordResetStore) InvalidateUnusedForUser(_ context.Context, userID string, at time.Time) error {
+	if userID == "" {
+		return store.ErrInvalid
+	}
+	p.s.mu.Lock()
+	defer p.s.mu.Unlock()
+	ts := at.UTC()
+	for id, tok := range p.s.passwordResets {
+		if tok.UserID != userID || tok.UsedAt != nil {
+			continue
+		}
+		tok.UsedAt = &ts
+		p.s.passwordResets[id] = tok
 	}
 	return nil
 }
@@ -539,6 +647,23 @@ func (o oauthTokenStore) RevokeFamily(_ context.Context, refreshID string, at ti
 			tok.RevokedAt = &ts
 			o.s.oauthTokens[id] = tok
 		}
+	}
+	return nil
+}
+
+func (o oauthTokenStore) RevokeAllForUser(_ context.Context, userID string, at time.Time) error {
+	if userID == "" {
+		return store.ErrInvalid
+	}
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	ts := at.UTC()
+	for id, tok := range o.s.oauthTokens {
+		if tok.UserID != userID || tok.RevokedAt != nil {
+			continue
+		}
+		tok.RevokedAt = &ts
+		o.s.oauthTokens[id] = tok
 	}
 	return nil
 }

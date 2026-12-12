@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/barzoj/dad-joke/internal/pwreset"
 	"github.com/barzoj/dad-joke/internal/ratelimit"
 	"github.com/barzoj/dad-joke/internal/store"
 )
@@ -19,7 +20,9 @@ type Server struct {
 	clock         func() time.Time
 	loginFailures *ratelimit.Limiter
 	registrations *ratelimit.Limiter
+	pwresetLimit  *ratelimit.Limiter
 	allowSignup   bool
+	pwreset       *pwreset.Service
 	log           *log.Logger
 }
 
@@ -43,6 +46,7 @@ func New(cfg Config) (*Server, error) {
 		clock:         cfg.clock(),
 		loginFailures: cfg.LoginFailures,
 		registrations: cfg.Registrations,
+		pwresetLimit:  cfg.PasswordResetLimits,
 		allowSignup:   cfg.AllowSignup,
 		log:           logger,
 	}, nil
@@ -82,6 +86,14 @@ func (s *Server) Issuer() string {
 	return s.baseURL
 }
 
+// SetPasswordReset attaches the password-reset service (may be nil/disabled).
+func (s *Server) SetPasswordReset(svc *pwreset.Service) {
+	if s == nil {
+		return
+	}
+	s.pwreset = svc
+}
+
 // Mount registers OAuth routes on mux. No-op when disabled.
 func (s *Server) Mount(mux *http.ServeMux) {
 	if !s.Enabled() {
@@ -95,6 +107,10 @@ func (s *Server) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("POST /oauth/authorize", s.handleAuthorizePost)
 	mux.HandleFunc("GET /oauth/signup", s.handleSignupGet)
 	mux.HandleFunc("POST /oauth/signup", s.handleSignupPost)
+	mux.HandleFunc("GET /oauth/forgot-password", s.handleForgotGet)
+	mux.HandleFunc("POST /oauth/forgot-password", s.handleForgotPost)
+	mux.HandleFunc("GET /oauth/reset-password", s.handleResetGet)
+	mux.HandleFunc("POST /oauth/reset-password", s.handleResetPost)
 	mux.HandleFunc("POST /oauth/token", s.handleToken)
 }
 

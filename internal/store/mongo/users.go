@@ -63,6 +63,26 @@ func (u userStore) GetByEmail(ctx context.Context, email string) (*store.User, e
 	return userFromDoc(d), nil
 }
 
+func (u userStore) UpdatePasswordHash(ctx context.Context, tenantID, id, passwordHash string) error {
+	if strings.TrimSpace(passwordHash) == "" || tenantID == "" || id == "" {
+		return store.ErrInvalid
+	}
+	res, err := u.s.coll(collUsers).UpdateOne(ctx,
+		bson.D{
+			{Key: "_id", Value: id},
+			{Key: "tenant_id", Value: tenantID},
+		},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "password_hash", Value: passwordHash}}}},
+	)
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
 func (u userStore) Delete(ctx context.Context, tenantID, id string) error {
 	res, err := u.s.coll(collUsers).DeleteOne(ctx, bson.D{
 		{Key: "_id", Value: id},

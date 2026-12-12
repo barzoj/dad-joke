@@ -37,9 +37,11 @@ func NewAuthenticator(cfg AuthConfig) *Authenticator {
 	}
 	if cfg.SkipPaths == nil {
 		cfg.SkipPaths = map[string]struct{}{
-			"/healthz":          {},
-			"/v1/auth/register": {},
-			"/v1/auth/login":    {},
+			"/healthz":                        {},
+			"/v1/auth/register":               {},
+			"/v1/auth/login":                  {},
+			"/v1/auth/password-reset/request": {},
+			"/v1/auth/password-reset/confirm": {},
 		}
 	}
 	return &Authenticator{cfg: cfg}

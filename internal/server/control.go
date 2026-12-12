@@ -9,6 +9,7 @@ import (
 	"github.com/barzoj/dad-joke/gen/go/controlapi"
 	"github.com/barzoj/dad-joke/internal/audit"
 	"github.com/barzoj/dad-joke/internal/authctx"
+	"github.com/barzoj/dad-joke/internal/pwreset"
 	"github.com/barzoj/dad-joke/internal/ratelimit"
 	"github.com/barzoj/dad-joke/internal/store"
 	"github.com/barzoj/dad-joke/internal/tokenhash"
@@ -26,6 +27,8 @@ type ControlAPI struct {
 	AllowSignup        bool               // when false, Register returns 403
 	CookieSecure       bool               // Secure flag on session cookies (default true)
 	LoginFailures      *ratelimit.Limiter // per-IP and per-email failed logins
+	PasswordResets     *ratelimit.Limiter // per-IP password-reset requests
+	PasswordReset      *pwreset.Service   // nil → password reset disabled
 	FactsRetentionDays int                // 1..365; 0 → store.FactRetentionDaysDefault
 }
 

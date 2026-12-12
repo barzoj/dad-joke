@@ -32,6 +32,18 @@ type Session struct {
 	RevokedAt *time.Time
 }
 
+// PasswordResetToken is a single-use, expiring password-reset credential.
+// The raw token is never persisted — only TokenHash (SHA-256 hex).
+type PasswordResetToken struct {
+	ID        string
+	UserID    string
+	TenantID  string
+	TokenHash string
+	ExpiresAt time.Time
+	UsedAt    *time.Time
+	CreatedAt time.Time
+}
+
 // UserIdentity links an external IdP subject to a user (e.g. future Google OAuth).
 type UserIdentity struct {
 	ID        string

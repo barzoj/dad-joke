@@ -38,7 +38,7 @@ func (s *Server) handleAuthorizeGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-	s.renderLogin(w, loginViewFromParams(client, p, csrf, "", s.allowSignup))
+	s.renderLogin(w, loginViewFromParams(client, p, csrf, "", s.allowSignup, s.passwordResetEnabled()))
 }
 
 func (s *Server) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
@@ -66,14 +66,14 @@ func (s *Server) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
 		if _, exceeded := s.loginFailures.Exceeded(ipKey); exceeded {
 			csrf, _ := newCSRF()
 			http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-			s.renderLogin(w, loginViewFromParams(client, p, csrf, "too many login attempts", s.allowSignup))
+			s.renderLogin(w, loginViewFromParams(client, p, csrf, "too many login attempts", s.allowSignup, s.passwordResetEnabled()))
 			return
 		}
 		if email != "" {
 			if _, exceeded := s.loginFailures.Exceeded(emailKey); exceeded {
 				csrf, _ := newCSRF()
 				http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-				s.renderLogin(w, loginViewFromParams(client, p, csrf, "too many login attempts", s.allowSignup))
+				s.renderLogin(w, loginViewFromParams(client, p, csrf, "too many login attempts", s.allowSignup, s.passwordResetEnabled()))
 				return
 			}
 		}
@@ -97,7 +97,7 @@ func (s *Server) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
 		}
 		csrf, _ := newCSRF()
 		http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-		s.renderLogin(w, loginViewFromParams(client, p, csrf, "invalid email or password", s.allowSignup))
+		s.renderLogin(w, loginViewFromParams(client, p, csrf, "invalid email or password", s.allowSignup, s.passwordResetEnabled()))
 		return
 	}
 

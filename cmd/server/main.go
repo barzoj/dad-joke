@@ -20,9 +20,11 @@ import (
 
 	"github.com/barzoj/dad-joke/internal/bootstrap"
 	"github.com/barzoj/dad-joke/internal/createuser"
+	"github.com/barzoj/dad-joke/internal/mailer"
 	"github.com/barzoj/dad-joke/internal/policyassign"
 	"github.com/barzoj/dad-joke/internal/policycatalog"
 	"github.com/barzoj/dad-joke/internal/policyprofile"
+	"github.com/barzoj/dad-joke/internal/pwreset"
 	"github.com/barzoj/dad-joke/internal/server"
 	"github.com/barzoj/dad-joke/internal/store"
 	mongostore "github.com/barzoj/dad-joke/internal/store/mongo"
@@ -124,14 +126,27 @@ func runServe(args []string) int {
 	allowSignup := envBool("ALLOW_SIGNUP", true)
 	cookieSecure := envBool("COOKIE_SECURE", true)
 	publicBaseURL := strings.TrimSpace(os.Getenv("DAD_JOKE_PUBLIC_BASE_URL"))
+	logger := log.New(os.Stderr, "server: ", log.LstdFlags|log.Lmsgprefix)
+	mail, err := mailerFromEnv(logger)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "server: %v\n", err)
+		return 1
+	}
+	tokenTTL, err := pwreset.ParseTokenTTL(os.Getenv("DAD_JOKE_PASSWORD_RESET_TOKEN_TTL"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "server: %v\n", err)
+		return 1
+	}
 	srv, err := server.New(server.Config{
-		Addr:               *addr,
-		Store:              st,
-		Log:                log.New(os.Stderr, "server: ", log.LstdFlags|log.Lmsgprefix),
-		AllowSignup:        &allowSignup,
-		CookieSecure:       &cookieSecure,
-		FactsRetentionDays: mongoCfg.FactsRetentionDays,
-		PublicBaseURL:      publicBaseURL,
+		Addr:                  *addr,
+		Store:                 st,
+		Log:                   logger,
+		AllowSignup:           &allowSignup,
+		CookieSecure:          &cookieSecure,
+		FactsRetentionDays:    mongoCfg.FactsRetentionDays,
+		PublicBaseURL:         publicBaseURL,
+		Mailer:                mail,
+		PasswordResetTokenTTL: tokenTTL,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "server: %v\n", err)
@@ -288,4 +303,30 @@ func envBool(key string, fallback bool) bool {
 	default:
 		return fallback
 	}
+}
+
+// mailerFromEnv builds SMTP or (explicit) log delivery. Nil when disabled.
+func mailerFromEnv(logger *log.Logger) (mailer.Mailer, error) {
+	cfg := mailer.Config{
+		Host:     strings.TrimSpace(os.Getenv("DAD_JOKE_SMTP_HOST")),
+		Username: strings.TrimSpace(os.Getenv("DAD_JOKE_SMTP_USERNAME")),
+		Password: os.Getenv("DAD_JOKE_SMTP_PASSWORD"),
+		From:     strings.TrimSpace(os.Getenv("DAD_JOKE_SMTP_FROM")),
+		TLSMode:  strings.TrimSpace(os.Getenv("DAD_JOKE_SMTP_TLS")),
+	}
+	if portRaw := strings.TrimSpace(os.Getenv("DAD_JOKE_SMTP_PORT")); portRaw != "" {
+		n, err := strconv.Atoi(portRaw)
+		if err != nil || n <= 0 || n > 65535 {
+			return nil, fmt.Errorf("DAD_JOKE_SMTP_PORT must be 1..65535, got %q", portRaw)
+		}
+		cfg.Port = n
+	}
+	if cfg.Enabled() {
+		return mailer.NewSMTP(cfg)
+	}
+	if envBool("DAD_JOKE_PASSWORD_RESET_LOG_LINK", false) {
+		logger.Printf("password reset: DAD_JOKE_PASSWORD_RESET_LOG_LINK enabled (dev-only; emails are logged, not delivered)")
+		return mailer.LogMailer{Log: logger}, nil
+	}
+	return nil, nil
 }

@@ -19,7 +19,8 @@ using DadJoke.Common;
  *
  * Authenticated routes accept either HTTP Bearer `dj_pat_...` (256-bit entropy)
  * or a user session (`dj_ses_...` via Bearer and/or `dj_session` cookie).
- * `GET /healthz`, `POST /v1/auth/register`, and `POST /v1/auth/login` are
+ * `GET /healthz`, `POST /v1/auth/register`, `POST /v1/auth/login`, and
+ * password-reset request/confirm under `/v1/auth/password-reset/` are
  * unauthenticated. Agent tokens (`dj_agt_...`) are rejected on this surface.
  *
  * Agent tokens (`dj_agt_...`) are issued here for AgentAPI; their raw secret
@@ -69,6 +70,36 @@ model LoginRequest {
   /** Password. */
   @minLength(1)
   password: string;
+}
+
+/** Request a password-reset email (anti-enumeration: identical success body). */
+model PasswordResetRequest {
+  /** Account email. */
+  @format("email")
+  email: string;
+}
+
+/** Acknowledgement for password-reset request (always the same when delivery is enabled). */
+model PasswordResetRequestResult {
+  /**
+   * Always true when password reset is enabled.
+   * Does not indicate whether the email exists or a message was sent.
+   */
+  ok: true;
+}
+
+/** Confirm a password reset with the emailed single-use token. */
+model PasswordResetConfirm {
+  /** Opaque reset token from the emailed link. */
+  token: string;
+
+  /** New password (argon2id at rest; same rules as registration). */
+  @minLength(8)
+  password: string;
+
+  /** Must match `password`. */
+  @minLength(8)
+  password_confirm: string;
 }
 
 /** Authenticated user profile (never includes password_hash). */
@@ -353,6 +384,36 @@ interface Auth {
     @statusCode _: 200;
     @header contentType: "application/json";
     @body body: UserMe;
+  } | StandardErrors;
+
+  /**
+   * Request a password-reset email for the given address.
+   * Unauthenticated. Disabled (403) when email delivery is not configured.
+   * Success body is identical whether or not the email is registered.
+   * Per-IP rate limited (429 + Retry-After).
+   */
+  @post
+  @route("password-reset/request")
+  @useAuth(NoAuth)
+  @operationId("requestPasswordReset")
+  op requestPasswordReset(@body body: PasswordResetRequest): {
+    @statusCode _: 200;
+    @header contentType: "application/json";
+    @body body: PasswordResetRequestResult;
+  } | StandardErrors;
+
+  /**
+   * Set a new password using a single-use reset token from email.
+   * Unauthenticated. Disabled (403) when email delivery is not configured.
+   * On success, all of the parent's web sessions and OAuth access/refresh
+   * tokens are revoked; personal access tokens and agent tokens are unchanged.
+   */
+  @post
+  @route("password-reset/confirm")
+  @useAuth(NoAuth)
+  @operationId("confirmPasswordReset")
+  op confirmPasswordReset(@body body: PasswordResetConfirm): {
+    @statusCode _: 204;
   } | StandardErrors;
 }
 

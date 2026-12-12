@@ -99,6 +99,40 @@ func sessionFromDoc(d sessionDoc) *store.Session {
 	return s
 }
 
+type passwordResetDoc struct {
+	ID        string     `bson:"_id"`
+	UserID    string     `bson:"user_id"`
+	TenantID  string     `bson:"tenant_id"`
+	TokenHash string     `bson:"token_hash"`
+	ExpiresAt time.Time  `bson:"expires_at"`
+	UsedAt    *time.Time `bson:"used_at,omitempty"`
+	CreatedAt time.Time  `bson:"created_at"`
+}
+
+func passwordResetToDoc(t *store.PasswordResetToken) passwordResetDoc {
+	d := passwordResetDoc{
+		ID: t.ID, UserID: t.UserID, TenantID: t.TenantID, TokenHash: t.TokenHash,
+		ExpiresAt: t.ExpiresAt.UTC(), CreatedAt: t.CreatedAt.UTC(),
+	}
+	if t.UsedAt != nil {
+		u := t.UsedAt.UTC()
+		d.UsedAt = &u
+	}
+	return d
+}
+
+func passwordResetFromDoc(d passwordResetDoc) *store.PasswordResetToken {
+	t := &store.PasswordResetToken{
+		ID: d.ID, UserID: d.UserID, TenantID: d.TenantID, TokenHash: d.TokenHash,
+		ExpiresAt: d.ExpiresAt.UTC(), CreatedAt: d.CreatedAt.UTC(),
+	}
+	if d.UsedAt != nil {
+		u := d.UsedAt.UTC()
+		t.UsedAt = &u
+	}
+	return t
+}
+
 type tokenDoc struct {
 	ID         string     `bson:"_id"`
 	TenantID   string     `bson:"tenant_id"`

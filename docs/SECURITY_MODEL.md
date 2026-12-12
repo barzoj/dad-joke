@@ -64,7 +64,7 @@ These controls exist in the current Windows agent / repository:
 - **Builtin policy profiles** — `profiles` seeded at startup (`source=builtin` only; no tenant CRUD). ControlAPI list/get and MCP `manage_profile` require the same PAT/session auth. Settings cannot carry a raw registry key; params validate through catalog Emit. Builtin profiles cannot be deleted.
 - **Server DAL + bootstrap** — `internal/store` domain interfaces with MongoDB isolated in `internal/store/mongo`; `bootstrap` stores SHA-256 hashes only for `dj_pat_...` keys; hardened non-root distroless container + Trivy image scan in CI.
 - **Zero-Trust HTTP auth** — middleware enforces prefix split (`dj_agt_` vs `dj_pat_` / `dj_ses_`), SHA-256 + constant-time verify via DAL, tenant/token/user context injection, immediate revoke → `401`, cross-tenant token ops → `404`, append-only `audit_logs` for token issue/revoke (with policy/script audit hooks), and in-memory per-IP / per-token rate limits returning `429` + `Retry-After`.
-- **Local email/password auth** — argon2id password hashing; register creates tenant+user with orphan-tenant rollback on conflict; login anti-enumeration (dummy verify + identical `401`); failed-login rate limits per IP/email; `ALLOW_SIGNUP` gate for `POST /v1/auth/register` and OAuth HTML `/oauth/signup` (CSRF + shared DCR per-IP rate limit); `create-user` CLI for ops when signup is closed.
+- **Local email/password auth** — argon2id password hashing; register creates tenant+user with orphan-tenant rollback on conflict; login anti-enumeration (dummy verify + identical `401`); failed-login rate limits per IP/email; `ALLOW_SIGNUP` gate for `POST /v1/auth/register` and OAuth HTML `/oauth/signup` (CSRF + shared DCR per-IP rate limit); tokenized password reset with hashed single-use tokens, pluggable SMTP (or explicit dev log-link), identical request responses for unknown emails, per-IP rate limits, CSRF on HTML forms, and revocation of web sessions + OAuth tokens after reset (PATs/agent tokens unchanged); `create-user` CLI for ops when signup is closed.
 
 ## Invariant contracts (enforced as components land)
 
@@ -76,6 +76,6 @@ The following are **binding design contracts**. New packages must implement them
 - Per-IP / per-token (and per-email login) rate limits on auth failures and mutations (**implemented**, process-local).
 - Short job TTLs, Windows Job Object kill-on-timeout, and output caps for remote script execution (**implemented** in the agent job worker: claim → validate `powershell`/`cmd` → Job Object run → result/`timed_out` → local JSONL audit under `ProgramData`).
 - Non-root hardened server container image (**implemented** for the server image).
-- Fail-closed authn/authz on every new HTTP surface (**implemented** for current `/v1/...` routes; `/healthz`, register, and login remain unauthenticated).
+- Fail-closed authn/authz on every new HTTP surface (**implemented** for current `/v1/...` routes; `/healthz`, register, login, and password-reset request/confirm remain unauthenticated).
 
 Until a contract’s owning component exists, the invariant still constrains design reviews and API contracts so a later backend cannot quietly widen the botnet blast radius.
