@@ -175,6 +175,7 @@ func New(cfg Config) (*Server, error) {
 		Clock:         clock,
 		LoginFailures: loginFail,
 		Registrations: dcrLimit,
+		AllowSignup:   allowSignup,
 		Log:           logger,
 	})
 	if err != nil {

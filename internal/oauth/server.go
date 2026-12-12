@@ -19,6 +19,7 @@ type Server struct {
 	clock         func() time.Time
 	loginFailures *ratelimit.Limiter
 	registrations *ratelimit.Limiter
+	allowSignup   bool
 	log           *log.Logger
 }
 
@@ -42,6 +43,7 @@ func New(cfg Config) (*Server, error) {
 		clock:         cfg.clock(),
 		loginFailures: cfg.LoginFailures,
 		registrations: cfg.Registrations,
+		allowSignup:   cfg.AllowSignup,
 		log:           logger,
 	}, nil
 }
@@ -91,6 +93,8 @@ func (s *Server) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("POST /oauth/register", s.handleRegister)
 	mux.HandleFunc("GET /oauth/authorize", s.handleAuthorizeGet)
 	mux.HandleFunc("POST /oauth/authorize", s.handleAuthorizePost)
+	mux.HandleFunc("GET /oauth/signup", s.handleSignupGet)
+	mux.HandleFunc("POST /oauth/signup", s.handleSignupPost)
 	mux.HandleFunc("POST /oauth/token", s.handleToken)
 }
 

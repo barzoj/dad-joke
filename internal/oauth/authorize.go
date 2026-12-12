@@ -38,7 +38,7 @@ func (s *Server) handleAuthorizeGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-	s.renderLogin(w, loginViewFromParams(client, p, csrf, ""))
+	s.renderLogin(w, loginViewFromParams(client, p, csrf, "", s.allowSignup))
 }
 
 func (s *Server) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
@@ -66,14 +66,14 @@ func (s *Server) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
 		if _, exceeded := s.loginFailures.Exceeded(ipKey); exceeded {
 			csrf, _ := newCSRF()
 			http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-			s.renderLogin(w, loginViewFromParams(client, p, csrf, "too many login attempts"))
+			s.renderLogin(w, loginViewFromParams(client, p, csrf, "too many login attempts", s.allowSignup))
 			return
 		}
 		if email != "" {
 			if _, exceeded := s.loginFailures.Exceeded(emailKey); exceeded {
 				csrf, _ := newCSRF()
 				http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-				s.renderLogin(w, loginViewFromParams(client, p, csrf, "too many login attempts"))
+				s.renderLogin(w, loginViewFromParams(client, p, csrf, "too many login attempts", s.allowSignup))
 				return
 			}
 		}
@@ -97,10 +97,15 @@ func (s *Server) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
 		}
 		csrf, _ := newCSRF()
 		http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-		s.renderLogin(w, loginViewFromParams(client, p, csrf, "invalid email or password"))
+		s.renderLogin(w, loginViewFromParams(client, p, csrf, "invalid email or password", s.allowSignup))
 		return
 	}
 
+	s.issueAuthCodeAndRedirect(w, r, client, p, user)
+}
+
+// issueAuthCodeAndRedirect stores a one-time auth code and 302s to the trusted redirect_uri.
+func (s *Server) issueAuthCodeAndRedirect(w http.ResponseWriter, r *http.Request, client *store.OAuthClient, p authorizeParams, user *store.User) {
 	rawCode, codeHash, err := tokenhash.GenerateAuthCode()
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "code issue failed")

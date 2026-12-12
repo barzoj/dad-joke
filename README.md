@@ -78,13 +78,15 @@ curl -fsS http://127.0.0.1:8080/healthz
 # {"status":"ok"}
 ```
 
-Register a user (dev compose sets `ALLOW_SIGNUP=true`):
+Register a user (dev compose sets `ALLOW_SIGNUP=true`). `POST /v1/auth/register` creates a tenant + parent and returns a session (`access_token` + `dj_session` cookie):
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:8080/v1/auth/register \
   -H 'Content-Type: application/json' \
   -d '{"email":"you@example.com","password":"choose-a-strong-password","tenant_name":"home"}'
 ```
+
+When OAuth is enabled (`DAD_JOKE_PUBLIC_BASE_URL` set) and `ALLOW_SIGNUP=true`, the authorize login page also links to a server-rendered **Sign up** form at `/oauth/signup` (email, password, confirmation). Success creates the same tenant + parent + session, then continues the pending OAuth authorize redirect when authorize parameters were preserved through signup.
 
 Or run the full smoke path the CI job uses (register → PAT → agent token → heartbeat → MCP):
 
@@ -136,7 +138,7 @@ Compose / `.env` values and server process env (defaults from `cmd/server` and `
 | `DAD_JOKE_MONGODB_DATABASE` | `dadjoke` | server / compose / `.env` | Database name |
 | `DAD_JOKE_FACTS_RETENTION_DAYS` | `30` | server / compose / `.env` | Facts TTL and max fact age on ingest (valid `1..365`; invalid → process exits before listen) |
 | `DAD_JOKE_HTTP_ADDR` | `:8080` | server / compose | HTTP listen address (stay internal behind the proxy) |
-| `ALLOW_SIGNUP` | `true` in process default; prod compose / `.env` prefer `false` | server / compose / `.env` | When `false`, `POST /v1/auth/register` returns `403` |
+| `ALLOW_SIGNUP` | `true` in process default; prod compose / `.env` prefer `false` | server / compose / `.env` | When `false`, `POST /v1/auth/register` and `GET\|POST /oauth/signup` return `403` (no signup link on the OAuth login page) |
 | `COOKIE_SECURE` | `true` | server / compose | Session cookie `Secure` flag (`false` only for local HTTP) |
 | `DAD_JOKE_PUBLIC_BASE_URL` | (empty) | server / compose / `.env` | Absolute public origin (`https://host[:port]`, no path) for OAuth issuer + MCP resource metadata. Empty disables OAuth; PAT/session auth still works |
 | `DAD_JOKE_CREATE_USER_PASSWORD` | (empty) | server (`create-user`) | Password for `server create-user` when `--password` is omitted |
@@ -231,7 +233,7 @@ Release artifacts on each `v0.0.x` tag: Windows `dad-joke-windows-amd64.exe` (+ 
 
 - **Endpoint:** `https://mcp.your-server.example/mcp` (Streamable HTTP)
 - **Auth (PAT):** `Authorization: Bearer dj_pat_…` (or a user session `dj_ses_…`)
-- **Auth (OAuth):** When `DAD_JOKE_PUBLIC_BASE_URL` is set to the public origin clients use (for example `https://mcp.your-server.example`), the server is its own OAuth 2.1 authorization server with PKCE. MCP clients discover protected-resource metadata (and get `WWW-Authenticate: … resource_metadata=…` on `401`), register via dynamic client registration if needed, and complete authorize + token. The login/consent page accepts the existing parent email/password. Access tokens are opaque `dj_oat_…` bound to `{DAD_JOKE_PUBLIC_BASE_URL}/mcp`. No third-party IdP is required. PAT auth keeps working with OAuth on or off.
+- **Auth (OAuth):** When `DAD_JOKE_PUBLIC_BASE_URL` is set to the public origin clients use (for example `https://mcp.your-server.example`), the server is its own OAuth 2.1 authorization server with PKCE. MCP clients discover protected-resource metadata (and get `WWW-Authenticate: … resource_metadata=…` on `401`), register via dynamic client registration if needed, and complete authorize + token. The login/consent page accepts the existing parent email/password. When `ALLOW_SIGNUP=true`, that page links to `/oauth/signup` for self-serve registration (same tenant + session as `POST /v1/auth/register`, then continues authorize). Access tokens are opaque `dj_oat_…` bound to `{DAD_JOKE_PUBLIC_BASE_URL}/mcp`. No third-party IdP is required. PAT auth keeps working with OAuth on or off.
 
 Example generic client config (PAT):
 

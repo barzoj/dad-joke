@@ -11,18 +11,14 @@ import (
 
 	"github.com/barzoj/dad-joke/gen/go/controlapi"
 	"github.com/barzoj/dad-joke/internal/authctx"
+	"github.com/barzoj/dad-joke/internal/createuser"
 	"github.com/barzoj/dad-joke/internal/password"
 	"github.com/barzoj/dad-joke/internal/store"
-	"github.com/barzoj/dad-joke/internal/tokenhash"
 	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
-const (
-	sessionCookieName = "dj_session"
-	sessionTTL        = 7 * 24 * time.Hour
-	minPasswordLen    = 8
-)
+const sessionCookieName = "dj_session"
 
 // Register creates a tenant + user (argon2id) and returns a working session.
 func (c *ControlAPI) Register(ctx context.Context, req controlapi.RegisterRequestObject) (controlapi.RegisterResponseObject, error) {
@@ -38,58 +34,39 @@ func (c *ControlAPI) Register(ctx context.Context, req controlapi.RegisterReques
 		}, nil
 	}
 	email := normalizeEmail(string(req.Body.Email))
-	if email == "" || !strings.Contains(email, "@") {
-		return controlapi.Register400JSONResponse{
-			Code: "bad_request", Message: "email is required", RequestId: reqID,
-		}, nil
-	}
-	if len(req.Body.Password) < minPasswordLen {
-		return controlapi.Register400JSONResponse{
-			Code: "bad_request", Message: "password too short", RequestId: reqID,
-		}, nil
-	}
-
-	tenantName := email
-	if req.Body.TenantName != nil && strings.TrimSpace(*req.Body.TenantName) != "" {
+	tenantName := ""
+	if req.Body.TenantName != nil {
 		tenantName = strings.TrimSpace(*req.Body.TenantName)
 	}
 
-	hash, err := password.Hash(req.Body.Password)
+	user, err := createuser.CreateParent(ctx, c.Store, email, req.Body.Password, tenantName, c.now())
 	if err != nil {
-		return controlapi.Register500JSONResponse{
-			Code: "internal_error", Message: "password hash failed", RequestId: reqID,
-		}, nil
-	}
-
-	now := c.now()
-	ten := &store.Tenant{Name: tenantName, CreatedAt: now}
-	if err := c.Store.Tenants().Create(ctx, ten); err != nil {
-		if errors.Is(err, store.ErrConflict) {
+		switch {
+		case errors.Is(err, createuser.ErrInvalidEmail):
+			return controlapi.Register400JSONResponse{
+				Code: "bad_request", Message: createuser.ErrInvalidEmail.Error(), RequestId: reqID,
+			}, nil
+		case errors.Is(err, createuser.ErrPasswordTooShort):
+			return controlapi.Register400JSONResponse{
+				Code: "bad_request", Message: createuser.ErrPasswordTooShort.Error(), RequestId: reqID,
+			}, nil
+		case errors.Is(err, createuser.ErrTenantNameTaken):
 			return controlapi.Register409JSONResponse{
-				Code: "conflict", Message: "tenant name already exists", RequestId: reqID,
+				Code: "conflict", Message: createuser.ErrTenantNameTaken.Error(), RequestId: reqID,
+			}, nil
+		case errors.Is(err, createuser.ErrEmailTaken):
+			return controlapi.Register409JSONResponse{
+				Code: "conflict", Message: createuser.ErrEmailTaken.Error(), RequestId: reqID,
+			}, nil
+		case strings.Contains(err.Error(), "hash password"):
+			return controlapi.Register500JSONResponse{
+				Code: "internal_error", Message: "password hash failed", RequestId: reqID,
+			}, nil
+		default:
+			return controlapi.Register503JSONResponse{
+				Code: "unavailable", Message: "registration backend unavailable", RequestId: reqID,
 			}, nil
 		}
-		return controlapi.Register503JSONResponse{
-			Code: "unavailable", Message: "registration backend unavailable", RequestId: reqID,
-		}, nil
-	}
-
-	user := &store.User{
-		TenantID:     ten.ID,
-		Email:        email,
-		PasswordHash: hash,
-		CreatedAt:    now,
-	}
-	if err := c.Store.Users().Create(ctx, user); err != nil {
-		_ = c.Store.Tenants().Delete(ctx, ten.ID) // compensating rollback — no orphan tenant
-		if errors.Is(err, store.ErrConflict) {
-			return controlapi.Register409JSONResponse{
-				Code: "conflict", Message: "email already registered", RequestId: reqID,
-			}, nil
-		}
-		return controlapi.Register503JSONResponse{
-			Code: "unavailable", Message: "registration backend unavailable", RequestId: reqID,
-		}, nil
 	}
 
 	sess, raw, err := c.issueSession(ctx, user)
@@ -253,22 +230,7 @@ func (c *ControlAPI) GetMe(ctx context.Context, _ controlapi.GetMeRequestObject)
 }
 
 func (c *ControlAPI) issueSession(ctx context.Context, user *store.User) (*store.Session, string, error) {
-	raw, hash, err := tokenhash.GenerateSession()
-	if err != nil {
-		return nil, "", err
-	}
-	now := c.now()
-	ses := &store.Session{
-		UserID:    user.ID,
-		TenantID:  user.TenantID,
-		Hash:      hash,
-		CreatedAt: now,
-		ExpiresAt: now.Add(sessionTTL),
-	}
-	if err := c.Store.Sessions().Create(ctx, ses); err != nil {
-		return nil, "", err
-	}
-	return ses, raw, nil
+	return createuser.IssueSession(ctx, c.Store, user, c.now(), createuser.SessionTTL)
 }
 
 func (c *ControlAPI) recordLoginFailure(keys ...string) {

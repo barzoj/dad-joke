@@ -3,6 +3,7 @@ package oauth
 import (
 	"html/template"
 	"net/http"
+	"net/url"
 
 	"github.com/barzoj/dad-joke/internal/store"
 )
@@ -19,14 +20,16 @@ type loginView struct {
 	Scope               string
 	CSRF                string
 	Error               string
+	AllowSignup         bool
+	SignupURL           string
 }
 
-func loginViewFromParams(client *store.OAuthClient, p authorizeParams, csrf, errMsg string) loginView {
+func loginViewFromParams(client *store.OAuthClient, p authorizeParams, csrf, errMsg string, allowSignup bool) loginView {
 	name := "MCP client"
 	if client != nil && client.Name != "" {
 		name = client.Name
 	}
-	return loginView{
+	v := loginView{
 		ClientName:          name,
 		RedirectHost:        redirectHost(p.RedirectURI),
 		ClientID:            p.ClientID,
@@ -38,7 +41,39 @@ func loginViewFromParams(client *store.OAuthClient, p authorizeParams, csrf, err
 		Scope:               p.Scope,
 		CSRF:                csrf,
 		Error:               errMsg,
+		AllowSignup:         allowSignup,
 	}
+	if allowSignup {
+		v.SignupURL = "/oauth/signup?" + authorizeQuery(p).Encode()
+	}
+	return v
+}
+
+func authorizeQuery(p authorizeParams) url.Values {
+	q := url.Values{}
+	q.Set("response_type", "code")
+	if p.ClientID != "" {
+		q.Set("client_id", p.ClientID)
+	}
+	if p.RedirectURI != "" {
+		q.Set("redirect_uri", p.RedirectURI)
+	}
+	if p.State != "" {
+		q.Set("state", p.State)
+	}
+	if p.CodeChallenge != "" {
+		q.Set("code_challenge", p.CodeChallenge)
+	}
+	if p.CodeChallengeMethod != "" {
+		q.Set("code_challenge_method", p.CodeChallengeMethod)
+	}
+	if p.Resource != "" {
+		q.Set("resource", p.Resource)
+	}
+	if p.Scope != "" {
+		q.Set("scope", p.Scope)
+	}
+	return q
 }
 
 var loginTmpl = template.Must(template.New("oauth-login").Parse(`<!DOCTYPE html>
@@ -61,6 +96,8 @@ var loginTmpl = template.Must(template.New("oauth-login").Parse(`<!DOCTYPE html>
   button:hover { filter:brightness(1.05); }
   .err { background:#fdecef; color:var(--err); padding:.6rem .75rem; border-radius:8px; font-size:.9rem; margin-bottom:.75rem; }
   .meta { font-size:.8rem; color:var(--muted); margin-top:1rem; }
+  .signup { margin-top:1rem; font-size:.9rem; }
+  .signup a { color:var(--accent); }
   /* Extension point for optional IdP buttons (e.g. Google) in a later release. */
   .alt-signin { margin-top:1rem; }
 </style>
@@ -87,6 +124,7 @@ var loginTmpl = template.Must(template.New("oauth-login").Parse(`<!DOCTYPE html>
     <input id="password" name="password" type="password" required autocomplete="current-password" minlength="8">
     <button type="submit">Allow access</button>
   </form>
+  {{if .AllowSignup}}<p class="signup"><a href="{{.SignupURL}}">No account? Sign up</a></p>{{end}}
   <div class="alt-signin" hidden></div>
   <p class="meta">Only approve clients you trust. You can revoke access by rotating credentials on the server.</p>
 </main>
