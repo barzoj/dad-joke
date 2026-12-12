@@ -186,7 +186,7 @@ func (c *ControlAPI) Login(ctx context.Context, req controlapi.LoginRequestObjec
 	}, nil
 }
 
-// Logout revokes the current user session.
+// Logout revokes the current user session (or OAuth access-token family).
 func (c *ControlAPI) Logout(ctx context.Context, _ controlapi.LogoutRequestObject) (controlapi.LogoutResponseObject, error) {
 	reqID := uuid.NewString()
 	sid, err := authctx.SessionID(ctx)
@@ -195,10 +195,20 @@ func (c *ControlAPI) Logout(ctx context.Context, _ controlapi.LogoutRequestObjec
 			Code: "unauthorized", Message: "session required", RequestId: reqID,
 		}, nil
 	}
-	if err := c.Store.Sessions().Revoke(ctx, sid, c.now()); err != nil && !errors.Is(err, store.ErrNotFound) {
+	now := c.now()
+	if err := c.Store.Sessions().Revoke(ctx, sid, now); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return controlapi.Logout500JSONResponse{
 			Code: "internal_error", Message: "logout failed", RequestId: reqID,
 		}, nil
+	} else if errors.Is(err, store.ErrNotFound) {
+		// OAuth access tokens reuse authctx.WithUser with the access-token id.
+		if tok, terr := c.Store.OAuthTokens().GetByID(ctx, sid); terr == nil && tok != nil && tok.Kind == store.OAuthTokenKindAccess {
+			if tok.RefreshTokenID != "" {
+				_ = c.Store.OAuthTokens().RevokeFamily(ctx, tok.RefreshTokenID, now)
+			} else {
+				_ = c.Store.OAuthTokens().Revoke(ctx, tok.ID, now)
+			}
+		}
 	}
 	return controlapi.Logout204Response{
 		Headers: controlapi.Logout204ResponseHeaders{

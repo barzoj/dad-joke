@@ -71,9 +71,10 @@ type OAuthAuthCode struct {
 	CodeChallengeMethod string // S256
 	Resource            string // RFC 8707 resource indicator
 	Scope               string
-	ExpiresAt           time.Time
-	UsedAt              *time.Time
-	CreatedAt           time.Time
+	ExpiresAt        time.Time
+	UsedAt           *time.Time
+	IssuedRefreshID  string // set after successful code→token exchange (for replay revoke)
+	CreatedAt        time.Time
 }
 
 // OAuthToken is an opaque access or refresh token (hashed at rest).

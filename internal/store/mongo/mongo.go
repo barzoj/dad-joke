@@ -22,9 +22,9 @@ const (
 	collUsers             = "users"
 	collUserIdentities    = "user_identities"
 	collSessions          = "sessions"
-	collOAuthClients      = "oauth_clients"
-	collOAuthAuthCodes    = "oauth_auth_codes"
-	collOAuthTokens       = "oauth_tokens"
+	collOAuthClients   = "oauth_clients"    // #nosec G101 -- collection name, not a credential
+	collOAuthAuthCodes = "oauth_auth_codes" // #nosec G101 -- collection name, not a credential
+	collOAuthTokens    = "oauth_tokens"     // #nosec G101 -- collection name, not a credential
 	collTokens            = "tokens"
 	collMachines          = "machines"
 	collPolicies          = "policies"

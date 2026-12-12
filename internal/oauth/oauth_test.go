@@ -66,7 +66,7 @@ func registerClient(t *testing.T, base, redirect string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusCreated {
 		b, _ := io.ReadAll(resp.Body)
 		t.Fatalf("register status=%d body=%s", resp.StatusCode, b)
@@ -104,7 +104,7 @@ func TestOAuth_MetadataAndDisabledWithoutBaseURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("status=%d want 404 when OAuth disabled", resp.StatusCode)
 	}
@@ -116,7 +116,7 @@ func TestOAuth_MetadataAndDisabledWithoutBaseURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp2.Body.Close()
+	defer func() { _ = resp2.Body.Close() }()
 	if resp2.StatusCode != 200 {
 		t.Fatalf("status=%d", resp2.StatusCode)
 	}
@@ -139,7 +139,7 @@ func TestOAuth_MetadataAndDisabledWithoutBaseURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer prm.Body.Close()
+	defer func() { _ = prm.Body.Close() }()
 	var pr map[string]any
 	if err := json.NewDecoder(prm.Body).Decode(&pr); err != nil {
 		t.Fatal(err)
@@ -183,7 +183,7 @@ func TestOAuth_HappyPathAndMCPWithPATStillWorks(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != 200 || !strings.Contains(string(body), "Dad Joke") {
 		t.Fatalf("login page status=%d", resp.StatusCode)
 	}
@@ -209,7 +209,7 @@ func TestOAuth_HappyPathAndMCPWithPATStillWorks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp2.Body.Close()
+	defer func() { _ = resp2.Body.Close() }()
 	if resp2.StatusCode != http.StatusFound {
 		b, _ := io.ReadAll(resp2.Body)
 		t.Fatalf("authorize post status=%d body=%s", resp2.StatusCode, b)
@@ -235,7 +235,7 @@ func TestOAuth_HappyPathAndMCPWithPATStillWorks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tokResp.Body.Close()
+	defer func() { _ = tokResp.Body.Close() }()
 	if tokResp.StatusCode != 200 {
 		b, _ := io.ReadAll(tokResp.Body)
 		t.Fatalf("token status=%d body=%s", tokResp.StatusCode, b)
@@ -263,7 +263,7 @@ func TestOAuth_HappyPathAndMCPWithPATStillWorks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer mcpResp.Body.Close()
+	defer func() { _ = mcpResp.Body.Close() }()
 	if mcpResp.StatusCode == http.StatusUnauthorized {
 		b, _ := io.ReadAll(mcpResp.Body)
 		t.Fatalf("mcp oauth unauthorized: %s", b)
@@ -275,7 +275,7 @@ func TestOAuth_HappyPathAndMCPWithPATStillWorks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer loginResp.Body.Close()
+	defer func() { _ = loginResp.Body.Close() }()
 	var sess struct {
 		AccessToken string `json:"access_token"`
 	}
@@ -289,7 +289,7 @@ func TestOAuth_HappyPathAndMCPWithPATStillWorks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer patResp.Body.Close()
+	defer func() { _ = patResp.Body.Close() }()
 	var pat struct {
 		Token string `json:"token"`
 	}
@@ -309,7 +309,7 @@ func TestOAuth_HappyPathAndMCPWithPATStillWorks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer patMCPResp.Body.Close()
+	defer func() { _ = patMCPResp.Body.Close() }()
 	if patMCPResp.StatusCode == http.StatusUnauthorized {
 		b, _ := io.ReadAll(patMCPResp.Body)
 		t.Fatalf("mcp pat unauthorized: %s", b)
@@ -320,7 +320,7 @@ func TestOAuth_HappyPathAndMCPWithPATStillWorks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unauth.Body.Close()
+	defer func() { _ = unauth.Body.Close() }()
 	if unauth.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("want 401 got %d", unauth.StatusCode)
 	}
@@ -353,7 +353,7 @@ func TestOAuth_FailureModes(t *testing.T) {
 		t.Fatal(err)
 	}
 	b1, _ := io.ReadAll(r1.Body)
-	r1.Body.Close()
+	_ = r1.Body.Close()
 	csrf := formValue(string(b1), "csrf")
 	r2, err := c.PostForm(base+"/oauth/authorize", url.Values{
 		"csrf": {csrf}, "client_id": {clientID}, "redirect_uri": {redir},
@@ -364,7 +364,7 @@ func TestOAuth_FailureModes(t *testing.T) {
 		t.Fatal(err)
 	}
 	b2, _ := io.ReadAll(r2.Body)
-	r2.Body.Close()
+	_ = r2.Body.Close()
 	if r2.StatusCode != 200 || !strings.Contains(string(b2), "invalid email or password") {
 		t.Fatalf("want login error page, status=%d", r2.StatusCode)
 	}
@@ -380,7 +380,7 @@ func TestOAuth_FailureModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer badPKCE.Body.Close()
+	defer func() { _ = badPKCE.Body.Close() }()
 	if badPKCE.StatusCode != http.StatusBadRequest {
 		t.Fatalf("pkce status=%d", badPKCE.StatusCode)
 	}
@@ -394,7 +394,7 @@ func TestOAuth_FailureModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer badRedir.Body.Close()
+	defer func() { _ = badRedir.Body.Close() }()
 	if badRedir.StatusCode != http.StatusBadRequest {
 		t.Fatalf("redirect mismatch status=%d", badRedir.StatusCode)
 	}
@@ -407,7 +407,7 @@ func TestOAuth_FailureModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer okTok.Body.Close()
+	defer func() { _ = okTok.Body.Close() }()
 	if okTok.StatusCode != 200 {
 		b, _ := io.ReadAll(okTok.Body)
 		t.Fatalf("token ok status=%d %s", okTok.StatusCode, b)
@@ -426,7 +426,7 @@ func TestOAuth_FailureModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer replay.Body.Close()
+	defer func() { _ = replay.Body.Close() }()
 	if replay.StatusCode != http.StatusBadRequest {
 		t.Fatalf("replay status=%d", replay.StatusCode)
 	}
@@ -441,7 +441,7 @@ func TestOAuth_FailureModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer expired.Body.Close()
+	defer func() { _ = expired.Body.Close() }()
 	if expired.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expired status=%d", expired.StatusCode)
 	}
@@ -455,7 +455,7 @@ func TestOAuth_FailureModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer expMCP.Body.Close()
+	defer func() { _ = expMCP.Body.Close() }()
 	if expMCP.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expired oat mcp status=%d", expMCP.StatusCode)
 	}
@@ -469,7 +469,7 @@ func TestOAuth_FailureModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer badAuth.Body.Close()
+	defer func() { _ = badAuth.Body.Close() }()
 	if badAuth.StatusCode != http.StatusBadRequest {
 		t.Fatalf("bad redirect authorize status=%d", badAuth.StatusCode)
 	}
@@ -505,6 +505,131 @@ func TestOAuth_CrossTenantIsolation(t *testing.T) {
 	}
 }
 
+func TestOAuth_RefreshReuseRevokesRotatedGrant(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	seedUser(t, st, "parent@example.com", "password123")
+	public := "http://oauth.test.invalid"
+	base, _ := startOAuthServer(t, st, public)
+	redir := "http://127.0.0.1:39996/cb"
+	clientID := registerClient(t, base, redir)
+	verifier, challenge := pkcePair(t)
+	code := completeAuthCode(t, base, public, clientID, redir, challenge, "parent@example.com", "password123")
+	first := exchangeFull(t, base, clientID, redir, code, verifier)
+
+	// Rotate once.
+	rotResp, err := http.PostForm(base+"/oauth/token", url.Values{
+		"grant_type": {"refresh_token"}, "refresh_token": {first.RefreshToken}, "client_id": {clientID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rotResp.Body.Close() }()
+	if rotResp.StatusCode != 200 {
+		b, _ := io.ReadAll(rotResp.Body)
+		t.Fatalf("rotate status=%d %s", rotResp.StatusCode, b)
+	}
+	var second struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.NewDecoder(rotResp.Body).Decode(&second); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replaying the old refresh token must fail and kill the rotated grant.
+	reuse, err := http.PostForm(base+"/oauth/token", url.Values{
+		"grant_type": {"refresh_token"}, "refresh_token": {first.RefreshToken}, "client_id": {clientID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reuse.Body.Close() }()
+	if reuse.StatusCode != http.StatusBadRequest {
+		t.Fatalf("reuse status=%d", reuse.StatusCode)
+	}
+	req, _ := http.NewRequest(http.MethodGet, base+"/v1/auth/me", nil)
+	req.Header.Set("Authorization", "Bearer "+second.AccessToken)
+	me, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = me.Body.Close() }()
+	if me.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("rotated access should be revoked after refresh reuse, got %d", me.StatusCode)
+	}
+}
+
+func TestOAuth_CodeReplayRevokesIssuedTokens(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	seedUser(t, st, "parent@example.com", "password123")
+	public := "http://oauth.test.invalid"
+	base, _ := startOAuthServer(t, st, public)
+	redir := "http://127.0.0.1:39995/cb"
+	clientID := registerClient(t, base, redir)
+	verifier, challenge := pkcePair(t)
+	code := completeAuthCode(t, base, public, clientID, redir, challenge, "parent@example.com", "password123")
+	first := exchangeFull(t, base, clientID, redir, code, verifier)
+
+	replay, err := http.PostForm(base+"/oauth/token", url.Values{
+		"grant_type": {"authorization_code"}, "code": {code}, "redirect_uri": {redir},
+		"client_id": {clientID}, "code_verifier": {verifier},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = replay.Body.Close() }()
+	if replay.StatusCode != http.StatusBadRequest {
+		t.Fatalf("replay status=%d", replay.StatusCode)
+	}
+	req, _ := http.NewRequest(http.MethodGet, base+"/v1/auth/me", nil)
+	req.Header.Set("Authorization", "Bearer "+first.AccessToken)
+	me, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = me.Body.Close() }()
+	if me.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("access should be revoked after code replay, got %d", me.StatusCode)
+	}
+}
+
+func TestOAuth_LogoutRevokesOAuthAccess(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	seedUser(t, st, "parent@example.com", "password123")
+	public := "http://oauth.test.invalid"
+	base, _ := startOAuthServer(t, st, public)
+	redir := "http://127.0.0.1:39994/cb"
+	clientID := registerClient(t, base, redir)
+	verifier, challenge := pkcePair(t)
+	code := completeAuthCode(t, base, public, clientID, redir, challenge, "parent@example.com", "password123")
+	tok := exchangeFull(t, base, clientID, redir, code, verifier)
+
+	logoutReq, _ := http.NewRequest(http.MethodPost, base+"/v1/auth/logout", nil)
+	logoutReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	logoutResp, err := http.DefaultClient.Do(logoutReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = logoutResp.Body.Close() }()
+	if logoutResp.StatusCode != http.StatusNoContent && logoutResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(logoutResp.Body)
+		t.Fatalf("logout status=%d %s", logoutResp.StatusCode, b)
+	}
+	meReq, _ := http.NewRequest(http.MethodGet, base+"/v1/auth/me", nil)
+	meReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	me, err := http.DefaultClient.Do(meReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = me.Body.Close() }()
+	if me.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("oauth access should be dead after logout, got %d", me.StatusCode)
+	}
+}
+
 func TestNormalizePublicBaseURL(t *testing.T) {
 	t.Parallel()
 	got, err := oauth.NormalizePublicBaseURL(" https://Example.COM/base/ ")
@@ -517,6 +642,35 @@ func TestNormalizePublicBaseURL(t *testing.T) {
 	if _, err := oauth.NormalizePublicBaseURL("ftp://x"); err == nil {
 		t.Fatal("expected error")
 	}
+}
+
+type tokenPair struct {
+	AccessToken  string
+	RefreshToken string
+}
+
+func exchangeFull(t *testing.T, base, clientID, redir, code, verifier string) tokenPair {
+	t.Helper()
+	resp, err := http.PostForm(base+"/oauth/token", url.Values{
+		"grant_type": {"authorization_code"}, "code": {code}, "redirect_uri": {redir},
+		"client_id": {clientID}, "code_verifier": {verifier},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("token status=%d %s", resp.StatusCode, b)
+	}
+	var tokens struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&tokens); err != nil {
+		t.Fatal(err)
+	}
+	return tokenPair{AccessToken: tokens.AccessToken, RefreshToken: tokens.RefreshToken}
 }
 
 func completeAuthCode(t *testing.T, base, public, clientID, redir, challenge, email, pass string) string {
@@ -533,7 +687,7 @@ func completeAuthCode(t *testing.T, base, public, clientID, redir, challenge, em
 		t.Fatal(err)
 	}
 	b1, _ := io.ReadAll(r1.Body)
-	r1.Body.Close()
+	_ = r1.Body.Close()
 	csrf := formValue(string(b1), "csrf")
 	r2, err := c.PostForm(base+"/oauth/authorize", url.Values{
 		"csrf": {csrf}, "client_id": {clientID}, "redirect_uri": {redir},
@@ -543,7 +697,7 @@ func completeAuthCode(t *testing.T, base, public, clientID, redir, challenge, em
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r2.Body.Close()
+	defer func() { _ = r2.Body.Close() }()
 	if r2.StatusCode != http.StatusFound {
 		b, _ := io.ReadAll(r2.Body)
 		t.Fatalf("authorize status=%d body=%s", r2.StatusCode, b)
@@ -568,7 +722,7 @@ func exchangeCode(t *testing.T, base, clientID, redir, code, verifier string) st
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(resp.Body)
 		t.Fatalf("token status=%d %s", resp.StatusCode, b)
@@ -590,7 +744,7 @@ func getMe(t *testing.T, base, bearer string) map[string]any {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(resp.Body)
 		t.Fatalf("me status=%d %s", resp.StatusCode, b)
@@ -610,7 +764,7 @@ func getMachines(t *testing.T, base, bearer string) []any {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != 200 {
 		t.Fatalf("machines status=%d", resp.StatusCode)
 	}

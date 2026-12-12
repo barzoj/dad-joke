@@ -81,6 +81,7 @@ type oauthAuthCodeDoc struct {
 	Scope               string     `bson:"scope"`
 	ExpiresAt           time.Time  `bson:"expires_at"`
 	UsedAt              *time.Time `bson:"used_at,omitempty"`
+	IssuedRefreshID     string     `bson:"issued_refresh_id,omitempty"`
 	CreatedAt           time.Time  `bson:"created_at"`
 }
 
@@ -88,7 +89,8 @@ func oauthAuthCodeToDoc(c *store.OAuthAuthCode) oauthAuthCodeDoc {
 	d := oauthAuthCodeDoc{
 		ID: c.ID, Hash: c.Hash, ClientID: c.ClientID, UserID: c.UserID, TenantID: c.TenantID,
 		RedirectURI: c.RedirectURI, CodeChallenge: c.CodeChallenge, CodeChallengeMethod: c.CodeChallengeMethod,
-		Resource: c.Resource, Scope: c.Scope, ExpiresAt: c.ExpiresAt.UTC(), CreatedAt: c.CreatedAt.UTC(),
+		Resource: c.Resource, Scope: c.Scope, ExpiresAt: c.ExpiresAt.UTC(),
+		IssuedRefreshID: c.IssuedRefreshID, CreatedAt: c.CreatedAt.UTC(),
 	}
 	if c.UsedAt != nil {
 		ts := c.UsedAt.UTC()
@@ -101,7 +103,8 @@ func oauthAuthCodeFromDoc(d oauthAuthCodeDoc) *store.OAuthAuthCode {
 	c := &store.OAuthAuthCode{
 		ID: d.ID, Hash: d.Hash, ClientID: d.ClientID, UserID: d.UserID, TenantID: d.TenantID,
 		RedirectURI: d.RedirectURI, CodeChallenge: d.CodeChallenge, CodeChallengeMethod: d.CodeChallengeMethod,
-		Resource: d.Resource, Scope: d.Scope, ExpiresAt: d.ExpiresAt.UTC(), CreatedAt: d.CreatedAt.UTC(),
+		Resource: d.Resource, Scope: d.Scope, ExpiresAt: d.ExpiresAt.UTC(),
+		IssuedRefreshID: d.IssuedRefreshID, CreatedAt: d.CreatedAt.UTC(),
 	}
 	if d.UsedAt != nil {
 		ts := d.UsedAt.UTC()
@@ -166,6 +169,23 @@ func (o oauthAuthCodeStore) MarkUsed(ctx context.Context, id string, at time.Tim
 		return findErr
 	}
 	return store.ErrConflict
+}
+
+func (o oauthAuthCodeStore) SetIssuedRefresh(ctx context.Context, id, refreshID string) error {
+	if id == "" || refreshID == "" {
+		return store.ErrInvalid
+	}
+	res, err := o.s.coll(collOAuthAuthCodes).UpdateOne(ctx,
+		bson.D{{Key: "_id", Value: id}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "issued_refresh_id", Value: refreshID}}}},
+	)
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return store.ErrNotFound
+	}
+	return nil
 }
 
 type oauthTokenDoc struct {
@@ -282,15 +302,65 @@ func (o oauthTokenStore) Revoke(ctx context.Context, id string, at time.Time) er
 	return nil
 }
 
+func (o oauthTokenStore) RevokeIfActive(ctx context.Context, id string, at time.Time) error {
+	res, err := o.s.coll(collOAuthTokens).UpdateOne(ctx,
+		bson.D{
+			{Key: "_id", Value: id},
+			{Key: "revoked_at", Value: bson.D{{Key: "$exists", Value: false}}},
+		},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "revoked_at", Value: at.UTC()}}}},
+	)
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 1 {
+		return nil
+	}
+	_, err = o.GetByID(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return store.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return store.ErrConflict
+}
+
 func (o oauthTokenStore) RevokeFamily(ctx context.Context, refreshID string, at time.Time) error {
 	if refreshID == "" {
 		return store.ErrInvalid
 	}
-	filter := bson.D{{Key: "$or", Value: bson.A{
-		bson.D{{Key: "_id", Value: refreshID}},
-		bson.D{{Key: "refresh_token_id", Value: refreshID}},
-	}}}
-	res, err := o.s.coll(collOAuthTokens).UpdateMany(ctx, filter,
+	ids := map[string]struct{}{refreshID: {}}
+	for {
+		added := false
+		filter := bson.D{{Key: "$or", Value: bson.A{
+			bson.D{{Key: "parent_refresh_id", Value: bson.D{{Key: "$in", Value: keys(ids)}}}},
+			bson.D{{Key: "refresh_token_id", Value: bson.D{{Key: "$in", Value: keys(ids)}}}},
+			bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: keys(ids)}}}},
+		}}}
+		cur, err := o.s.coll(collOAuthTokens).Find(ctx, filter)
+		if err != nil {
+			return err
+		}
+		var docs []oauthTokenDoc
+		if err := cur.All(ctx, &docs); err != nil {
+			_ = cur.Close(ctx)
+			return err
+		}
+		_ = cur.Close(ctx)
+		for _, d := range docs {
+			if _, ok := ids[d.ID]; !ok {
+				ids[d.ID] = struct{}{}
+				added = true
+			}
+		}
+		if !added {
+			break
+		}
+	}
+	idList := keys(ids)
+	res, err := o.s.coll(collOAuthTokens).UpdateMany(ctx,
+		bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: idList}}}},
 		bson.D{{Key: "$set", Value: bson.D{{Key: "revoked_at", Value: at.UTC()}}}},
 	)
 	if err != nil {
@@ -300,4 +370,12 @@ func (o oauthTokenStore) RevokeFamily(ctx context.Context, refreshID string, at 
 		return store.ErrNotFound
 	}
 	return nil
+}
+
+func keys(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
 }

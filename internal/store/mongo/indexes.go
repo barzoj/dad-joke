@@ -86,6 +86,10 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 					Keys:    bson.D{{Key: "refresh_token_id", Value: 1}},
 					Options: options.Index().SetName("idx_oauth_token_refresh_id"),
 				},
+				{
+					Keys:    bson.D{{Key: "parent_refresh_id", Value: 1}},
+					Options: options.Index().SetName("idx_oauth_token_parent_refresh_id"),
+				},
 			},
 		},
 		{

@@ -142,7 +142,8 @@ func (s *Server) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
 	}
 	ru.RawQuery = q.Encode()
 	http.SetCookie(w, s.clearCSRFCookie())
-	http.Redirect(w, r, ru.String(), http.StatusFound)
+	// redirect_uri was exact-matched to a registered client URI above.
+	http.Redirect(w, r, ru.String(), http.StatusFound) // #nosec G710 -- allowlisted redirect_uri
 }
 
 type authorizeError struct {
@@ -166,7 +167,7 @@ func (s *Server) writeAuthorizeError(w http.ResponseWriter, r *http.Request, e *
 				q.Set("state", e.state)
 			}
 			ru.RawQuery = q.Encode()
-			http.Redirect(w, r, ru.String(), http.StatusFound)
+			http.Redirect(w, r, ru.String(), http.StatusFound) // #nosec G710 -- allowlisted redirect_uri
 			return
 		}
 	}
@@ -268,7 +269,8 @@ func (s *Server) csrfCookie(value string, expires time.Time) *http.Cookie {
 	if maxAge < 1 {
 		maxAge = 1
 	}
-	return &http.Cookie{
+	// Secure follows CookieSecure (false only for local HTTP installs).
+	return &http.Cookie{ // #nosec G124 -- Secure gated by CookieSecure / local HTTP
 		Name:     csrfCookieName,
 		Value:    value,
 		Path:     "/oauth",
@@ -281,7 +283,7 @@ func (s *Server) csrfCookie(value string, expires time.Time) *http.Cookie {
 }
 
 func (s *Server) clearCSRFCookie() *http.Cookie {
-	return &http.Cookie{
+	return &http.Cookie{ // #nosec G124 -- Secure gated by CookieSecure / local HTTP
 		Name:     csrfCookieName,
 		Value:    "",
 		Path:     "/oauth",

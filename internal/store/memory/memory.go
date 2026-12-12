@@ -427,6 +427,21 @@ func (o oauthAuthCodeStore) MarkUsed(_ context.Context, id string, at time.Time)
 	return nil
 }
 
+func (o oauthAuthCodeStore) SetIssuedRefresh(_ context.Context, id, refreshID string) error {
+	if id == "" || refreshID == "" {
+		return store.ErrInvalid
+	}
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	c, ok := o.s.oauthCodes[id]
+	if !ok {
+		return store.ErrNotFound
+	}
+	c.IssuedRefreshID = refreshID
+	o.s.oauthCodes[id] = c
+	return nil
+}
+
 type oauthTokenStore struct{ s *Store }
 
 func (o oauthTokenStore) Create(_ context.Context, tok *store.OAuthToken) error {
@@ -491,24 +506,74 @@ func (o oauthTokenStore) Revoke(_ context.Context, id string, at time.Time) erro
 	return nil
 }
 
+func (o oauthTokenStore) RevokeIfActive(_ context.Context, id string, at time.Time) error {
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	tok, ok := o.s.oauthTokens[id]
+	if !ok {
+		return store.ErrNotFound
+	}
+	if tok.RevokedAt != nil {
+		return store.ErrConflict
+	}
+	ts := at.UTC()
+	tok.RevokedAt = &ts
+	o.s.oauthTokens[id] = tok
+	return nil
+}
+
 func (o oauthTokenStore) RevokeFamily(_ context.Context, refreshID string, at time.Time) error {
 	o.s.mu.Lock()
 	defer o.s.mu.Unlock()
+	if refreshID == "" {
+		return store.ErrInvalid
+	}
+	ids := oauthFamilyIDs(o.s.oauthTokens, refreshID)
+	if len(ids) == 0 {
+		return store.ErrNotFound
+	}
 	ts := at.UTC()
-	found := false
-	for id, tok := range o.s.oauthTokens {
-		if tok.ID == refreshID || tok.RefreshTokenID == refreshID {
-			found = true
-			if tok.RevokedAt == nil {
-				tok.RevokedAt = &ts
-				o.s.oauthTokens[id] = tok
+	for id := range ids {
+		tok := o.s.oauthTokens[id]
+		if tok.RevokedAt == nil {
+			tok.RevokedAt = &ts
+			o.s.oauthTokens[id] = tok
+		}
+	}
+	return nil
+}
+
+func oauthFamilyIDs(tokens map[string]store.OAuthToken, root string) map[string]struct{} {
+	marked := map[string]struct{}{root: {}}
+	changed := true
+	for changed {
+		changed = false
+		for _, tok := range tokens {
+			if _, ok := marked[tok.ID]; ok {
+				continue
+			}
+			if tok.ParentRefreshID != "" {
+				if _, ok := marked[tok.ParentRefreshID]; ok {
+					marked[tok.ID] = struct{}{}
+					changed = true
+					continue
+				}
+			}
+			if tok.RefreshTokenID != "" {
+				if _, ok := marked[tok.RefreshTokenID]; ok {
+					marked[tok.ID] = struct{}{}
+					changed = true
+				}
 			}
 		}
 	}
-	if !found {
-		return store.ErrNotFound
+	out := map[string]struct{}{}
+	for id := range marked {
+		if _, ok := tokens[id]; ok {
+			out[id] = struct{}{}
+		}
 	}
-	return nil
+	return out
 }
 
 type tokenStore struct{ s *Store }

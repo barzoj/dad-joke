@@ -60,6 +60,20 @@ func TestOAuthStores_CodeMarkUsedAndTokenFamily(t *testing.T) {
 	if err := st.OAuthTokens().Create(ctx, access); err != nil {
 		t.Fatal(err)
 	}
+	child := &store.OAuthToken{
+		Kind: store.OAuthTokenKindRefresh, Hash: "rh2", Prefix: "dj_ort_yy",
+		ClientID: "c1", UserID: "u", TenantID: "t", Resource: "http://example/mcp",
+		ParentRefreshID: refresh.ID, ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}
+	if err := st.OAuthTokens().Create(ctx, child); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.OAuthTokens().RevokeIfActive(ctx, refresh.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.OAuthTokens().RevokeIfActive(ctx, refresh.ID, now); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("second RevokeIfActive: %v", err)
+	}
 	if err := st.OAuthTokens().RevokeFamily(ctx, refresh.ID, now); err != nil {
 		t.Fatal(err)
 	}
@@ -70,5 +84,9 @@ func TestOAuthStores_CodeMarkUsedAndTokenFamily(t *testing.T) {
 	r2, err := st.OAuthTokens().GetByID(ctx, refresh.ID)
 	if err != nil || r2.RevokedAt == nil {
 		t.Fatalf("refresh revoke: %v %#v", err, r2)
+	}
+	c2, err := st.OAuthTokens().GetByID(ctx, child.ID)
+	if err != nil || c2.RevokedAt == nil {
+		t.Fatalf("child refresh revoke: %v %#v", err, c2)
 	}
 }
