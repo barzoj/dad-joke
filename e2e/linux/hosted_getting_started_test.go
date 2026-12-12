@@ -18,7 +18,7 @@ import (
 // MCP manage_agent_tokens (create) → AgentAPI heartbeat → MCP list_machines.
 // Reuses #88/#90/#108/#109/#94 helpers and coverage for metadata, mid-authorize
 // signup, and PAT-on-heartbeat 401; this test matches the parent doc's primary
-// order (account first, then connect).
+// order (account first, then connect) and asserts every UI label the doc quotes.
 func TestE2E_HostedGettingStarted_SignupOAuthAgentTokenListMachines(t *testing.T) {
 	st := openStore(t)
 	rec := &mailer.RecordingMailer{}
@@ -37,9 +37,15 @@ func TestE2E_HostedGettingStarted_SignupOAuthAgentTokenListMachines(t *testing.T
 		t.Fatalf("standalone signup get status=%d body=%s", g1.StatusCode, sBody)
 	}
 	assertHTMLNotJSONError(t, g1.StatusCode, sBody)
-	if !strings.Contains(sBody, "Create parent account") || !strings.Contains(sBody, "Create account") {
-		t.Fatalf("standalone signup missing Create parent account / Create account: %s", sBody)
-	}
+	assertContainsAll(t, sBody, "standalone signup page",
+		"Dad Joke",
+		"Create parent account",
+		">Email<",
+		">Password<",
+		">Confirm password<",
+		"Create account",
+		`action="/oauth/signup"`,
+	)
 	if htmlFormValue(sBody, "client_id") != "" || htmlFormValue(sBody, "redirect_uri") != "" {
 		t.Fatalf("standalone signup must not carry authorize params: %s", sBody)
 	}
@@ -60,9 +66,10 @@ func TestE2E_HostedGettingStarted_SignupOAuthAgentTokenListMachines(t *testing.T
 		t.Fatalf("standalone signup post status=%d body=%s", s2.StatusCode, success)
 	}
 	assertHTMLNotJSONError(t, s2.StatusCode, success)
-	if !strings.Contains(success, "Account created") {
-		t.Fatalf("standalone signup success missing Account created: %s", success)
-	}
+	assertContainsAll(t, success, "standalone signup success",
+		"Account created",
+		"You are signed in. You can close this window.",
+	)
 	if hasBareOAuthAuthorizeTarget(success) || strings.Contains(success, "/oauth/authorize") {
 		t.Fatalf("standalone signup success must not link to authorize: %s", success)
 	}
@@ -71,17 +78,58 @@ func TestE2E_HostedGettingStarted_SignupOAuthAgentTokenListMachines(t *testing.T
 	}
 
 	// Separate OAuth connect after standalone account creation (doc steps 2–3).
+	// Inline authorize GET so we assert Allow access + form action (not only brand).
 	redir := "http://127.0.0.1:39120/callback"
 	clientID := e2eRegisterClient(t, base, redir)
 	verifier, challenge := e2ePKCE(t)
 	state := "hosted-gs-" + uuid.NewString()[:8]
-	code, loc := completeAuthCodeE2E(t, base, clientID, redir, challenge, email, pass, state)
+	authQ := authorizeQueryValues(clientID, redir, challenge, e2eResource(base), state)
+
+	loginResp, err := c.Get(base + "/oauth/authorize?" + authQ.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginBody := readBody(t, loginResp)
+	if loginResp.StatusCode != 200 {
+		t.Fatalf("authorize get status=%d body=%s", loginResp.StatusCode, loginBody)
+	}
+	assertHTMLNotJSONError(t, loginResp.StatusCode, loginBody)
+	assertContainsAll(t, loginBody, "authorize page",
+		"Dad Joke",
+		"Authorize",
+		">Email<",
+		">Password<",
+		"Allow access",
+		`action="/oauth/authorize"`,
+		"No account? Sign up",
+	)
+	signupHref := hrefFor(loginBody, "No account? Sign up")
+	if signupHref == "" || !strings.Contains(signupHref, "/oauth/signup?") {
+		t.Fatalf("authorize signup link missing/bad: %q body=%s", signupHref, loginBody)
+	}
+	loginCSRF := htmlFormValue(loginBody, "csrf")
+	if loginCSRF == "" {
+		t.Fatal("missing csrf on authorize form")
+	}
+
+	post, err := c.PostForm(base+"/oauth/authorize", mergeForm(authQ, url.Values{
+		"csrf": {loginCSRF}, "email": {email}, "password": {pass},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	postBody := readBody(t, post)
+	if post.StatusCode != http.StatusFound {
+		t.Fatalf("authorize post status=%d body=%s", post.StatusCode, postBody)
+	}
+	loc := post.Header.Get("Location")
 	lu, err := url.Parse(loc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(loc, redir) || lu.Query().Get("code") != code || lu.Query().Get("state") != state {
-		t.Fatalf("authorize continue loc=%s code=%s", loc, code)
+	code := lu.Query().Get("code")
+	if !strings.HasPrefix(loc, redir) || code == "" || lu.Query().Get("state") != state {
+		t.Fatalf("authorize continue loc=%s", loc)
 	}
 
 	tokens := exchangeCodeE2E(t, base, clientID, redir, code, verifier)
@@ -117,4 +165,13 @@ func TestE2E_HostedGettingStarted_SignupOAuthAgentTokenListMachines(t *testing.T
 
 	listed := decodeToolJSON(t, callTool(t, mcpSession, "list_machines", map[string]any{}))
 	assertMachineListed(t, listed, machineID)
+}
+
+func assertContainsAll(t *testing.T, body, where string, needles ...string) {
+	t.Helper()
+	for _, n := range needles {
+		if !strings.Contains(body, n) {
+			t.Fatalf("%s missing %q: %s", where, n, body)
+		}
+	}
 }
