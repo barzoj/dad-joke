@@ -226,17 +226,25 @@ func (s *Server) passwordResetEnabled() bool {
 	return s.pwreset != nil && s.pwreset.Enabled()
 }
 
+func authorizeInfraError(e *authorizeError) bool {
+	return e != nil && (e.status >= http.StatusInternalServerError || e.code == "server_error")
+}
+
 // loadResetAuthorizeParams validates pending authorize params when present.
-// Invalid params are dropped (standalone mode) so a still-valid reset token
-// remains usable; we never emit writeAuthorizeError from forgot/reset pages.
+// Client/validation errors fall back to standalone so a still-valid reset token
+// remains usable. Store/infra failures (5xx / server_error) are returned so the
+// caller can surface them instead of silently dropping OAuth resume.
 func (s *Server) loadResetAuthorizeParams(r *http.Request, values interface {
 	Get(string) string
-}) (authorizeParams, bool) {
+}) (authorizeParams, bool, *authorizeError) {
 	p, _, hasAuthorize, errResp := s.loadOptionalAuthorizeParams(r, values)
-	if errResp != nil {
-		return authorizeParams{}, false
+	if errResp == nil {
+		return p, hasAuthorize, nil
 	}
-	return p, hasAuthorize
+	if authorizeInfraError(errResp) {
+		return authorizeParams{}, false, errResp
+	}
+	return authorizeParams{}, false, nil
 }
 
 func (s *Server) handleForgotGet(w http.ResponseWriter, r *http.Request) {
@@ -244,7 +252,11 @@ func (s *Server) handleForgotGet(w http.ResponseWriter, r *http.Request) {
 		s.renderResetDisabled(w)
 		return
 	}
-	p, hasAuthorize := s.loadResetAuthorizeParams(r, r.URL.Query())
+	p, hasAuthorize, errResp := s.loadResetAuthorizeParams(r, r.URL.Query())
+	if errResp != nil {
+		s.writeAuthorizeError(w, r, errResp)
+		return
+	}
 	csrf, err := newCSRF()
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "csrf failed")
@@ -268,7 +280,11 @@ func (s *Server) handleForgotPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	p, hasAuthorize := s.loadResetAuthorizeParams(r, r.Form)
+	p, hasAuthorize, errResp := s.loadResetAuthorizeParams(r, r.Form)
+	if errResp != nil {
+		s.writeAuthorizeError(w, r, errResp)
+		return
+	}
 
 	if s.pwresetLimit != nil {
 		ipKey := "pwreset:ip:" + clientIP(r)
@@ -321,7 +337,11 @@ func (s *Server) handleResetGet(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "missing token")
 		return
 	}
-	p, hasAuthorize := s.loadResetAuthorizeParams(r, r.URL.Query())
+	p, hasAuthorize, errResp := s.loadResetAuthorizeParams(r, r.URL.Query())
+	if errResp != nil {
+		s.writeAuthorizeError(w, r, errResp)
+		return
+	}
 	csrf, err := newCSRF()
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "csrf failed")
@@ -344,7 +364,11 @@ func (s *Server) handleResetPost(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "csrf mismatch")
 		return
 	}
-	p, hasAuthorize := s.loadResetAuthorizeParams(r, r.Form)
+	p, hasAuthorize, errResp := s.loadResetAuthorizeParams(r, r.Form)
+	if errResp != nil {
+		s.writeAuthorizeError(w, r, errResp)
+		return
+	}
 	token := strings.TrimSpace(r.FormValue("token"))
 	pass := r.FormValue("password")
 	confirm := r.FormValue("password_confirm")
