@@ -31,65 +31,116 @@ func ToolNames() []string {
 	}
 }
 
+func boolPtr(v bool) *bool { return &v }
+
+// readToolAnnotations marks a tool that only reads tenant/catalog state.
+// ChatGPT/Claude directory reviews require explicit booleans for all three hints.
+func readToolAnnotations() *mcpsdk.ToolAnnotations {
+	return &mcpsdk.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  false,
+		OpenWorldHint:   boolPtr(false),
+	}
+}
+
+// writeToolAnnotations marks a tool that can change tenant or child-machine state.
+// destructive=true when the tool can overwrite policy, revoke access, cancel work,
+// or otherwise affect the child's session. openWorld=true when the tool can reach
+// open-ended external entities (e.g. arbitrary script payloads), not only the
+// bounded tenant workspace.
+func writeToolAnnotations(destructive, openWorld bool) *mcpsdk.ToolAnnotations {
+	return &mcpsdk.ToolAnnotations{
+		ReadOnlyHint:    false,
+		DestructiveHint: boolPtr(destructive),
+		IdempotentHint:  false,
+		OpenWorldHint:   boolPtr(openWorld),
+	}
+}
+
 func (s *Server) registerTools(srv *mcpsdk.Server) {
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "list_machines",
+		Title:       "List machines",
 		Description: "List enrolled machines for the authenticated tenant",
+		Annotations: readToolAnnotations(),
 	}, s.listMachines)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "get_machine",
+		Title:       "Get machine",
 		Description: "Get one enrolled machine by machine_id",
+		Annotations: readToolAnnotations(),
 	}, s.getMachine)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "assign_policy",
+		Title:       "Assign policy",
 		Description: "Assign blueprint profiles (+ overrides) to a machine; preview=true writes nothing",
+		Annotations: writeToolAnnotations(true, false),
 	}, s.assignPolicy)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "run_script",
+		Title:       "Run script",
 		Description: "Enqueue a one-shot script/job for a machine",
+		Annotations: writeToolAnnotations(true, true),
 	}, s.runScript)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "get_job",
+		Title:       "Get or cancel job",
 		Description: "Get job status/output, or cancel a pending job (action=cancel)",
+		Annotations: writeToolAnnotations(true, false),
 	}, s.getJob)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "list_events",
+		Title:       "List events",
 		Description: "List telemetry events for a machine",
+		Annotations: readToolAnnotations(),
 	}, s.listEvents)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "list_facts",
+		Title:       "List facts",
 		Description: "List raw facts for a machine over a required from/to time range (e.g. fg.sample titles)",
+		Annotations: readToolAnnotations(),
 	}, s.listFacts)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "get_usage",
+		Title:       "Get usage",
 		Description: "Get per-app usage for a machine-local calendar day (date YYYY-MM-DD)",
+		Annotations: readToolAnnotations(),
 	}, s.getUsage)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "manage_agent_tokens",
+		Title:       "Manage agent tokens",
 		Description: "Create, list, or revoke agent tokens (action=create|list|revoke)",
+		Annotations: writeToolAnnotations(true, false),
 	}, s.manageAgentTokens)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "search_policy_catalog",
+		Title:       "Search policy catalog",
 		Description: "Search or list the product-global builtin policy definition catalog",
+		Annotations: readToolAnnotations(),
 	}, s.searchPolicyCatalog)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "manage_profile",
+		Title:       "List or get profiles",
 		Description: "List or get product-global builtin policy profiles/blueprints (action=list|get)",
+		Annotations: readToolAnnotations(),
 	}, s.manageProfile)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "get_policy_status",
+		Title:       "Get policy status",
 		Description: "Get desired vs applied policy status for a machine, including scheduled app-block active/next-transition when assigned",
+		Annotations: readToolAnnotations(),
 	}, s.getPolicyStatus)
 }
 
