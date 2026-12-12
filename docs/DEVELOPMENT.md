@@ -1,0 +1,60 @@
+# Development
+
+Contributor and CI-oriented notes. Install and operator docs: [`README.md`](../README.md). Architecture: [`ARCHITECTURE.md`](ARCHITECTURE.md). Agent/review guidance: [`AGENTS.md`](../AGENTS.md).
+
+## Make targets
+
+```bash
+make generate   # TypeSpec → OpenAPI → oapi-codegen (gen/ is gitignored)
+make test       # go test ./...
+make vet
+make build      # local dad-joke binary
+make build-windows  # windows/amd64 exe + VERSIONINFO (go-winres from VERSION)
+make build-server
+make cover      # race + coverage floor (needs CGO; set DAD_JOKE_MONGODB_URI for DAL tests)
+```
+
+## Windows VERSIONINFO
+
+Windows agent builds (`scripts/build.ps1`, `make build-windows`, CI/release) embed a PE `VERSIONINFO` resource via pinned `go tool go-winres` so Explorer / Task Manager show `FileDescription` (`Dad Joke Parental Control Agent`), `ProductName` (`Dad Joke`), `CompanyName` / `LegalCopyright` (`Barzoj B.V.`), `OriginalFilename` (`dad-joke.exe`), and `FileVersion` / `ProductVersion` from the same build version as `-ldflags` (dev default `0.0.1-dev`; release tags strip a leading `v`). Generated `*.syso` files are gitignored and produced at build time; plain `go build` / `go test` without the generator still work (including non-Windows targets).
+
+## Policy spike
+
+Native policy spike (T-24): `go test -tags=spike ./e2e/policy-spike/...` on Windows (CI workflow [`.github/workflows/policy-spike.yml`](../.github/workflows/policy-spike.yml)); findings in [`policy-spike-findings.md`](policy-spike-findings.md).
+
+## Windows E2E
+
+Windows E2E (`go test -tags=e2e ./e2e/...`) runs Administrative Templates apply, AppLocker Exe enforce, logon-hours SAM apply, scheduled app-block terminate (hosted), and policy drift restore against a mock AgentAPI on GitHub-hosted `windows-latest`. Hosted AppLocker cases require CreateProcess of the probe as the target user to fail to create after deny with AppLocker/group policy (Win32 1260 / `blocked by group policy`); 1314, scheduled-task registration failures, and `0xC0000142` (console init / no window station) are not a pass. Launch helpers use `CreateProcessWithLogonW` with `CREATE_NO_WINDOW` (not `CreateProcessAsUser` / `CREATE_NEW_CONSOLE`) so elevated Pro SSH without `SeAssignPrimaryTokenPrivilege` still creates the probe. Effective XML and `Test-AppLockerPolicy` are failure evidence only. Hosted logon-hours cases assert real `LogonUser` failure with Win32 **1328** (`ERROR_INVALID_LOGON_HOURS`) outside the window (not a mask read-back). Hosted drift cases assert the live registry value / effective AppLocker deny / SAM hours are restored and exactly one `policy.drift` is ingested (zero on no-op intervals). Hosted scheduled-block cases assert termination of only the target user's matching processes plus a `policy.result` terminate fact. Windows 11 Pro interactive cases (`TestPolicyApplyPro_*`, `TestAppLockerPro_*`, `TestLogonHoursPro_*`, `TestPolicyDriftPro_*`, `TestAssignmentPro_*`, `TestScheduledBlockPro_*`) are in the same package and `t.Skip` unless `DAD_JOKE_E2E_WIN11_PRO=1` (hosted CI must not set this; Pro is run by us after CI is green — SKIP when off, never vacuous PASS). AppLocker Pro restore/clear helpers use the product `SetAppLockerPolicyXML` convert-until-fresh path (stamp before Set, require `Exe.AppLocker` newer, bounded converter retry; never restart `AppIDSvc`; clear does not `FlushAppLockerCache`); `TestAppLockerPro_TeardownFlushRequired`'s restored control must allow launch within 10 s. Logon-hours / drift / assignment / scheduled-block Pro cases additionally require `DAD_JOKE_E2E_CONSOLE_USER` naming an already Active console standard user; when the Pro gate is on, a missing env var or no Active session fails the test (the product never AutoLogon / `LogonUser`-to-create-session / unlock / logoff / kill / restart AppIDSvc). `TestScheduledBlockPro_*` targets that console user's SID and launches the probe into their non-zero WTS session through an `e2ediag`-only agent control path (`WTSQueryUserToken` + `CreateProcessAsUser`, same as the warn toast) — a plain elevated remote shell lacks `SeTcbPrivilege`, and session-0 CPWL throwaway launches are skipped by the product on purpose. After terminate it launches again immediately (no test-side wait for enforcement) and requires AppLocker deny (1260) plus an 8004 event newer than the window start. Assignment Pro builds documents with the real resolver from builtin profiles + `vars` (including `builtin:block_exe` AppLocker then open):
+
+`go test` runs with the `e2e` directory as its working directory, so `DAD_JOKE_BIN` must be an absolute path to an `e2ediag`-built `dad-joke.exe` (same tags as CI Windows E2E).
+
+```powershell
+$env:DAD_JOKE_E2E_WIN11_PRO='1'
+$env:DAD_JOKE_E2E_CONSOLE_USER='consoleuser'
+$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
+go test -v -count=1 -tags=e2e -timeout 30m ./e2e -run 'TestPolicyApplyPro_|TestAppLockerPro_|TestLogonHoursPro_|TestPolicyDriftPro_|TestAssignmentPro_|TestScheduledBlockPro_'
+```
+
+Scheduled-block Pro only:
+
+```powershell
+$env:DAD_JOKE_E2E_WIN11_PRO='1'
+$env:DAD_JOKE_E2E_CONSOLE_USER='consoleuser'
+$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
+go test -v -count=1 -tags=e2e -timeout 30m ./e2e -run 'TestScheduledBlockPro_'
+```
+
+## Docs & contribution gates
+
+Any change that affects user-visible behaviour, install/upgrade steps, config keys, env vars, CLI flags, release artifacts, or an HTTP/MCP API **must** update [`README.md`](../README.md) (and `docs/` when design changes) in the same PR.
+
+```bash
+./scripts/docs-check.sh
+./scripts/docs-check_test.sh
+./scripts/no-leak-check.sh
+./scripts/release-promote_test.sh
+```
+
+Coverage reporting: a free [shields.io endpoint](https://shields.io/badges/endpoint-badge) reads `coverage.json` from the orphan `badges` branch (updated on each push to `main` by the Coverage job; no third-party coverage SaaS or secrets).
+
+Dependency updates: install the free [Renovate GitHub App](https://github.com/apps/renovate) on this repository so `renovate.json` can open weekly grouped patch/minor PRs (and immediate security updates). PRs are also gated by GitHub Dependency Review (`fail-on-severity: high` plus a deny-list for licenses incompatible with AGPL-3.0).
