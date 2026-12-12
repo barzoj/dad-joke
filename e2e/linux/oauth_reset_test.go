@@ -56,13 +56,19 @@ func startLiveServerOAuthCfg(t *testing.T, st *mongostore.Store, rec *mailer.Rec
 		clockFn = func() time.Time { return clock.UTC() }
 	}
 	authFail, mutations, loginFail, dcr, pwReset := e2eGenerousLimiters(clockFn)
+	// Assign through mailer.Mailer so a nil *RecordingMailer stays a nil
+	// interface (typed nil would keep password reset wrongly enabled).
+	var mail mailer.Mailer
+	if rec != nil {
+		mail = rec
+	}
 	cfg := server.Config{
 		Addr:                   ln.Addr().String(),
 		Store:                  st,
 		CookieSecure:           &secure,
 		AllowSignup:            &allow,
 		PublicBaseURL:          base,
-		Mailer:                 rec,
+		Mailer:                 mail,
 		PasswordResetTokenTTL:  30 * time.Minute,
 		Clock:                  clockFn,
 		AuthFailureLimiter:     authFail,
