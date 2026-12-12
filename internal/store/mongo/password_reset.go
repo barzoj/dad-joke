@@ -90,6 +90,10 @@ func (p passwordResetStore) ReplaceUnused(ctx context.Context, t *store.Password
 	if t == nil || t.UserID == "" || t.TenantID == "" || t.TokenHash == "" {
 		return store.ErrInvalid
 	}
+	cp, err := preparePasswordResetToken(t)
+	if err != nil {
+		return err
+	}
 	sess, err := p.s.client.StartSession()
 	if err != nil {
 		return err
@@ -97,35 +101,78 @@ func (p passwordResetStore) ReplaceUnused(ctx context.Context, t *store.Password
 	defer sess.EndSession(ctx)
 
 	_, err = sess.WithTransaction(ctx, func(sc context.Context) (any, error) {
-		return nil, p.replaceUnusedOps(sc, t)
+		// Atomic: burn priors then insert.
+		if err := p.InvalidateUnusedForUser(sc, cp.UserID, cp.CreatedAt, ""); err != nil {
+			return nil, err
+		}
+		if _, err := p.s.coll(collPasswordResets).InsertOne(sc, passwordResetToDoc(&cp)); err != nil {
+			return nil, mapWriteError(err)
+		}
+		return nil, nil
 	})
 	if err == nil {
+		*t = cp
 		return nil
 	}
 	if isTransactionUnsupported(err) {
-		// Ordered fallback: invalidate then create. Concurrent callers may both
-		// succeed (two live tokens) but cannot mutually kill each other's inserts.
-		return p.replaceUnusedOps(ctx, t)
+		// Standalone: insert first so a failed insert leaves prior tokens usable,
+		// then invalidate only strictly older tokens (avoids concurrent mutual-kill).
+		return p.replaceUnusedOrdered(ctx, t, cp)
 	}
 	return err
 }
 
-func (p passwordResetStore) replaceUnusedOps(ctx context.Context, t *store.PasswordResetToken) error {
+func preparePasswordResetToken(t *store.PasswordResetToken) (store.PasswordResetToken, error) {
+	if t == nil {
+		return store.PasswordResetToken{}, store.ErrInvalid
+	}
 	cp := *t
 	if cp.ID == "" {
 		cp.ID = uuid.NewString()
 	}
 	if cp.CreatedAt.IsZero() {
 		cp.CreatedAt = time.Now().UTC()
+	} else {
+		cp.CreatedAt = cp.CreatedAt.UTC()
 	}
-	at := cp.CreatedAt.UTC()
-	if err := p.InvalidateUnusedForUser(ctx, cp.UserID, at, ""); err != nil {
-		return err
-	}
+	return cp, nil
+}
+
+func (p passwordResetStore) replaceUnusedOrdered(ctx context.Context, t *store.PasswordResetToken, cp store.PasswordResetToken) error {
 	_, err := p.s.coll(collPasswordResets).InsertOne(ctx, passwordResetToDoc(&cp))
 	if err != nil {
 		return mapWriteError(err)
 	}
+	if err := p.invalidateUnusedOlderThan(ctx, cp.UserID, cp.ID, cp.CreatedAt, cp.CreatedAt); err != nil {
+		// New token is already stored; log-level recovery is the next Request.
+		return err
+	}
 	*t = cp
 	return nil
+}
+
+// invalidateUnusedOlderThan marks unused tokens for userID that are strictly
+// older than (createdAt, exceptID) using (created_at, _id) ordering.
+func (p passwordResetStore) invalidateUnusedOlderThan(ctx context.Context, userID, exceptID string, createdAt, at time.Time) error {
+	if userID == "" || exceptID == "" {
+		return store.ErrInvalid
+	}
+	createdAt = createdAt.UTC()
+	at = at.UTC()
+	_, err := p.s.coll(collPasswordResets).UpdateMany(ctx,
+		bson.D{
+			{Key: "user_id", Value: userID},
+			{Key: "used_at", Value: bson.D{{Key: "$exists", Value: false}}},
+			{Key: "_id", Value: bson.D{{Key: "$ne", Value: exceptID}}},
+			{Key: "$or", Value: bson.A{
+				bson.D{{Key: "created_at", Value: bson.D{{Key: "$lt", Value: createdAt}}}},
+				bson.D{
+					{Key: "created_at", Value: createdAt},
+					{Key: "_id", Value: bson.D{{Key: "$lt", Value: exceptID}}},
+				},
+			}},
+		},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "used_at", Value: at}}}},
+	)
+	return err
 }
