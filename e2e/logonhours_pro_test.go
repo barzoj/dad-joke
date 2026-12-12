@@ -213,9 +213,7 @@ func waitLogonHoursWarnNotify(t *testing.T, sessionID uint32, timeout time.Durat
 			var n e2eLastNotify
 			if json.Unmarshal(raw, &n) == nil &&
 				n.SessionID == sessionID &&
-				(strings.Contains(n.Body, "выйдет из системы") ||
-					strings.Contains(strings.ToLower(n.Body), "logoff") ||
-					strings.Contains(n.Body, "мин")) {
+				strings.Contains(n.Body, "Компьютер выйдет из системы через") {
 				t.Logf("logon-hours warn notify ok session=%d title=%q body=%q", n.SessionID, n.Title, n.Body)
 				return
 			}

@@ -46,6 +46,7 @@ func Builtins() []store.PolicyDefinition {
 						"type":        "integer",
 						"minimum":     0,
 						"maximum":     60,
+						"default":     10,
 						"description": "Minutes before logoff (allowed→forbidden) to show a session warning (default 10; 0 = no warning)",
 					},
 				},

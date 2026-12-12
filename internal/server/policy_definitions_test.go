@@ -96,7 +96,7 @@ func TestPolicyDefinitions_ListGetSearchAuth(t *testing.T) {
 	if !ok {
 		t.Fatalf("logon_hours params_schema missing warn_minutes: %v", schema)
 	}
-	if wm["minimum"] != float64(0) || wm["maximum"] != float64(60) {
-		t.Fatalf("warn_minutes bounds=%v", wm)
+	if wm["minimum"] != float64(0) || wm["maximum"] != float64(60) || wm["default"] != float64(10) {
+		t.Fatalf("warn_minutes schema=%v", wm)
 	}
 }

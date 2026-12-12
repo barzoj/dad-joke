@@ -26,7 +26,7 @@ const (
 // across PowerShell hash/publisher work or the AppLocker 8001 confirm wait.
 type scheduledRuntime struct {
 	mu sync.Mutex
-	// warnFired keys: sid|unix(nextStart)
+	// warnFired keys: kind|sid|unix(transition) (kind = sched|logon)
 	warnFired map[string]struct{}
 	// lastActive per sid
 	lastActive map[string]bool

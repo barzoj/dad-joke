@@ -88,8 +88,8 @@ func TestBuiltins_LogonHoursSchemaHasWarnMinutes(t *testing.T) {
 		if !ok {
 			t.Fatal("params_schema missing warn_minutes")
 		}
-		if wm["minimum"] != float64(0) || wm["maximum"] != float64(60) {
-			t.Fatalf("warn_minutes bounds=%v", wm)
+		if wm["minimum"] != float64(0) || wm["maximum"] != float64(60) || wm["default"] != float64(10) {
+			t.Fatalf("warn_minutes schema=%v", wm)
 		}
 		return
 	}
