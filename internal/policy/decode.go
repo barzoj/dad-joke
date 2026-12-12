@@ -25,8 +25,9 @@ type RegistryEntry struct {
 
 // LogonHoursEntry is one SAM logon-hours assignment (decoded 21-byte mask).
 type LogonHoursEntry struct {
-	SID   string
-	Hours []byte // exactly 21 bytes
+	SID         string
+	Hours       []byte // exactly 21 bytes
+	WarnMinutes int    // minutes before allowed→forbidden toast; default 10; 0 = no warning
 }
 
 // Decode validates raw and returns the typed document. Unknown fields never pass.
@@ -88,12 +89,13 @@ func decodeExtras(extrasRaw json.RawMessage) ([]LogonHoursEntry, []ScheduledAppB
 			return nil, nil, fail("document.extras.logon_hours", "invalid JSON")
 		}
 		hours = make([]LogonHoursEntry, 0, len(entries))
-		for _, e := range entries {
-			mask, err := DecodeHoursMask(e.Hours)
+		for i, e := range entries {
+			field := "document.extras.logon_hours[" + strconv.Itoa(i) + "]"
+			entry, err := parseLogonHoursEntryJSON(e, field)
 			if err != nil {
-				return nil, nil, fail("document.extras.logon_hours", err.Error())
+				return nil, nil, err
 			}
-			hours = append(hours, LogonHoursEntry{SID: e.SID, Hours: mask})
+			hours = append(hours, entry)
 		}
 	}
 	var blocks []ScheduledAppBlock

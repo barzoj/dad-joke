@@ -136,7 +136,7 @@ func TestLogonHours_ReconcileTable(t *testing.T) {
 					_, _, _, beforeFacts = q.lastOK()
 				}
 			}
-			if err := l.enforceOwnedLogonHours(context.Background(), mustLoadMan(t, l)); err != nil {
+			if err := l.enforceOwnedLogonHours(context.Background(), mustLoadMan(t, l), l.lastDoc); err != nil {
 				t.Fatal(err)
 			}
 			host.mu.Lock()

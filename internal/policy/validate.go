@@ -225,12 +225,12 @@ func checkExtras(raw json.RawMessage) error {
 			return fail("document.extras.logon_hours", "invalid JSON")
 		}
 		for i, e := range entries {
-			sidField := fmt.Sprintf("document.extras.logon_hours[%d].sid", i)
-			if err := CheckSID(e.SID, sidField); err != nil {
+			field := fmt.Sprintf("document.extras.logon_hours[%d]", i)
+			entry, err := parseLogonHoursEntryJSON(e, field)
+			if err != nil {
 				return err
 			}
-			hoursField := fmt.Sprintf("document.extras.logon_hours[%d].hours", i)
-			if err := CheckHours(e.Hours, hoursField); err != nil {
+			if err := CheckLogonHoursEntry(entry, field); err != nil {
 				return err
 			}
 		}
@@ -268,6 +268,7 @@ func checkScheduledAppBlocks(raw json.RawMessage) error {
 }
 
 type logonHoursEntry struct {
-	SID   string `json:"sid"`
-	Hours string `json:"hours"`
+	SID         string `json:"sid"`
+	Hours       string `json:"hours"`
+	WarnMinutes *int   `json:"warn_minutes"`
 }

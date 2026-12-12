@@ -14,7 +14,7 @@ func Builtins() []store.PolicyDefinition {
 			Source:      store.PolicyDefinitionSourceBuiltin,
 			Class:       store.PolicyDefinitionClassUser,
 			DisplayName: "Logon hours",
-			Explain:     "Restrict when a standard user may log on. Weekly windows are hours in the target machine's local wall-clock time and map 1:1 onto the 168-bit SAM extras.logon_hours mask the agent applies as local time (bit 0 = Sunday 00:00–00:59, LSB-first). Privileged SIDs are refused.",
+			Explain:     "Restrict when a standard user may log on. Weekly windows are hours in the target machine's local wall-clock time and map 1:1 onto the 168-bit SAM extras.logon_hours mask the agent applies as local time (bit 0 = Sunday 00:00–00:59, LSB-first). warn_minutes before an allowed→forbidden transition the agent shows a toast in the child's interactive session (default 10; 0 = no warning). Privileged SIDs are refused.",
 			ParamsSchema: mustJSON(map[string]any{
 				"type":                 "object",
 				"required":             []string{"sid", "allowed"},
@@ -41,6 +41,13 @@ func Builtins() []store.PolicyDefinition {
 							},
 						},
 						"minItems": 1,
+					},
+					"warn_minutes": map[string]any{
+						"type":        "integer",
+						"minimum":     0,
+						"maximum":     60,
+						"default":     10,
+						"description": "Minutes before logoff (allowed→forbidden) to show a session warning (default 10; 0 = no warning)",
 					},
 				},
 			}),

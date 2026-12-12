@@ -335,7 +335,7 @@ type slotEntry struct {
 type fragment struct {
 	machine   []map[string]any
 	users     map[string][]map[string]any
-	hours     map[string]string         // sid → hours b64
+	hours     map[string]map[string]any // sid → logon_hours object (hours + warn_minutes)
 	scheduled map[string]map[string]any // sid → scheduled_app_block object
 }
 
@@ -344,10 +344,7 @@ func parseFragment(raw json.RawMessage) (fragment, error) {
 		Machine []map[string]any            `json:"machine"`
 		Users   map[string][]map[string]any `json:"users"`
 		Extras  *struct {
-			LogonHours []struct {
-				SID   string `json:"sid"`
-				Hours string `json:"hours"`
-			} `json:"logon_hours"`
+			LogonHours         []map[string]any `json:"logon_hours"`
 			ScheduledAppBlocks []map[string]any `json:"scheduled_app_blocks"`
 		} `json:"extras"`
 	}
@@ -357,7 +354,7 @@ func parseFragment(raw json.RawMessage) (fragment, error) {
 	out := fragment{
 		machine:   doc.Machine,
 		users:     doc.Users,
-		hours:     map[string]string{},
+		hours:     map[string]map[string]any{},
 		scheduled: map[string]map[string]any{},
 	}
 	if out.machine == nil {
@@ -368,7 +365,11 @@ func parseFragment(raw json.RawMessage) (fragment, error) {
 	}
 	if doc.Extras != nil {
 		for _, e := range doc.Extras.LogonHours {
-			out.hours[e.SID] = e.Hours
+			sid, _ := e["sid"].(string)
+			if sid == "" {
+				continue
+			}
+			out.hours[sid] = e
 		}
 		for _, e := range doc.Extras.ScheduledAppBlocks {
 			sid, _ := e["sid"].(string)
@@ -502,9 +503,7 @@ func buildDocument(slots map[string]slotEntry) map[string]any {
 		case "user":
 			users[e.sid] = append(users[e.sid], e.payload)
 		case "logon_hours":
-			hours = append(hours, map[string]any{
-				"sid": e.sid, "hours": e.payload,
-			})
+			hours = append(hours, e.payload)
 		case "scheduled_app_block":
 			scheduled = append(scheduled, e.payload)
 		}

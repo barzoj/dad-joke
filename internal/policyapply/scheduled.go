@@ -26,7 +26,7 @@ const (
 // across PowerShell hash/publisher work or the AppLocker 8001 confirm wait.
 type scheduledRuntime struct {
 	mu sync.Mutex
-	// warnFired keys: sid|unix(nextStart)
+	// warnFired keys: kind|sid|unix(transition) (kind = sched|logon)
 	warnFired map[string]struct{}
 	// lastActive per sid
 	lastActive map[string]bool
@@ -70,8 +70,8 @@ func (r *scheduledRuntime) ensureLocked() {
 	}
 }
 
-func warnKey(sid string, start time.Time) string {
-	return sid + "|" + fmt.Sprintf("%d", start.Unix())
+func warnKey(kind, sid string, start time.Time) string {
+	return kind + "|" + sid + "|" + fmt.Sprintf("%d", start.Unix())
 }
 
 // scheduledBlockEval is one block's schedule result for a single tick's now.
@@ -208,12 +208,14 @@ func (l *Loop) safeEnforceLogonHoursLocked(ctx context.Context) {
 	if err != nil || len(man.LogonHours) == 0 {
 		return
 	}
-	if err := l.enforceOwnedLogonHours(ctx, &man); err != nil {
+	doc, _ := l.appliedDocLocked()
+	if err := l.enforceOwnedLogonHours(ctx, &man, doc); err != nil {
 		l.logf("policyapply: logon_hours enforce: %v", err)
 	}
 }
 
-func (l *Loop) scheduledDocLocked() (policy.Document, bool) {
+// appliedDocLocked returns the last applied PolicyDocument (from memory or disk).
+func (l *Loop) appliedDocLocked() (policy.Document, bool) {
 	doc := l.lastDoc
 	ok := l.lastDocOK
 	if !ok {
@@ -223,6 +225,11 @@ func (l *Loop) scheduledDocLocked() (policy.Document, bool) {
 			l.lastDocOK = true
 		}
 	}
+	return doc, ok
+}
+
+func (l *Loop) scheduledDocLocked() (policy.Document, bool) {
+	doc, ok := l.appliedDocLocked()
 	if !ok || len(doc.ScheduledAppBlocks) == 0 {
 		return policy.Document{}, false
 	}
@@ -322,7 +329,7 @@ func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.T
 		block, ev := be.Block, be.Ev
 		if !ev.Active && !ev.WarnAt.IsZero() && !ev.NextStart.IsZero() &&
 			!now.Before(ev.WarnAt) && now.Before(ev.NextStart) {
-			key := warnKey(block.SID, ev.NextStart)
+			key := warnKey("sched", block.SID, ev.NextStart)
 			rt.mu.Lock()
 			_, fired := rt.warnFired[key]
 			rt.mu.Unlock()
@@ -336,9 +343,13 @@ func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.T
 				}
 				title := "Dad Joke"
 				body := fmt.Sprintf("Blocked apps close in %d minutes", mins)
-				if err := l.warnSessions(ctx, block.SID, title, body); err != nil {
+				shown, err := l.warnSessions(ctx, block.SID, title, body)
+				if err != nil {
 					l.logf("policyapply: scheduled warn: %v", err)
-				} else {
+				}
+				if shown {
+					// Mark once any toast succeeded so a partial multi-session
+					// failure does not re-spam the session that already got it.
 					rt.mu.Lock()
 					rt.warnFired[key] = struct{}{}
 					rt.mu.Unlock()
@@ -548,10 +559,13 @@ func (l *Loop) scheduledEvalSnapshotLocked() (time.Time, []scheduledBlockEval, e
 	return now, evals, err
 }
 
-func (l *Loop) warnSessions(ctx context.Context, userSID, title, body string) error {
+// warnSessions shows a toast in Active/Locked sessions for userSID.
+// shown is true only when at least one NotifySession succeeded; Disc-only
+// or absent sessions yield (false, nil) so callers do not mark once-per-transition.
+func (l *Loop) warnSessions(ctx context.Context, userSID, title, body string) (shown bool, err error) {
 	sessions, err := l.host().EnumerateSessions(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var first error
 	for _, s := range sessions {
@@ -563,11 +577,15 @@ func (l *Loop) warnSessions(ctx context.Context, userSID, title, body string) er
 		default:
 			continue
 		}
-		if err := l.host().NotifySession(ctx, s.ID, title, body); err != nil && first == nil {
-			first = err
+		if err := l.host().NotifySession(ctx, s.ID, title, body); err != nil {
+			if first == nil {
+				first = err
+			}
+			continue
 		}
+		shown = true
 	}
-	return first
+	return shown, first
 }
 
 func (l *Loop) terminateMatching(ctx context.Context, rt *scheduledRuntime, block policy.ScheduledAppBlock, agentSID string) error {

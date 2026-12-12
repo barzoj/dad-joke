@@ -56,4 +56,38 @@ func TestDecodeLogonHours(t *testing.T) {
 	if !HoursEqual(got.LogonHours[0].Hours, mask) {
 		t.Fatalf("hours %x want %x", got.LogonHours[0].Hours, mask)
 	}
+	if got.LogonHours[0].WarnMinutes != 10 {
+		t.Fatalf("missing warn_minutes must default to 10; got %d", got.LogonHours[0].WarnMinutes)
+	}
+}
+
+func TestDecodeLogonHours_WarnMinutes(t *testing.T) {
+	t.Parallel()
+	enc, err := EncodeHoursMask(AllAllowedHours())
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := emptyDoc()
+	doc["extras"] = map[string]any{
+		"logon_hours": []any{
+			map[string]any{"sid": validUserSID, "hours": enc, "warn_minutes": 5},
+		},
+	}
+	got, err := Decode(mustJSON(t, doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LogonHours[0].WarnMinutes != 5 {
+		t.Fatalf("warn_minutes=%d want 5", got.LogonHours[0].WarnMinutes)
+	}
+
+	docBad := emptyDoc()
+	docBad["extras"] = map[string]any{
+		"logon_hours": []any{
+			map[string]any{"sid": validUserSID, "hours": enc, "warn_minutes": 61},
+		},
+	}
+	if _, err := Decode(mustJSON(t, docBad)); err == nil {
+		t.Fatal("warn_minutes=61 must be rejected")
+	}
 }
