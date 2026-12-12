@@ -6,7 +6,7 @@ Dad Joke is open-source parental control for **Windows Home** (Pro/Enterprise co
 
 | | |
 | --- | --- |
-| **Self-host** | Deploy the open-source server and agent. Start at [Install the server (self-host)](#install-the-server-self-host). |
+| **Self-host** | Deploy the open-source server and agent. Start at the [self-host quickstart](docs/SELF_HOST_QUICKSTART.md) (zero → MCP). |
 | **Hosted** | Connect in minutes at [https://dj.barzoj.co](https://dj.barzoj.co). |
 
 ## Table of contents
@@ -14,6 +14,7 @@ Dad Joke is open-source parental control for **Windows Home** (Pro/Enterprise co
 - [What it does](#what-it-does)
 - [Architecture at a glance](#architecture-at-a-glance)
 - [Quick start](#quick-start)
+- [Self-host quickstart](docs/SELF_HOST_QUICKSTART.md)
 - [Install the server (self-host)](#install-the-server-self-host)
 - [Connect an MCP client](#connect-an-mcp-client)
 - [Install the Windows agent](#install-the-windows-agent)
@@ -56,7 +57,7 @@ Full design: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Quick start
 
-Five minutes on a machine with Docker Compose v2:
+Five minutes on a machine with Docker Compose v2. Full numbered path (signup modes, agent token warning, MCP client snippet): [`docs/SELF_HOST_QUICKSTART.md`](docs/SELF_HOST_QUICKSTART.md).
 
 ```bash
 docker compose up --build
@@ -69,7 +70,7 @@ Register a user (dev compose sets `ALLOW_SIGNUP=true`). `POST /v1/auth/register`
 ```bash
 curl -fsS -X POST http://127.0.0.1:8080/v1/auth/register \
   -H 'Content-Type: application/json' \
-  -d '{"email":"you@example.com","password":"choose-a-strong-password","tenant_name":"home"}'
+  -d '{"email":"you@example.com","password":"choose-a-strong-password","tenant_name":"family"}'
 ```
 
 With `DAD_JOKE_PUBLIC_BASE_URL` set and `ALLOW_SIGNUP=true`, the OAuth login page also links to `/oauth/signup`. With email delivery configured (SMTP or `DAD_JOKE_PASSWORD_RESET_LOG_LINK`), it links to forgot-password and preserves any pending authorize query through reset so a mid-connect password change can finish at `/oauth/authorize?<params>` (standalone reset lands on a stable “return to your app/client” page with no bare authorize link). Auth details: [`docs/FEATURES.md`](docs/FEATURES.md#control-plane--auth).
@@ -83,6 +84,8 @@ BASE_URL=http://127.0.0.1:8080 ./scripts/smoke-e2e.sh
 Dev compose publishes MongoDB `27017` and server `8080`. The server runs non-root with a read-only root filesystem.
 
 ## Install the server (self-host)
+
+Zero-to-MCP walkthrough (dev + prod, signup decision tree, `dj_agt_` warning): [`docs/SELF_HOST_QUICKSTART.md`](docs/SELF_HOST_QUICKSTART.md).
 
 ### Prerequisites
 
@@ -158,7 +161,7 @@ Creates a tenant + email/password user (works even when HTTP signup is disabled)
 ```bash
 docker compose -f deploy/compose.prod.yml --env-file deploy/.env \
   exec server /server create-user --email you@example.com --password 'choose-a-strong-password'
-# optional: --tenant-name home  (default tenant name = email)
+# optional: --tenant-name family  (default tenant name = email)
 ```
 
 Log in (`POST /v1/auth/login`; body fields `email`, `password` from TypeSpec `LoginRequest`):
@@ -199,7 +202,7 @@ Creates a tenant and prints one `dj_pat_…` to stdout (name `bootstrap`). There
 
 ```bash
 docker compose -f deploy/compose.prod.yml --env-file deploy/.env \
-  exec server /server bootstrap --tenant home
+  exec server /server bootstrap --tenant family
 # stdout: dj_pat_<64 hex>  (once)
 
 curl -fsS -X POST https://api.your-server.example/v1/agent-tokens \
