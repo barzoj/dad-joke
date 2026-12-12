@@ -246,3 +246,168 @@ func TestIntegration_SessionRevokeIdempotent(t *testing.T) {
 		t.Fatalf("revoked session: %v %+v", err, got)
 	}
 }
+
+func TestIntegration_PasswordResetAndRevokeAll(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	ten := &store.Tenant{Name: "pwreset-" + uuid.NewString()[:8]}
+	if err := st.Tenants().Create(ctx, ten); err != nil {
+		t.Fatal(err)
+	}
+	user := &store.User{TenantID: ten.ID, Email: "pw-" + uuid.NewString()[:8] + "@example.com", PasswordHash: "old"}
+	if err := st.Users().Create(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	_, sesHash, err := tokenhash.GenerateSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	ses := &store.Session{
+		UserID: user.ID, TenantID: ten.ID, Hash: sesHash,
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}
+	if err := st.Sessions().Create(ctx, ses); err != nil {
+		t.Fatal(err)
+	}
+	refresh := &store.OAuthToken{
+		Kind: store.OAuthTokenKindRefresh, Hash: "rh-" + uuid.NewString(), Prefix: "dj_ort_xx",
+		ClientID: "c", UserID: user.ID, TenantID: ten.ID, ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}
+	if err := st.OAuthTokens().Create(ctx, refresh); err != nil {
+		t.Fatal(err)
+	}
+	tok := &store.PasswordResetToken{
+		UserID: user.ID, TenantID: ten.ID, TokenHash: "th-" + uuid.NewString(),
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}
+	if err := st.PasswordResets().Create(ctx, tok); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.PasswordResets().GetByHash(ctx, tok.TokenHash)
+	if err != nil || got.ID != tok.ID {
+		t.Fatalf("get by hash: %v %+v", err, got)
+	}
+	if err := st.PasswordResets().MarkUsed(ctx, tok.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PasswordResets().MarkUsed(ctx, tok.ID, now); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("reuse: %v", err)
+	}
+	changedAt := now.UTC().Truncate(time.Millisecond)
+	if err := st.Users().UpdatePasswordHash(ctx, ten.ID, user.ID, "new-hash", changedAt); err != nil {
+		t.Fatal(err)
+	}
+	u2, err := st.Users().GetByID(ctx, ten.ID, user.ID)
+	if err != nil || u2.PasswordHash != "new-hash" {
+		t.Fatalf("password update: %v %+v", err, u2)
+	}
+	if u2.PasswordChangedAt == nil || !u2.PasswordChangedAt.Equal(changedAt) {
+		t.Fatalf("password_changed_at: %+v", u2.PasswordChangedAt)
+	}
+	if err := st.Sessions().RevokeAllForUser(ctx, user.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	ses2, err := st.Sessions().GetByID(ctx, ses.ID)
+	if err != nil || ses2.RevokedAt == nil {
+		t.Fatalf("sessions revoke all: %v %+v", err, ses2)
+	}
+	if err := st.OAuthTokens().RevokeAllForUser(ctx, user.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	r2, err := st.OAuthTokens().GetByID(ctx, refresh.ID)
+	if err != nil || r2.RevokedAt == nil {
+		t.Fatalf("oauth revoke all: %v %+v", err, r2)
+	}
+	if err := st.PasswordResets().InvalidateUnusedForUser(ctx, user.ID, now, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Atomic confirm: second token + session/oauth remain consistent.
+	tok2 := &store.PasswordResetToken{
+		UserID: user.ID, TenantID: ten.ID, TokenHash: "th2-" + uuid.NewString(),
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}
+	if err := st.PasswordResets().Create(ctx, tok2); err != nil {
+		t.Fatal(err)
+	}
+	_, sesHash2, err := tokenhash.GenerateSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sesFresh := &store.Session{
+		UserID: user.ID, TenantID: ten.ID, Hash: sesHash2,
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}
+	if err := st.Sessions().Create(ctx, sesFresh); err != nil {
+		t.Fatal(err)
+	}
+	confirmAt := now.Add(time.Second).UTC().Truncate(time.Millisecond)
+	if err := st.ConfirmPasswordReset(ctx, store.PasswordResetConfirm{
+		TokenID: tok2.ID, UserID: user.ID, TenantID: ten.ID,
+		NewPasswordHash: "atomic-hash", At: confirmAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	u3, err := st.Users().GetByID(ctx, ten.ID, user.ID)
+	if err != nil || u3.PasswordHash != "atomic-hash" {
+		t.Fatalf("atomic password: %v %+v", err, u3)
+	}
+	if u3.PasswordChangedAt == nil || !u3.PasswordChangedAt.Equal(confirmAt) {
+		t.Fatalf("password_changed_at: %+v want %v", u3.PasswordChangedAt, confirmAt)
+	}
+	if !u3.RejectsCredentialIssuedAt(sesFresh.CreatedAt) {
+		t.Fatal("standalone mongo: pre-change session rejected via password_changed_at")
+	}
+	got2, err := st.PasswordResets().GetByHash(ctx, tok2.TokenHash)
+	if err != nil || got2.UsedAt == nil {
+		t.Fatalf("atomic mark used: %v %+v", err, got2)
+	}
+	sesFresh2, err := st.Sessions().GetByID(ctx, sesFresh.ID)
+	if err != nil || sesFresh2.RevokedAt == nil {
+		t.Fatalf("best-effort session revoke: %v %+v", err, sesFresh2)
+	}
+
+	// UnmarkUsed releases a claimed token (claim/release path).
+	tok3 := &store.PasswordResetToken{
+		UserID: user.ID, TenantID: ten.ID, TokenHash: "th3-" + uuid.NewString(),
+		ExpiresAt: confirmAt.Add(time.Hour), CreatedAt: confirmAt.Add(time.Second),
+	}
+	if err := st.PasswordResets().Create(ctx, tok3); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PasswordResets().MarkUsed(ctx, tok3.ID, confirmAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PasswordResets().UnmarkUsed(ctx, tok3.ID); err != nil {
+		t.Fatal(err)
+	}
+	live3, err := st.PasswordResets().GetByHash(ctx, tok3.TokenHash)
+	if err != nil || live3.UsedAt != nil {
+		t.Fatalf("unmark: %v %+v", err, live3)
+	}
+
+	// ReplaceUnused: prior unused token is invalidated; new token is live.
+	prior := &store.PasswordResetToken{
+		UserID: user.ID, TenantID: ten.ID, TokenHash: "th-prior-" + uuid.NewString(),
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}
+	if err := st.PasswordResets().Create(ctx, prior); err != nil {
+		t.Fatal(err)
+	}
+	newer := &store.PasswordResetToken{
+		UserID: user.ID, TenantID: ten.ID, TokenHash: "th-newer-" + uuid.NewString(),
+		ExpiresAt: now.Add(2 * time.Hour), CreatedAt: now.Add(time.Second),
+	}
+	if err := st.PasswordResets().ReplaceUnused(ctx, newer); err != nil {
+		t.Fatal(err)
+	}
+	priorGot, err := st.PasswordResets().GetByHash(ctx, prior.TokenHash)
+	if err != nil || priorGot.UsedAt == nil {
+		t.Fatalf("ReplaceUnused should invalidate prior: %v %+v", err, priorGot)
+	}
+	newerGot, err := st.PasswordResets().GetByHash(ctx, newer.TokenHash)
+	if err != nil || newerGot.UsedAt != nil || newerGot.ID != newer.ID {
+		t.Fatalf("ReplaceUnused should keep new token: %v %+v", err, newerGot)
+	}
+}

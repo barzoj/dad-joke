@@ -32,6 +32,9 @@ type UserStore interface {
 	Create(ctx context.Context, u *User) error
 	GetByID(ctx context.Context, tenantID, id string) (*User, error)
 	GetByEmail(ctx context.Context, email string) (*User, error)
+	// UpdatePasswordHash replaces the argon2id hash and sets password_changed_at
+	// to changedAt in one single-document write. Missing user → ErrNotFound.
+	UpdatePasswordHash(ctx context.Context, tenantID, id, passwordHash string, changedAt time.Time) error
 	// Delete removes a user by tenant+id (compensating rollback for failed registration).
 	Delete(ctx context.Context, tenantID, id string) error
 	CreateIdentity(ctx context.Context, id *UserIdentity) error
@@ -44,6 +47,35 @@ type SessionStore interface {
 	GetByHash(ctx context.Context, hash string) (*Session, error)
 	GetByID(ctx context.Context, id string) (*Session, error)
 	Revoke(ctx context.Context, id string, at time.Time) error
+	// RevokeAllForUser revokes every unrevoked session for userID.
+	RevokeAllForUser(ctx context.Context, userID string, at time.Time) error
+}
+
+// PasswordResetStore persists hashed single-use password-reset tokens.
+type PasswordResetStore interface {
+	Create(ctx context.Context, t *PasswordResetToken) error
+	GetByHash(ctx context.Context, hash string) (*PasswordResetToken, error)
+	// MarkUsed sets UsedAt when unused. Already used → ErrConflict; missing → ErrNotFound.
+	MarkUsed(ctx context.Context, id string, at time.Time) error
+	// UnmarkUsed clears UsedAt when currently used (release a failed claim).
+	// Already unused → ErrConflict; missing → ErrNotFound.
+	UnmarkUsed(ctx context.Context, id string) error
+	// InvalidateUnusedForUser marks every unused token for userID as used (at).
+	// When exceptID is non-empty that token is left unused.
+	InvalidateUnusedForUser(ctx context.Context, userID string, at time.Time, exceptID string) error
+	// ReplaceUnused invalidates every unused token for t.UserID, then creates t.
+	// Implementations hold a lock / transaction so concurrent callers cannot
+	// mutually invalidate each other's newly created tokens.
+	ReplaceUnused(ctx context.Context, t *PasswordResetToken) error
+}
+
+// PasswordResetConfirm is the atomic password-reset commit payload.
+type PasswordResetConfirm struct {
+	TokenID         string
+	UserID          string
+	TenantID        string
+	NewPasswordHash string
+	At              time.Time
 }
 
 // OAuthClientStore persists OAuth client registrations (DCR / static).
@@ -74,6 +106,8 @@ type OAuthTokenStore interface {
 	// RevokeFamily revokes a refresh token, its access tokens, and rotated
 	// descendants (parent_refresh_id chain).
 	RevokeFamily(ctx context.Context, refreshID string, at time.Time) error
+	// RevokeAllForUser revokes every unrevoked OAuth access/refresh token for userID.
+	RevokeAllForUser(ctx context.Context, userID string, at time.Time) error
 	// RetainUntil raises ExpiresAt to until when until is later (keeps revoked
 	// refresh tombstones alive for reuse detection under TTL cleanup).
 	RetainUntil(ctx context.Context, id string, until time.Time) error
@@ -310,6 +344,7 @@ type Store interface {
 	Tenants() TenantStore
 	Users() UserStore
 	Sessions() SessionStore
+	PasswordResets() PasswordResetStore
 	OAuthClients() OAuthClientStore
 	OAuthAuthCodes() OAuthAuthCodeStore
 	OAuthTokens() OAuthTokenStore
@@ -324,4 +359,15 @@ type Store interface {
 	Facts() FactStore
 	Usage() UsageStore
 	Audits() AuditStore
+
+	// ConfirmPasswordReset claims the reset token (conditional unused→used), then
+	// writes the new password hash and password_changed_at in one single-document
+	// update. Correctness rests on that write: sessions and OAuth tokens issued
+	// at or before password_changed_at are rejected at auth time; other reset
+	// tokens created at or before that instant are also invalid. New credentials
+	// should use User.CredentialIssueTime so post-reset login clears the cutoff.
+	// Physical cleanup is best-effort and never fails the confirm. If the
+	// password write fails, the token is released with UnmarkUsed; if that
+	// release also fails, an error is returned (password unchanged).
+	ConfirmPasswordReset(ctx context.Context, c PasswordResetConfirm) error
 }

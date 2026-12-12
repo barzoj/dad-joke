@@ -37,9 +37,11 @@ func NewAuthenticator(cfg AuthConfig) *Authenticator {
 	}
 	if cfg.SkipPaths == nil {
 		cfg.SkipPaths = map[string]struct{}{
-			"/healthz":          {},
-			"/v1/auth/register": {},
-			"/v1/auth/login":    {},
+			"/healthz":                        {},
+			"/v1/auth/register":               {},
+			"/v1/auth/login":                  {},
+			"/v1/auth/password-reset/request": {},
+			"/v1/auth/password-reset/confirm": {},
 		}
 	}
 	return &Authenticator{cfg: cfg}
@@ -184,6 +186,27 @@ func (a *Authenticator) authenticateOAuthAccess(w http.ResponseWriter, r *http.R
 		writeUnauthorized(w, reqID)
 		return
 	}
+	user, err := a.cfg.Store.Users().GetByID(r.Context(), tok.TenantID, tok.UserID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			a.recordAuthFailure(failKey, hashFailKey)
+			if a.authFailureLimited(w, reqID, failKey) || a.authFailureLimited(w, reqID, hashFailKey) {
+				return
+			}
+			writeUnauthorized(w, reqID)
+			return
+		}
+		writeServiceUnavailable(w, reqID)
+		return
+	}
+	if user.RejectsCredentialIssuedAt(tok.CreatedAt) {
+		a.recordAuthFailure(failKey, hashFailKey)
+		if a.authFailureLimited(w, reqID, failKey) || a.authFailureLimited(w, reqID, hashFailKey) {
+			return
+		}
+		writeUnauthorized(w, reqID)
+		return
+	}
 
 	if isMutating(r.Method) && a.cfg.Mutations != nil {
 		mutKey := "mut:oauth:" + tok.ID
@@ -223,6 +246,27 @@ func (a *Authenticator) authenticateSession(w http.ResponseWriter, r *http.Reque
 	}
 	now := a.cfg.Clock().UTC()
 	if ses == nil || !tokenhash.EqualHash(ses.Hash, raw) || !sessionUsable(ses, now) {
+		a.recordAuthFailure(failKey, hashFailKey)
+		if a.authFailureLimited(w, reqID, failKey) || a.authFailureLimited(w, reqID, hashFailKey) {
+			return
+		}
+		writeUnauthorized(w, reqID)
+		return
+	}
+	user, err := a.cfg.Store.Users().GetByID(r.Context(), ses.TenantID, ses.UserID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			a.recordAuthFailure(failKey, hashFailKey)
+			if a.authFailureLimited(w, reqID, failKey) || a.authFailureLimited(w, reqID, hashFailKey) {
+				return
+			}
+			writeUnauthorized(w, reqID)
+			return
+		}
+		writeServiceUnavailable(w, reqID)
+		return
+	}
+	if user.RejectsCredentialIssuedAt(ses.CreatedAt) {
 		a.recordAuthFailure(failKey, hashFailKey)
 		if a.authFailureLimited(w, reqID, failKey) || a.authFailureLimited(w, reqID, hashFailKey) {
 			return

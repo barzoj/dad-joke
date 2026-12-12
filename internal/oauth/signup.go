@@ -232,7 +232,7 @@ func (s *Server) handleSignupPost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sess, raw, err := createuser.IssueSession(r.Context(), s.store, user, s.now(), createuser.SessionTTL)
+	sess, raw, err := createuser.IssueSession(r.Context(), s.store, user, user.CredentialIssueTime(s.now()), createuser.SessionTTL)
 	if err != nil {
 		s.logf("oauth signup session: %v", err)
 		createuser.RollbackParent(r.Context(), s.store, user)
@@ -243,7 +243,7 @@ func (s *Server) handleSignupPost(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, s.clearCSRFCookie())
 
 	if hasAuthorize {
-		s.issueAuthCodeAndRedirect(w, r, client, p, user)
+		s.issueAuthCodeAndRedirect(w, r, client, p, user, user.PasswordHash)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

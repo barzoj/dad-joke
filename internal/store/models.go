@@ -18,7 +18,44 @@ type User struct {
 	TenantID     string
 	Email        string
 	PasswordHash string `json:"-"` // never serialize; argon2id at rest
-	CreatedAt    time.Time
+	// PasswordChangedAt is set whenever the password hash is replaced. Web
+	// sessions and OAuth access/refresh tokens with CreatedAt at or before this
+	// instant are rejected; PATs and agent tokens are unaffected. Nil means the
+	// password has never been changed via UpdatePasswordHash.
+	PasswordChangedAt *time.Time `json:"-"`
+	CreatedAt         time.Time
+}
+
+// RejectsCredentialIssuedAt reports whether a web session or OAuth token
+// created at issuedAt must be rejected because the password changed at or after
+// that time (Mongo stores datetimes at ms precision). Reset tokens use the same
+// cutoff. New credentials should be minted with CredentialIssueTime so a
+// same-millisecond post-reset login still works.
+func (u *User) RejectsCredentialIssuedAt(issuedAt time.Time) bool {
+	if u == nil || u.PasswordChangedAt == nil {
+		return false
+	}
+	changed := u.PasswordChangedAt.UTC()
+	if changed.IsZero() {
+		return false
+	}
+	return !issuedAt.UTC().After(changed)
+}
+
+// CredentialIssueTime returns a CreatedAt for a newly minted session/OAuth
+// credential after a successful password verify: strictly after
+// PasswordChangedAt when set (avoids Mongo ms-precision collisions with the
+// cutoff), otherwise now.
+func (u *User) CredentialIssueTime(now time.Time) time.Time {
+	now = now.UTC()
+	if u == nil || u.PasswordChangedAt == nil {
+		return now
+	}
+	changed := u.PasswordChangedAt.UTC()
+	if changed.IsZero() || now.After(changed) {
+		return now
+	}
+	return changed.Add(time.Millisecond)
 }
 
 // Session is a revocable user login session. The raw secret is never persisted.
@@ -30,6 +67,18 @@ type Session struct {
 	CreatedAt time.Time
 	ExpiresAt time.Time
 	RevokedAt *time.Time
+}
+
+// PasswordResetToken is a single-use, expiring password-reset credential.
+// The raw token is never persisted — only TokenHash (SHA-256 hex).
+type PasswordResetToken struct {
+	ID        string
+	UserID    string
+	TenantID  string
+	TokenHash string
+	ExpiresAt time.Time
+	UsedAt    *time.Time
+	CreatedAt time.Time
 }
 
 // UserIdentity links an external IdP subject to a user (e.g. future Google OAuth).

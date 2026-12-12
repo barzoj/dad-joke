@@ -38,7 +38,7 @@ func (s *Server) handleAuthorizeGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-	s.renderLogin(w, loginViewFromParams(client, p, csrf, "", s.allowSignup))
+	s.renderLogin(w, loginViewFromParams(client, p, csrf, "", s.allowSignup, s.passwordResetEnabled()))
 }
 
 func (s *Server) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
@@ -66,14 +66,14 @@ func (s *Server) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
 		if _, exceeded := s.loginFailures.Exceeded(ipKey); exceeded {
 			csrf, _ := newCSRF()
 			http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-			s.renderLogin(w, loginViewFromParams(client, p, csrf, "too many login attempts", s.allowSignup))
+			s.renderLogin(w, loginViewFromParams(client, p, csrf, "too many login attempts", s.allowSignup, s.passwordResetEnabled()))
 			return
 		}
 		if email != "" {
 			if _, exceeded := s.loginFailures.Exceeded(emailKey); exceeded {
 				csrf, _ := newCSRF()
 				http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-				s.renderLogin(w, loginViewFromParams(client, p, csrf, "too many login attempts", s.allowSignup))
+				s.renderLogin(w, loginViewFromParams(client, p, csrf, "too many login attempts", s.allowSignup, s.passwordResetEnabled()))
 				return
 			}
 		}
@@ -97,21 +97,44 @@ func (s *Server) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
 		}
 		csrf, _ := newCSRF()
 		http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-		s.renderLogin(w, loginViewFromParams(client, p, csrf, "invalid email or password", s.allowSignup))
+		s.renderLogin(w, loginViewFromParams(client, p, csrf, "invalid email or password", s.allowSignup, s.passwordResetEnabled()))
 		return
 	}
 
-	s.issueAuthCodeAndRedirect(w, r, client, p, user)
+	// Re-load after verify so a concurrent password reset cannot issue an auth
+	// code from the old hash with created_at after password_changed_at.
+	fresh, err := s.store.Users().GetByID(r.Context(), user.TenantID, user.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			csrf, _ := newCSRF()
+			http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
+			s.renderLogin(w, loginViewFromParams(client, p, csrf, "invalid email or password", s.allowSignup, s.passwordResetEnabled()))
+			return
+		}
+		writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "authentication unavailable")
+		return
+	}
+	if fresh.PasswordHash != hash {
+		csrf, _ := newCSRF()
+		http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
+		s.renderLogin(w, loginViewFromParams(client, p, csrf, "invalid email or password", s.allowSignup, s.passwordResetEnabled()))
+		return
+	}
+	user = fresh
+
+	s.issueAuthCodeAndRedirect(w, r, client, p, user, hash)
 }
 
 // issueAuthCodeAndRedirect stores a one-time auth code and 302s to the trusted redirect_uri.
-func (s *Server) issueAuthCodeAndRedirect(w http.ResponseWriter, r *http.Request, client *store.OAuthClient, p authorizeParams, user *store.User) {
+// verifiedHash is the password hash that passed VerifyOrDummy; if a concurrent
+// reset changed it after Create, the code is burned and the login fails closed.
+func (s *Server) issueAuthCodeAndRedirect(w http.ResponseWriter, r *http.Request, client *store.OAuthClient, p authorizeParams, user *store.User, verifiedHash string) {
 	rawCode, codeHash, err := tokenhash.GenerateAuthCode()
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "code issue failed")
 		return
 	}
-	now := s.now()
+	now := user.CredentialIssueTime(s.now())
 	scope := p.Scope
 	if scope == "" {
 		scope = defaultScope
@@ -132,6 +155,25 @@ func (s *Server) issueAuthCodeAndRedirect(w http.ResponseWriter, r *http.Request
 	if err := s.store.OAuthAuthCodes().Create(r.Context(), code); err != nil {
 		s.logf("oauth auth code: %v", err)
 		writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "code store failed")
+		return
+	}
+	again, aerr := s.store.Users().GetByID(r.Context(), user.TenantID, user.ID)
+	if aerr != nil {
+		_ = s.store.OAuthAuthCodes().MarkUsed(r.Context(), code.ID, now, "")
+		if errors.Is(aerr, store.ErrNotFound) {
+			csrf, _ := newCSRF()
+			http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
+			s.renderLogin(w, loginViewFromParams(client, p, csrf, "invalid email or password", s.allowSignup, s.passwordResetEnabled()))
+			return
+		}
+		writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "authentication unavailable")
+		return
+	}
+	if again.PasswordHash != verifiedHash {
+		_ = s.store.OAuthAuthCodes().MarkUsed(r.Context(), code.ID, now, "")
+		csrf, _ := newCSRF()
+		http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
+		s.renderLogin(w, loginViewFromParams(client, p, csrf, "invalid email or password", s.allowSignup, s.passwordResetEnabled()))
 		return
 	}
 

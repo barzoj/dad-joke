@@ -594,6 +594,14 @@ func (s controlStub) Logout(context.Context, controlapi.LogoutRequestObject) (co
 	}, nil
 }
 
+func (s controlStub) RequestPasswordReset(context.Context, controlapi.RequestPasswordResetRequestObject) (controlapi.RequestPasswordResetResponseObject, error) {
+	return controlapi.RequestPasswordReset200JSONResponse{Ok: controlapi.True}, nil
+}
+
+func (s controlStub) ConfirmPasswordReset(context.Context, controlapi.ConfirmPasswordResetRequestObject) (controlapi.ConfirmPasswordResetResponseObject, error) {
+	return controlapi.ConfirmPasswordReset204Response{}, nil
+}
+
 func (s controlStub) GetMe(context.Context, controlapi.GetMeRequestObject) (controlapi.GetMeResponseObject, error) {
 	return controlapi.GetMe200JSONResponse{
 		Id:       mustUUID("44444444-4444-4444-8444-444444444444"),

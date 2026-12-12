@@ -14,8 +14,10 @@ import (
 	"github.com/barzoj/dad-joke/gen/go/agentapi"
 	"github.com/barzoj/dad-joke/gen/go/controlapi"
 	"github.com/barzoj/dad-joke/internal/audit"
+	"github.com/barzoj/dad-joke/internal/mailer"
 	djmcp "github.com/barzoj/dad-joke/internal/mcp"
 	"github.com/barzoj/dad-joke/internal/oauth"
+	"github.com/barzoj/dad-joke/internal/pwreset"
 	"github.com/barzoj/dad-joke/internal/ratelimit"
 	"github.com/barzoj/dad-joke/internal/store"
 )
@@ -29,11 +31,12 @@ const (
 	writeTimeout      = 30 * time.Second
 	idleTimeout       = 60 * time.Second
 
-	defaultAuthFailMax  = 30
-	defaultMutationMax  = 120
-	defaultLoginFailMax = 10
-	defaultDCRMax       = 10
-	defaultLimitWindow  = time.Minute
+	defaultAuthFailMax   = 30
+	defaultMutationMax   = 120
+	defaultLoginFailMax  = 10
+	defaultDCRMax        = 10
+	defaultPasswordReset = 10
+	defaultLimitWindow   = time.Minute
 )
 
 // Config configures the HTTP server.
@@ -43,11 +46,12 @@ type Config struct {
 	Log   *log.Logger
 
 	// Optional rate-limit overrides (nil → defaults). Useful in tests.
-	AuthFailureLimiter  *ratelimit.Limiter
-	MutationLimiter     *ratelimit.Limiter
-	LoginFailureLimiter *ratelimit.Limiter
-	DCRLimiter          *ratelimit.Limiter
-	Clock               func() time.Time
+	AuthFailureLimiter     *ratelimit.Limiter
+	MutationLimiter        *ratelimit.Limiter
+	LoginFailureLimiter    *ratelimit.Limiter
+	DCRLimiter             *ratelimit.Limiter
+	PasswordResetLimiter   *ratelimit.Limiter
+	Clock                  func() time.Time
 
 	// AllowSignup controls POST /v1/auth/register (default true when unset via pointer).
 	// Use AllowSignupPtr for explicit false; when nil, signup is allowed.
@@ -63,6 +67,12 @@ type Config struct {
 	// the OAuth issuer and to derive the MCP resource URI. Empty disables OAuth.
 	// A non-empty path is rejected at startup.
 	PublicBaseURL string
+
+	// Mailer delivers password-reset emails. Nil disables password reset
+	// (unless tests inject PasswordReset directly — prefer Mailer).
+	Mailer mailer.Mailer
+	// PasswordResetTokenTTL bounds reset-token lifetime (0 → pwreset.DefaultTokenTTL).
+	PasswordResetTokenTTL time.Duration
 }
 
 // Server is a hardened HTTP listener.
@@ -123,6 +133,14 @@ func New(cfg Config) (*Server, error) {
 			Clock:   clock,
 		})
 	}
+	pwResetLimit := cfg.PasswordResetLimiter
+	if pwResetLimit == nil {
+		pwResetLimit = ratelimit.New(ratelimit.Config{
+			Window:  defaultLimitWindow,
+			MaxHits: defaultPasswordReset,
+			Clock:   clock,
+		})
+	}
 
 	allowSignup := true
 	if cfg.AllowSignup != nil {
@@ -147,6 +165,40 @@ func New(cfg Config) (*Server, error) {
 		Clock:        clock,
 	})
 
+	root := http.NewServeMux()
+	s := &Server{cfg: cfg, logger: logger}
+	root.HandleFunc("GET /healthz", s.handleHealthz)
+
+	// Build OAuth first so PublicBaseURL is normalized before password-reset links.
+	oauthSrv, err := oauth.New(oauth.Config{
+		Store:               cfg.Store,
+		PublicBaseURL:       cfg.PublicBaseURL,
+		CookieSecure:        cookieSecure,
+		Clock:               clock,
+		LoginFailures:       loginFail,
+		Registrations:       dcrLimit,
+		PasswordResetLimits: pwResetLimit,
+		AllowSignup:         allowSignup,
+		Log:                 logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("server: oauth: %w", err)
+	}
+
+	var pwResetSvc *pwreset.Service
+	if cfg.Mailer != nil && oauthSrv.Enabled() {
+		pwResetSvc = &pwreset.Service{
+			Store:         cfg.Store,
+			Mailer:        cfg.Mailer,
+			PublicBaseURL: oauthSrv.PublicBaseURL(),
+			TokenTTL:      cfg.PasswordResetTokenTTL,
+			Clock:         clock,
+			Log:          logger.Printf,
+		}
+	}
+	oauthSrv.SetPasswordReset(pwResetSvc)
+	oauthSrv.Mount(root)
+
 	auditLogger := audit.Logger{Store: cfg.Store.Audits(), Clock: clock}
 	control := &ControlAPI{
 		Store:              cfg.Store,
@@ -155,6 +207,8 @@ func New(cfg Config) (*Server, error) {
 		AllowSignup:        allowSignup,
 		CookieSecure:       cookieSecure,
 		LoginFailures:      loginFail,
+		PasswordResets:     pwResetLimit,
+		PasswordReset:      pwResetSvc,
 		FactsRetentionDays: cfg.FactsRetentionDays,
 	}
 	agent := &AgentAPI{
@@ -163,25 +217,6 @@ func New(cfg Config) (*Server, error) {
 		Clock:              clock,
 		FactsRetentionDays: cfg.FactsRetentionDays,
 	}
-
-	root := http.NewServeMux()
-	s := &Server{cfg: cfg, logger: logger}
-	root.HandleFunc("GET /healthz", s.handleHealthz)
-
-	oauthSrv, err := oauth.New(oauth.Config{
-		Store:         cfg.Store,
-		PublicBaseURL: cfg.PublicBaseURL,
-		CookieSecure:  cookieSecure,
-		Clock:         clock,
-		LoginFailures: loginFail,
-		Registrations: dcrLimit,
-		AllowSignup:   allowSignup,
-		Log:           logger,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("server: oauth: %w", err)
-	}
-	oauthSrv.Mount(root)
 
 	controlHandler := controlapi.HandlerWithOptions(
 		controlapi.NewStrictHandlerWithOptions(control, nil, controlapi.StrictHTTPServerOptions{

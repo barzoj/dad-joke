@@ -3,7 +3,8 @@
 //
 // When PublicBaseURL is configured, the server exposes protected-resource and
 // authorization-server metadata, dynamic client registration, authorize +
-// login/consent, optional HTML signup (ALLOW_SIGNUP), and token endpoints.
+// login/consent, optional HTML signup (ALLOW_SIGNUP), optional forgot/reset
+// password HTML (when email delivery is configured), and token endpoints.
 // Access tokens are opaque dj_oat_… credentials bound to the MCP resource
 // audience. Bearer PAT / session auth on /mcp remains unchanged.
 package oauth

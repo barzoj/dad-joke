@@ -88,6 +88,8 @@ curl -fsS -X POST http://127.0.0.1:8080/v1/auth/register \
 
 When OAuth is enabled (`DAD_JOKE_PUBLIC_BASE_URL` set) and `ALLOW_SIGNUP=true`, the authorize login page also links to a server-rendered **Sign up** form at `/oauth/signup` (email, password, confirmation). Success creates the same tenant + parent + session, then continues the pending OAuth authorize redirect when authorize parameters were preserved through signup.
 
+When email delivery is configured (SMTP or explicit dev log-link mode) and `DAD_JOKE_PUBLIC_BASE_URL` is set, the login page shows **Forgot password?** → `/oauth/forgot-password`. The emailed link opens `/oauth/reset-password?token=…` to set a new password. Matching JSON APIs: `POST /v1/auth/password-reset/request` (`{"email":…}` → identical `{"ok":true}` whether or not the address exists, and the same ack when token store or mail delivery fails after lookup) and `POST /v1/auth/password-reset/confirm` (`token`, `password`, `password_confirm` → `204`). Confirm claims the single-use token, then writes the new argon2id hash and `password_changed_at` in one user-document update (no multi-document transaction). Web sessions and OAuth access/refresh tokens issued at or before that instant are rejected at auth time; outstanding reset tokens and auth codes with the same cutoff are likewise invalid. Login/authorize re-check the password hash after verify and after mint (fail closed on lookup errors), and mint credentials with `CreatedAt` strictly after `password_changed_at` so same-millisecond post-reset login works. Physical cleanup of old sessions/tokens is best-effort. Personal access tokens and agent tokens are unchanged. Without delivery configured, the feature is disabled (no login link; endpoints return `403`).
+
 Or run the full smoke path the CI job uses (register → PAT → agent token → heartbeat → MCP):
 
 ```bash
@@ -140,8 +142,16 @@ Compose / `.env` values and server process env (defaults from `cmd/server` and `
 | `DAD_JOKE_HTTP_ADDR` | `:8080` | server / compose | HTTP listen address (stay internal behind the proxy) |
 | `ALLOW_SIGNUP` | `true` in process default; prod compose / `.env` prefer `false` | server / compose / `.env` | When `false`, `POST /v1/auth/register` and `GET\|POST /oauth/signup` return `403` (no signup link on the OAuth login page) |
 | `COOKIE_SECURE` | `true` | server / compose | Session cookie `Secure` flag (`false` only for local HTTP) |
-| `DAD_JOKE_PUBLIC_BASE_URL` | (empty) | server / compose / `.env` | Absolute public origin (`https://host[:port]`, no path) for OAuth issuer + MCP resource metadata. Empty disables OAuth; PAT/session auth still works |
+| `DAD_JOKE_PUBLIC_BASE_URL` | (empty) | server / compose / `.env` | Absolute public origin (`https://host[:port]`, no path) for OAuth issuer + MCP resource metadata + password-reset links. Empty disables OAuth and password reset; PAT/session auth still works |
 | `DAD_JOKE_CREATE_USER_PASSWORD` | (empty) | server (`create-user`) | Password for `server create-user` when `--password` is omitted |
+| `DAD_JOKE_SMTP_HOST` | (empty) | server / `.env` | SMTP host for password-reset email. Empty (and log-link off) disables password reset |
+| `DAD_JOKE_SMTP_PORT` | `587` | server / `.env` | SMTP port (`1..65535`) |
+| `DAD_JOKE_SMTP_USERNAME` | (empty) | server / `.env` | SMTP AUTH username (optional when the relay allows unauthenticated submit) |
+| `DAD_JOKE_SMTP_PASSWORD` | (empty) | server / `.env` | SMTP AUTH password |
+| `DAD_JOKE_SMTP_FROM` | (empty) | server / `.env` | From address for reset mail (required with `DAD_JOKE_SMTP_HOST`) |
+| `DAD_JOKE_SMTP_TLS` | `starttls` | server / `.env` | SMTP TLS mode: `none`, `starttls`, or `tls` (implicit TLS) |
+| `DAD_JOKE_PASSWORD_RESET_TOKEN_TTL` | `45m` | server / `.env` | Single-use reset token lifetime (`5m`..`24h`, Go duration) |
+| `DAD_JOKE_PASSWORD_RESET_LOG_LINK` | `false` | server / `.env` | Dev-only: when `true` and SMTP is unset, log the reset link instead of sending email (off by default) |
 
 <!-- /docs-check:env-vars -->
 
@@ -233,7 +243,7 @@ Release artifacts on each `v0.0.x` tag: Windows `dad-joke-windows-amd64.exe` (+ 
 
 - **Endpoint:** `https://mcp.your-server.example/mcp` (Streamable HTTP)
 - **Auth (PAT):** `Authorization: Bearer dj_pat_…` (or a user session `dj_ses_…`)
-- **Auth (OAuth):** When `DAD_JOKE_PUBLIC_BASE_URL` is set to the public origin clients use (for example `https://mcp.your-server.example`), the server is its own OAuth 2.1 authorization server with PKCE. MCP clients discover protected-resource metadata (and get `WWW-Authenticate: … resource_metadata=…` on `401`), register via dynamic client registration if needed, and complete authorize + token. The login/consent page accepts the existing parent email/password. When `ALLOW_SIGNUP=true`, that page links to `/oauth/signup` for self-serve registration (same tenant + session as `POST /v1/auth/register`, then continues authorize). Access tokens are opaque `dj_oat_…` bound to `{DAD_JOKE_PUBLIC_BASE_URL}/mcp`. No third-party IdP is required. PAT auth keeps working with OAuth on or off.
+- **Auth (OAuth):** When `DAD_JOKE_PUBLIC_BASE_URL` is set to the public origin clients use (for example `https://mcp.your-server.example`), the server is its own OAuth 2.1 authorization server with PKCE. MCP clients discover protected-resource metadata (and get `WWW-Authenticate: … resource_metadata=…` on `401`), register via dynamic client registration if needed, and complete authorize + token. The login/consent page accepts the existing parent email/password. When `ALLOW_SIGNUP=true`, that page links to `/oauth/signup` for self-serve registration (same tenant + session as `POST /v1/auth/register`, then continues authorize). When email delivery is configured, that page also links to forgot-password (`/oauth/forgot-password` / `/oauth/reset-password`). Access tokens are opaque `dj_oat_…` bound to `{DAD_JOKE_PUBLIC_BASE_URL}/mcp`. No third-party IdP is required. PAT auth keeps working with OAuth on or off.
 
 Example generic client config (PAT):
 

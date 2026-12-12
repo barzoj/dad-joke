@@ -77,3 +77,17 @@ func (ss sessionStore) Revoke(ctx context.Context, id string, at time.Time) erro
 	}
 	return nil
 }
+
+func (ss sessionStore) RevokeAllForUser(ctx context.Context, userID string, at time.Time) error {
+	if userID == "" {
+		return store.ErrInvalid
+	}
+	_, err := ss.s.coll(collSessions).UpdateMany(ctx,
+		bson.D{
+			{Key: "user_id", Value: userID},
+			{Key: "revoked_at", Value: bson.D{{Key: "$exists", Value: false}}},
+		},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "revoked_at", Value: at.UTC()}}}},
+	)
+	return err
+}

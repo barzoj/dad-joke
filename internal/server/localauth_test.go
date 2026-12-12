@@ -1,10 +1,12 @@
 package server_test
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -530,4 +532,65 @@ func sessionCookieValue(t *testing.T, hdr http.Header) string {
 		t.Fatal("empty session cookie")
 	}
 	return rest
+}
+
+// flipHashStore flips PasswordHash after `after` GetByID calls (post-verify race).
+type flipHashStore struct {
+	store.Store
+	after    int32
+	newHash  string
+	getByIDs atomic.Int32
+}
+
+func (f *flipHashStore) Users() store.UserStore {
+	return &flipHashUsers{UserStore: f.Store.Users(), parent: f}
+}
+
+type flipHashUsers struct {
+	store.UserStore
+	parent *flipHashStore
+}
+
+func (u *flipHashUsers) GetByID(ctx context.Context, tenantID, id string) (*store.User, error) {
+	user, err := u.UserStore.GetByID(ctx, tenantID, id)
+	if err != nil {
+		return nil, err
+	}
+	n := u.parent.getByIDs.Add(1)
+	if n > u.parent.after {
+		cp := *user
+		cp.PasswordHash = u.parent.newHash
+		changed := time.Now().UTC()
+		cp.PasswordChangedAt = &changed
+		return &cp, nil
+	}
+	return user, nil
+}
+
+func TestLocalAuth_LoginRejectsWhenPasswordChangesMidFlight(t *testing.T) {
+	t.Parallel()
+	inner := memory.New()
+	email := "race-" + uuid.NewString()[:8] + "@example.com"
+	pass := "password123"
+	baseInner := startTestServer(t, inner, server.Config{})
+	code, _, body := doJSON(t, http.MethodPost, baseInner+"/v1/auth/register", "", map[string]any{
+		"email": email, "password": pass,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("register: %d %s", code, body)
+	}
+	user, err := inner.Users().GetByEmail(context.Background(), email)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Flip on the post-verify GetByID (first GetByID after GetByEmail+verify).
+	flip := &flipHashStore{Store: inner, after: 0, newHash: user.PasswordHash + "-rotated"}
+	base := startTestServer(t, flip, server.Config{})
+	code, _, body = doJSON(t, http.MethodPost, base+"/v1/auth/login", "", map[string]any{
+		"email": email, "password": pass,
+	})
+	if code != http.StatusUnauthorized {
+		t.Fatalf("mid-flight reset must 401, got %d %s", code, body)
+	}
 }
