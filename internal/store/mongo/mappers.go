@@ -22,25 +22,36 @@ func tenantFromDoc(d tenantDoc) *store.Tenant {
 }
 
 type userDoc struct {
-	ID           string    `bson:"_id"`
-	TenantID     string    `bson:"tenant_id"`
-	Email        string    `bson:"email"`
-	PasswordHash string    `bson:"password_hash"`
-	CreatedAt    time.Time `bson:"created_at"`
+	ID                string     `bson:"_id"`
+	TenantID          string     `bson:"tenant_id"`
+	Email             string     `bson:"email"`
+	PasswordHash      string     `bson:"password_hash"`
+	PasswordChangedAt *time.Time `bson:"password_changed_at,omitempty"`
+	CreatedAt         time.Time  `bson:"created_at"`
 }
 
 func userToDoc(u *store.User) userDoc {
-	return userDoc{
+	d := userDoc{
 		ID: u.ID, TenantID: u.TenantID, Email: u.Email,
 		PasswordHash: u.PasswordHash, CreatedAt: u.CreatedAt.UTC(),
 	}
+	if u.PasswordChangedAt != nil {
+		t := u.PasswordChangedAt.UTC()
+		d.PasswordChangedAt = &t
+	}
+	return d
 }
 
 func userFromDoc(d userDoc) *store.User {
-	return &store.User{
+	u := &store.User{
 		ID: d.ID, TenantID: d.TenantID, Email: d.Email,
 		PasswordHash: d.PasswordHash, CreatedAt: d.CreatedAt.UTC(),
 	}
+	if d.PasswordChangedAt != nil {
+		t := d.PasswordChangedAt.UTC()
+		u.PasswordChangedAt = &t
+	}
+	return u
 }
 
 type userIdentityDoc struct {

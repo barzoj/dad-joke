@@ -50,9 +50,11 @@ type Store struct {
 	// successful insert (fault injection between insert and usage Apply).
 	AfterFactInsertErr error
 
-	// ConfirmFailStep, when set, makes ConfirmPasswordReset fail at that step
-	// and roll back all durable changes. Test hook only.
-	// Values: "mark", "password", "invalidate", "sessions", "oauth".
+	// ConfirmFailStep, when set, injects a failure in ConfirmPasswordReset.
+	// Test hook only. Values:
+	//   "password" — fail after claim; UnmarkUsed succeeds (token retryable)
+	//   "unclaim"  — fail after claim, then fail UnmarkUsed (token burned)
+	//   "cleanup"  — password write succeeds; best-effort cleanup is skipped
 	ConfirmFailStep string
 }
 
@@ -239,7 +241,7 @@ func (u userStore) GetByEmail(_ context.Context, email string) (*store.User, err
 	return &cp, nil
 }
 
-func (u userStore) UpdatePasswordHash(_ context.Context, tenantID, id, passwordHash string) error {
+func (u userStore) UpdatePasswordHash(_ context.Context, tenantID, id, passwordHash string, changedAt time.Time) error {
 	if strings.TrimSpace(passwordHash) == "" {
 		return store.ErrInvalid
 	}
@@ -249,7 +251,12 @@ func (u userStore) UpdatePasswordHash(_ context.Context, tenantID, id, passwordH
 	if !ok || user.TenantID != tenantID {
 		return store.ErrNotFound
 	}
+	at := changedAt.UTC()
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
 	user.PasswordHash = passwordHash
+	user.PasswordChangedAt = &at
 	u.s.users[id] = user
 	return nil
 }
@@ -433,6 +440,21 @@ func (p passwordResetStore) MarkUsed(_ context.Context, id string, at time.Time)
 	return nil
 }
 
+func (p passwordResetStore) UnmarkUsed(_ context.Context, id string) error {
+	p.s.mu.Lock()
+	defer p.s.mu.Unlock()
+	tok, ok := p.s.passwordResets[id]
+	if !ok {
+		return store.ErrNotFound
+	}
+	if tok.UsedAt == nil {
+		return store.ErrConflict
+	}
+	tok.UsedAt = nil
+	p.s.passwordResets[id] = tok
+	return nil
+}
+
 func (p passwordResetStore) InvalidateUnusedForUser(_ context.Context, userID string, at time.Time, exceptID string) error {
 	if userID == "" {
 		return store.ErrInvalid
@@ -486,9 +508,8 @@ func (p passwordResetStore) ReplaceUnused(_ context.Context, t *store.PasswordRe
 	return nil
 }
 
-// ConfirmPasswordReset applies mark-used, password update, other-token
-// invalidation, and session/OAuth revocation under one lock. On any failure
-// (including ConfirmFailStep) all mutations are rolled back.
+// ConfirmPasswordReset claims the token, writes password_hash + password_changed_at
+// atomically on the user document, then best-effort cleanup. No multi-doc txn.
 func (s *Store) ConfirmPasswordReset(_ context.Context, c store.PasswordResetConfirm) error {
 	if c.TokenID == "" || c.UserID == "" || c.TenantID == "" || strings.TrimSpace(c.NewPasswordHash) == "" {
 		return store.ErrInvalid
@@ -503,7 +524,14 @@ func (s *Store) ConfirmPasswordReset(_ context.Context, c store.PasswordResetCon
 	if tok.UserID != c.UserID || tok.TenantID != c.TenantID {
 		return store.ErrNotFound
 	}
+	at := c.At.UTC()
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
 	if tok.UsedAt != nil {
+		return store.ErrConflict
+	}
+	if !at.Before(tok.ExpiresAt) {
 		return store.ErrConflict
 	}
 	user, ok := s.users[c.UserID]
@@ -511,76 +539,27 @@ func (s *Store) ConfirmPasswordReset(_ context.Context, c store.PasswordResetCon
 		return store.ErrNotFound
 	}
 
-	type sesSnap struct {
-		id  string
-		ses store.Session
-	}
-	type oauthSnap struct {
-		id  string
-		tok store.OAuthToken
-	}
-	type resetSnap struct {
-		id  string
-		tok store.PasswordResetToken
-	}
-
-	userSnap := user
-	var sessions []sesSnap
-	for id, ses := range s.sessions {
-		if ses.UserID == c.UserID {
-			sessions = append(sessions, sesSnap{id: id, ses: ses})
-		}
-	}
-	var oauths []oauthSnap
-	for id, ot := range s.oauthTokens {
-		if ot.UserID == c.UserID {
-			oauths = append(oauths, oauthSnap{id: id, tok: ot})
-		}
-	}
-	var resets []resetSnap
-	for id, rt := range s.passwordResets {
-		if rt.UserID == c.UserID {
-			resets = append(resets, resetSnap{id: id, tok: rt})
-		}
-	}
-
-	rollback := func() {
-		s.users[c.UserID] = userSnap
-		for _, snap := range sessions {
-			s.sessions[snap.id] = snap.ses
-		}
-		for _, snap := range oauths {
-			s.oauthTokens[snap.id] = snap.tok
-		}
-		for _, snap := range resets {
-			s.passwordResets[snap.id] = snap.tok
-		}
-	}
-
-	fail := func(step string) error {
-		if s.ConfirmFailStep == step {
-			rollback()
-			return errors.New("memory: injected confirm failure at " + step)
-		}
-		return nil
-	}
-
-	at := c.At.UTC()
-	if err := fail("mark"); err != nil {
-		return err
-	}
 	tok.UsedAt = &at
 	s.passwordResets[c.TokenID] = tok
 
-	if err := fail("password"); err != nil {
-		return err
+	if s.ConfirmFailStep == "password" || s.ConfirmFailStep == "unclaim" {
+		if s.ConfirmFailStep == "unclaim" {
+			return errors.New("memory: injected confirm failure at unclaim")
+		}
+		tok.UsedAt = nil
+		s.passwordResets[c.TokenID] = tok
+		return errors.New("memory: injected confirm failure at password")
 	}
+
 	user.PasswordHash = c.NewPasswordHash
+	changed := at
+	user.PasswordChangedAt = &changed
 	s.users[c.UserID] = user
 
-	if err := fail("invalidate"); err != nil {
-		return err
+	if s.ConfirmFailStep == "cleanup" {
+		return nil
 	}
+
 	for id, rt := range s.passwordResets {
 		if rt.UserID != c.UserID || rt.UsedAt != nil || id == c.TokenID {
 			continue
@@ -588,20 +567,12 @@ func (s *Store) ConfirmPasswordReset(_ context.Context, c store.PasswordResetCon
 		rt.UsedAt = &at
 		s.passwordResets[id] = rt
 	}
-
-	if err := fail("sessions"); err != nil {
-		return err
-	}
 	for id, ses := range s.sessions {
 		if ses.UserID != c.UserID || ses.RevokedAt != nil {
 			continue
 		}
 		ses.RevokedAt = &at
 		s.sessions[id] = ses
-	}
-
-	if err := fail("oauth"); err != nil {
-		return err
 	}
 	for id, ot := range s.oauthTokens {
 		if ot.UserID != c.UserID || ot.RevokedAt != nil {

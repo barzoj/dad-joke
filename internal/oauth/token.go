@@ -150,6 +150,12 @@ func (s *Server) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token revoked or expired")
 		return
 	}
+	user, err := s.store.Users().GetByID(r.Context(), old.TenantID, old.UserID)
+	if err != nil || user.RejectsCredentialIssuedAt(old.CreatedAt) {
+		_ = s.store.OAuthTokens().RevokeFamily(r.Context(), old.ID, now)
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token revoked or expired")
+		return
+	}
 	wantResource := old.Resource
 	if resource != "" && !resourceEqual(resource, wantResource) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_target", "resource mismatch")

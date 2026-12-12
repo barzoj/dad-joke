@@ -146,10 +146,12 @@ func (s *Service) Request(ctx context.Context, email string) error {
 	return nil
 }
 
-// Confirm validates token + new password, updates the hash, and revokes web
-// sessions plus OAuth access/refresh tokens. PATs and agent tokens are unchanged.
-// Password hashing runs before any durable consume so a hash failure leaves the
-// token usable. Durable steps run atomically via Store.ConfirmPasswordReset.
+// Confirm validates token + new password and commits via Store.ConfirmPasswordReset.
+// The password hash and password_changed_at are written in one user-document
+// update; sessions and OAuth tokens issued at or before that instant are rejected
+// at auth time (PATs and agent tokens unchanged). Physical session/OAuth cleanup
+// is best-effort. Password hashing runs before any durable consume so a hash
+// failure leaves the token usable.
 func (s *Service) Confirm(ctx context.Context, rawToken, pass, confirm string) error {
 	if !s.Enabled() {
 		return ErrDisabled
@@ -184,6 +186,11 @@ func (s *Service) Confirm(ctx context.Context, rawToken, pass, confirm string) e
 			return ErrInvalidToken
 		}
 		return fmt.Errorf("pwreset: load user: %w", err)
+	}
+	// Tokens minted at or before a prior password change are dead (atomic with
+	// that change); physical invalidate of siblings is best-effort only.
+	if user.RejectsCredentialIssuedAt(tok.CreatedAt) {
+		return ErrInvalidToken
 	}
 
 	newHash, err := password.Hash(pass)

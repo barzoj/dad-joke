@@ -216,6 +216,9 @@ func (f failingPWResetCreate) GetByHash(ctx context.Context, hash string) (*stor
 func (f failingPWResetCreate) MarkUsed(ctx context.Context, id string, at time.Time) error {
 	return f.inner.MarkUsed(ctx, id, at)
 }
+func (f failingPWResetCreate) UnmarkUsed(ctx context.Context, id string) error {
+	return f.inner.UnmarkUsed(ctx, id)
+}
 func (f failingPWResetCreate) InvalidateUnusedForUser(ctx context.Context, userID string, at time.Time, exceptID string) error {
 	return f.inner.InvalidateUnusedForUser(ctx, userID, at, exceptID)
 }
@@ -338,6 +341,47 @@ func TestPasswordReset_ExpiredInvalidUsedToken(t *testing.T) {
 	})
 	if code != 400 || !strings.Contains(string(body), "invalid or expired") {
 		t.Fatalf("reuse status=%d body=%s", code, body)
+	}
+}
+
+func TestPasswordReset_PasswordChangedAtRejectsSessionWithoutRevoke(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	rec := &mailer.RecordingMailer{}
+	email := "cutoff-" + uuid.NewString()[:8] + "@example.com"
+	base, clock := startPWResetServer(t, st, rec, server.Config{})
+	user, err := createuser.CreateParent(context.Background(), st, email, "password123", "", clock.UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rawSes, err := createuser.IssueSession(context.Background(), st, user, clock.UTC(), createuser.SessionTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, _ := doJSON(t, http.MethodGet, base+"/v1/auth/me", rawSes, nil)
+	if code != 200 {
+		t.Fatalf("me before reset status=%d", code)
+	}
+	code, _, _ = doJSON(t, http.MethodPost, base+"/v1/auth/password-reset/request", "", map[string]any{"email": email})
+	if code != 200 {
+		t.Fatal(code)
+	}
+	tok := extractResetToken(t, rec.Messages[0].Body)
+	*clock = clock.Add(time.Minute)
+	st.ConfirmFailStep = "cleanup"
+	code, _, body := doJSON(t, http.MethodPost, base+"/v1/auth/password-reset/confirm", "", map[string]any{
+		"token": tok, "password": "password456", "password_confirm": "password456",
+	})
+	if code != 204 {
+		t.Fatalf("confirm status=%d body=%s", code, body)
+	}
+	sesRow, err := st.Sessions().GetByHash(context.Background(), tokenhash.Hash(rawSes))
+	if err != nil || sesRow.RevokedAt != nil {
+		t.Fatalf("cleanup skipped: session must stay unrevoked: %v %+v", err, sesRow)
+	}
+	code, _, body = doJSON(t, http.MethodGet, base+"/v1/auth/me", rawSes, nil)
+	if code != 401 {
+		t.Fatalf("session must be rejected via password_changed_at status=%d body=%s", code, body)
 	}
 }
 

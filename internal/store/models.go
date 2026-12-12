@@ -18,7 +18,26 @@ type User struct {
 	TenantID     string
 	Email        string
 	PasswordHash string `json:"-"` // never serialize; argon2id at rest
-	CreatedAt    time.Time
+	// PasswordChangedAt is set whenever the password hash is replaced. Web
+	// sessions and OAuth access/refresh tokens with CreatedAt at or before this
+	// instant are rejected; PATs and agent tokens are unaffected. Nil means the
+	// password has never been changed via UpdatePasswordHash.
+	PasswordChangedAt *time.Time `json:"-"`
+	CreatedAt         time.Time
+}
+
+// RejectsCredentialIssuedAt reports whether a web session or OAuth token
+// created at issuedAt must be rejected because the password changed at or after
+// that time. Reset tokens use the same cutoff.
+func (u *User) RejectsCredentialIssuedAt(issuedAt time.Time) bool {
+	if u == nil || u.PasswordChangedAt == nil {
+		return false
+	}
+	changed := u.PasswordChangedAt.UTC()
+	if changed.IsZero() {
+		return false
+	}
+	return !issuedAt.UTC().After(changed)
 }
 
 // Session is a revocable user login session. The raw secret is never persisted.

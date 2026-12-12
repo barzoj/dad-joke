@@ -63,16 +63,23 @@ func (u userStore) GetByEmail(ctx context.Context, email string) (*store.User, e
 	return userFromDoc(d), nil
 }
 
-func (u userStore) UpdatePasswordHash(ctx context.Context, tenantID, id, passwordHash string) error {
+func (u userStore) UpdatePasswordHash(ctx context.Context, tenantID, id, passwordHash string, changedAt time.Time) error {
 	if strings.TrimSpace(passwordHash) == "" || tenantID == "" || id == "" {
 		return store.ErrInvalid
+	}
+	at := changedAt.UTC()
+	if at.IsZero() {
+		at = time.Now().UTC()
 	}
 	res, err := u.s.coll(collUsers).UpdateOne(ctx,
 		bson.D{
 			{Key: "_id", Value: id},
 			{Key: "tenant_id", Value: tenantID},
 		},
-		bson.D{{Key: "$set", Value: bson.D{{Key: "password_hash", Value: passwordHash}}}},
+		bson.D{{Key: "$set", Value: bson.D{
+			{Key: "password_hash", Value: passwordHash},
+			{Key: "password_changed_at", Value: at},
+		}}},
 	)
 	if err != nil {
 		return err

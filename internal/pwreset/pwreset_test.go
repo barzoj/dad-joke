@@ -286,7 +286,7 @@ func TestService_ConfirmHappyAndFailures(t *testing.T) {
 	}
 }
 
-func TestService_ConfirmRevokeFailureRollsBack(t *testing.T) {
+func TestService_ConfirmPasswordFailReleasesToken(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
 	rec := &mailer.RecordingMailer{}
@@ -310,7 +310,7 @@ func TestService_ConfirmRevokeFailureRollsBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.ConfirmFailStep = "sessions"
+	st.ConfirmFailStep = "password"
 	if err := svc.Confirm(context.Background(), tok, "password456", "password456"); err == nil {
 		t.Fatal("expected confirm failure")
 	}
@@ -318,8 +318,8 @@ func TestService_ConfirmRevokeFailureRollsBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.PasswordHash != before.PasswordHash {
-		t.Fatal("password must be unchanged after revoke failure")
+	if after.PasswordHash != before.PasswordHash || after.PasswordChangedAt != nil {
+		t.Fatal("password must be unchanged after password-write failure")
 	}
 	ses2, err := st.Sessions().GetByID(context.Background(), ses.ID)
 	if err != nil || ses2.RevokedAt != nil {
@@ -327,7 +327,7 @@ func TestService_ConfirmRevokeFailureRollsBack(t *testing.T) {
 	}
 	st.ConfirmFailStep = ""
 	if err := svc.Confirm(context.Background(), tok, "password456", "password456"); err != nil {
-		t.Fatalf("token must remain usable after rolled-back confirm: %v", err)
+		t.Fatalf("token must remain usable after released claim: %v", err)
 	}
 	got, err := st.Users().GetByID(context.Background(), user.TenantID, user.ID)
 	if err != nil {
@@ -335,6 +335,146 @@ func TestService_ConfirmRevokeFailureRollsBack(t *testing.T) {
 	}
 	if !password.VerifyOrDummy(got.PasswordHash, "password456") {
 		t.Fatal("retry confirm should update password")
+	}
+	if got.PasswordChangedAt == nil {
+		t.Fatal("password_changed_at must be set")
+	}
+	if !got.RejectsCredentialIssuedAt(ses.CreatedAt) {
+		t.Fatal("pre-change session rejected via password_changed_at")
+	}
+}
+
+func TestService_ConfirmCleanupSkipStillRevokesViaPasswordChangedAt(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	rec := &mailer.RecordingMailer{}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	svc := newSvc(t, st, rec, &now)
+	email := "cleanup-" + uuid.NewString()[:8] + "@example.com"
+	user, err := createuser.CreateParent(context.Background(), st, email, "password123", "", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ses, _, err := createuser.IssueSession(context.Background(), st, user, now, createuser.SessionTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oauthTok := &store.OAuthToken{
+		Kind: store.OAuthTokenKindAccess, Hash: "oa-" + uuid.NewString(), Prefix: "dj_oat_xx",
+		ClientID: "c", UserID: user.ID, TenantID: user.TenantID,
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}
+	if err := st.OAuthTokens().Create(context.Background(), oauthTok); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Request(context.Background(), email); err != nil {
+		t.Fatal(err)
+	}
+	tok := extractToken(t, rec.Messages[0].Body)
+
+	st.ConfirmFailStep = "cleanup"
+	if err := svc.Confirm(context.Background(), tok, "password456", "password456"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Users().GetByID(context.Background(), user.TenantID, user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !password.VerifyOrDummy(got.PasswordHash, "password456") {
+		t.Fatal("password updated")
+	}
+	ses2, err := st.Sessions().GetByID(context.Background(), ses.ID)
+	if err != nil || ses2.RevokedAt != nil {
+		t.Fatalf("cleanup skipped leaves session unrevoked: %v %+v", err, ses2)
+	}
+	o2, err := st.OAuthTokens().GetByID(context.Background(), oauthTok.ID)
+	if err != nil || o2.RevokedAt != nil {
+		t.Fatalf("cleanup skipped leaves oauth unrevoked: %v %+v", err, o2)
+	}
+	if !got.RejectsCredentialIssuedAt(ses.CreatedAt) || !got.RejectsCredentialIssuedAt(oauthTok.CreatedAt) {
+		t.Fatal("password_changed_at must invalidate pre-change credentials")
+	}
+}
+
+func TestService_ConfirmConcurrentLoginRejected(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	rec := &mailer.RecordingMailer{}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	svc := newSvc(t, st, rec, &now)
+	email := "race-" + uuid.NewString()[:8] + "@example.com"
+	user, err := createuser.CreateParent(context.Background(), st, email, "password123", "", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Request(context.Background(), email); err != nil {
+		t.Fatal(err)
+	}
+	tok := extractToken(t, rec.Messages[0].Body)
+
+	// Simulate a login that races during confirm: session created just before At.
+	confirmAt := now.Add(time.Minute)
+	now = confirmAt
+	concurrent, _, err := createuser.IssueSession(context.Background(), st, user, confirmAt.Add(-time.Second), createuser.SessionTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Confirm(context.Background(), tok, "password456", "password456"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Users().GetByID(context.Background(), user.TenantID, user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.RejectsCredentialIssuedAt(concurrent.CreatedAt) {
+		t.Fatal("concurrent pre-change session must be rejected")
+	}
+	post, _, err := createuser.IssueSession(context.Background(), st, user, confirmAt.Add(time.Second), createuser.SessionTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RejectsCredentialIssuedAt(post.CreatedAt) {
+		t.Fatal("post-change session must remain valid")
+	}
+}
+
+func TestService_ConfirmStaleResetTokenAfterPasswordChange(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	rec := &mailer.RecordingMailer{}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	svc := newSvc(t, st, rec, &now)
+	email := "stale-" + uuid.NewString()[:8] + "@example.com"
+	user, err := createuser.CreateParent(context.Background(), st, email, "password123", "", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Request(context.Background(), email); err != nil {
+		t.Fatal(err)
+	}
+	liveTok := extractToken(t, rec.Messages[0].Body)
+	if err := svc.Confirm(context.Background(), liveTok, "password456", "password456"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Users().GetByID(context.Background(), user.TenantID, user.ID)
+	if err != nil || got.PasswordChangedAt == nil {
+		t.Fatalf("user: %v %+v", err, got)
+	}
+	rawStale := strings.Repeat("ab", 32)
+	stale := &store.PasswordResetToken{
+		UserID: user.ID, TenantID: user.TenantID, TokenHash: tokenhash.Hash(rawStale),
+		ExpiresAt: got.PasswordChangedAt.Add(time.Hour),
+		CreatedAt: got.PasswordChangedAt.Add(-time.Second),
+	}
+	if err := st.PasswordResets().Create(context.Background(), stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Confirm(context.Background(), rawStale, "password789", "password789"); !errors.Is(err, pwreset.ErrInvalidToken) {
+		t.Fatalf("stale reset token: %v", err)
+	}
+	still, err := st.Users().GetByID(context.Background(), user.TenantID, user.ID)
+	if err != nil || !password.VerifyOrDummy(still.PasswordHash, "password456") {
+		t.Fatalf("password must stay at post-confirm value: %v", err)
 	}
 }
 
@@ -387,6 +527,9 @@ func (f failingResetCreate) GetByHash(ctx context.Context, hash string) (*store.
 }
 func (f failingResetCreate) MarkUsed(ctx context.Context, id string, at time.Time) error {
 	return f.inner.MarkUsed(ctx, id, at)
+}
+func (f failingResetCreate) UnmarkUsed(ctx context.Context, id string) error {
+	return f.inner.UnmarkUsed(ctx, id)
 }
 func (f failingResetCreate) InvalidateUnusedForUser(ctx context.Context, userID string, at time.Time, exceptID string) error {
 	return f.inner.InvalidateUnusedForUser(ctx, userID, at, exceptID)

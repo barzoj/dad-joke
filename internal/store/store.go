@@ -32,9 +32,9 @@ type UserStore interface {
 	Create(ctx context.Context, u *User) error
 	GetByID(ctx context.Context, tenantID, id string) (*User, error)
 	GetByEmail(ctx context.Context, email string) (*User, error)
-	// UpdatePasswordHash replaces the argon2id hash for (tenantID, id).
-	// Missing user → ErrNotFound.
-	UpdatePasswordHash(ctx context.Context, tenantID, id, passwordHash string) error
+	// UpdatePasswordHash replaces the argon2id hash and sets password_changed_at
+	// to changedAt in one single-document write. Missing user → ErrNotFound.
+	UpdatePasswordHash(ctx context.Context, tenantID, id, passwordHash string, changedAt time.Time) error
 	// Delete removes a user by tenant+id (compensating rollback for failed registration).
 	Delete(ctx context.Context, tenantID, id string) error
 	CreateIdentity(ctx context.Context, id *UserIdentity) error
@@ -57,6 +57,9 @@ type PasswordResetStore interface {
 	GetByHash(ctx context.Context, hash string) (*PasswordResetToken, error)
 	// MarkUsed sets UsedAt when unused. Already used → ErrConflict; missing → ErrNotFound.
 	MarkUsed(ctx context.Context, id string, at time.Time) error
+	// UnmarkUsed clears UsedAt when currently used (release a failed claim).
+	// Already unused → ErrConflict; missing → ErrNotFound.
+	UnmarkUsed(ctx context.Context, id string) error
 	// InvalidateUnusedForUser marks every unused token for userID as used (at).
 	// When exceptID is non-empty that token is left unused.
 	InvalidateUnusedForUser(ctx context.Context, userID string, at time.Time, exceptID string) error
@@ -357,10 +360,14 @@ type Store interface {
 	Usage() UsageStore
 	Audits() AuditStore
 
-	// ConfirmPasswordReset atomically consumes the reset token, updates the
-	// password hash, invalidates other unused reset tokens for the user, and
-	// revokes web sessions plus OAuth access/refresh tokens. When any step
-	// fails, no durable changes remain (token stays usable for retry).
-	// Implementations use a DB transaction when the backend allows it.
+	// ConfirmPasswordReset claims the reset token (conditional unused→used), then
+	// writes the new password hash and password_changed_at in one single-document
+	// update. Correctness rests on that write: sessions and OAuth tokens issued
+	// at or before password_changed_at are rejected at auth time; other reset
+	// tokens created at or before that instant are also invalid. Physical
+	// cleanup (invalidate other tokens, revoke sessions/OAuth) is best-effort
+	// and never fails the confirm. If the password write fails, the token is
+	// released with a conditional UnmarkUsed; if that release also fails, an
+	// error is returned (password unchanged; user can request a new link).
 	ConfirmPasswordReset(ctx context.Context, c PasswordResetConfirm) error
 }

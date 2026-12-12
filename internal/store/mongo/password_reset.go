@@ -3,6 +3,7 @@ package mongo
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/barzoj/dad-joke/internal/store"
@@ -51,6 +52,31 @@ func (p passwordResetStore) MarkUsed(ctx context.Context, id string, at time.Tim
 			{Key: "used_at", Value: bson.D{{Key: "$exists", Value: false}}},
 		},
 		bson.D{{Key: "$set", Value: bson.D{{Key: "used_at", Value: at.UTC()}}}},
+	)
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 1 {
+		return nil
+	}
+	var d passwordResetDoc
+	err = p.s.coll(collPasswordResets).FindOne(ctx, bson.D{{Key: "_id", Value: id}}).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return store.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return store.ErrConflict
+}
+
+func (p passwordResetStore) UnmarkUsed(ctx context.Context, id string) error {
+	res, err := p.s.coll(collPasswordResets).UpdateOne(ctx,
+		bson.D{
+			{Key: "_id", Value: id},
+			{Key: "used_at", Value: bson.D{{Key: "$exists", Value: true}}},
+		},
+		bson.D{{Key: "$unset", Value: bson.D{{Key: "used_at", Value: ""}}}},
 	)
 	if err != nil {
 		return err
@@ -173,4 +199,24 @@ func (p passwordResetStore) invalidateUnusedOlderThan(ctx context.Context, userI
 		bson.D{{Key: "$set", Value: bson.D{{Key: "used_at", Value: at}}}},
 	)
 	return err
+}
+
+// isTransactionUnsupported reports whether err means multi-document transactions
+// are unavailable (standalone Mongo). Used by ReplaceUnused fallback.
+func isTransactionUnsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "transaction numbers are only allowed") {
+		return true
+	}
+	if strings.Contains(msg, "replica set") && strings.Contains(msg, "transaction") {
+		return true
+	}
+	var cmdErr mongo.CommandError
+	if errors.As(err, &cmdErr) && cmdErr.Code == 20 { // IllegalOperation on standalone
+		return true
+	}
+	return false
 }
