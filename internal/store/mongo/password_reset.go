@@ -143,16 +143,20 @@ func (p passwordResetStore) replaceUnusedOrdered(ctx context.Context, t *store.P
 	if err != nil {
 		return mapWriteError(err)
 	}
+	// Only burn tokens with strictly earlier created_at. Same-millisecond peers
+	// are left usable (no UUID/_id ordering): concurrent requests in one ms may
+	// both work; the next later request invalidates them.
 	if err := p.invalidateUnusedOlderThan(ctx, cp.UserID, cp.ID, cp.CreatedAt, cp.CreatedAt); err != nil {
-		// New token is already stored; log-level recovery is the next Request.
+		// New token is already stored; recovery is the next Request.
 		return err
 	}
 	*t = cp
 	return nil
 }
 
-// invalidateUnusedOlderThan marks unused tokens for userID that are strictly
-// older than (createdAt, exceptID) using (created_at, _id) ordering.
+// invalidateUnusedOlderThan marks unused tokens for userID with created_at
+// strictly before createdAt (exceptID is also excluded). No _id tie-break:
+// Mongo Date times are ms-precision and UUID order is not request order.
 func (p passwordResetStore) invalidateUnusedOlderThan(ctx context.Context, userID, exceptID string, createdAt, at time.Time) error {
 	if userID == "" || exceptID == "" {
 		return store.ErrInvalid
@@ -164,13 +168,7 @@ func (p passwordResetStore) invalidateUnusedOlderThan(ctx context.Context, userI
 			{Key: "user_id", Value: userID},
 			{Key: "used_at", Value: bson.D{{Key: "$exists", Value: false}}},
 			{Key: "_id", Value: bson.D{{Key: "$ne", Value: exceptID}}},
-			{Key: "$or", Value: bson.A{
-				bson.D{{Key: "created_at", Value: bson.D{{Key: "$lt", Value: createdAt}}}},
-				bson.D{
-					{Key: "created_at", Value: createdAt},
-					{Key: "_id", Value: bson.D{{Key: "$lt", Value: exceptID}}},
-				},
-			}},
+			{Key: "created_at", Value: bson.D{{Key: "$lt", Value: createdAt}}},
 		},
 		bson.D{{Key: "$set", Value: bson.D{{Key: "used_at", Value: at}}}},
 	)
