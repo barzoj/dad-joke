@@ -207,26 +207,35 @@ func (s *Server) handleSignupPost(w http.ResponseWriter, r *http.Request) {
 
 	user, err := createuser.CreateParent(r.Context(), s.store, email, pass, "", s.now())
 	if err != nil {
-		msg := "registration failed"
 		switch {
-		case errors.Is(err, createuser.ErrInvalidEmail):
-			msg = createuser.ErrInvalidEmail.Error()
-		case errors.Is(err, createuser.ErrPasswordTooShort):
-			msg = createuser.ErrPasswordTooShort.Error()
-		case errors.Is(err, createuser.ErrEmailTaken), errors.Is(err, createuser.ErrTenantNameTaken):
-			// Same public message as POST /v1/auth/register for email conflict;
-			// tenant-name collisions with email-as-name are also reported as email taken.
-			msg = createuser.ErrEmailTaken.Error()
+		case errors.Is(err, createuser.ErrInvalidEmail),
+			errors.Is(err, createuser.ErrPasswordTooShort),
+			errors.Is(err, createuser.ErrEmailTaken),
+			errors.Is(err, createuser.ErrTenantNameTaken):
+			msg := err.Error()
+			if errors.Is(err, createuser.ErrTenantNameTaken) {
+				// Same public message as POST /v1/auth/register email conflict.
+				msg = createuser.ErrEmailTaken.Error()
+			}
+			csrf, _ := newCSRF()
+			http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
+			s.renderSignup(w, http.StatusOK, signupViewFromParams(client, p, csrf, msg, email, hasAuthorize))
+			return
+		case strings.Contains(err.Error(), "hash password"):
+			s.logf("oauth signup hash: %v", err)
+			writeOAuthError(w, http.StatusInternalServerError, "server_error", "password hash failed")
+			return
+		default:
+			s.logf("oauth signup create: %v", err)
+			writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "registration unavailable")
+			return
 		}
-		csrf, _ := newCSRF()
-		http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
-		s.renderSignup(w, http.StatusOK, signupViewFromParams(client, p, csrf, msg, email, hasAuthorize))
-		return
 	}
 
 	sess, raw, err := createuser.IssueSession(r.Context(), s.store, user, s.now(), createuser.SessionTTL)
 	if err != nil {
 		s.logf("oauth signup session: %v", err)
+		createuser.RollbackParent(r.Context(), s.store, user)
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "session create failed")
 		return
 	}

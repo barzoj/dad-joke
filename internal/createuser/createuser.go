@@ -101,6 +101,16 @@ func CreateParent(ctx context.Context, s store.Store, email, pass, tenantName st
 	return user, nil
 }
 
+// RollbackParent deletes user then tenant after a failed post-create step
+// (e.g. session issue) so the email can be registered again.
+func RollbackParent(ctx context.Context, s store.Store, user *store.User) {
+	if s == nil || user == nil {
+		return
+	}
+	_ = s.Users().Delete(ctx, user.TenantID, user.ID)
+	_ = s.Tenants().Delete(ctx, user.TenantID)
+}
+
 // IssueSession creates a revocable dj_ses_… session for user.
 func IssueSession(ctx context.Context, s store.Store, user *store.User, now time.Time, ttl time.Duration) (*store.Session, string, error) {
 	if s == nil || user == nil {

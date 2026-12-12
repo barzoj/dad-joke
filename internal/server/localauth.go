@@ -71,12 +71,15 @@ func (c *ControlAPI) Register(ctx context.Context, req controlapi.RegisterReques
 
 	sess, raw, err := c.issueSession(ctx, user)
 	if err != nil {
+		createuser.RollbackParent(ctx, c.Store, user)
 		return controlapi.Register500JSONResponse{
 			Code: "internal_error", Message: "session create failed", RequestId: reqID,
 		}, nil
 	}
 	body, err := toAuthSession(user, raw, sess.ExpiresAt)
 	if err != nil {
+		_ = c.Store.Sessions().Revoke(ctx, sess.ID, c.now())
+		createuser.RollbackParent(ctx, c.Store, user)
 		return controlapi.Register500JSONResponse{
 			Code: "internal_error", Message: "session encode failed", RequestId: reqID,
 		}, nil

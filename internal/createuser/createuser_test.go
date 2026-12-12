@@ -62,3 +62,23 @@ func TestCreateUserValidation(t *testing.T) {
 		t.Fatal("expected password error")
 	}
 }
+
+func TestRollbackParentClearsEmail(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	email := "rb-" + uuid.NewString()[:8] + "@example.com"
+	user, err := createuser.CreateParent(context.Background(), st, email, "password123", "", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	createuser.RollbackParent(context.Background(), st, user)
+	if _, err := st.Users().GetByEmail(context.Background(), email); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("user still present: %v", err)
+	}
+	if _, err := st.Tenants().GetByID(context.Background(), user.TenantID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("tenant still present: %v", err)
+	}
+	if _, err := createuser.CreateParent(context.Background(), st, email, "password123", "", time.Time{}); err != nil {
+		t.Fatalf("re-register after rollback: %v", err)
+	}
+}

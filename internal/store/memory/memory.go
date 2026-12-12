@@ -228,6 +228,18 @@ func (u userStore) GetByEmail(_ context.Context, email string) (*store.User, err
 	return &cp, nil
 }
 
+func (u userStore) Delete(_ context.Context, tenantID, id string) error {
+	u.s.mu.Lock()
+	defer u.s.mu.Unlock()
+	user, ok := u.s.users[id]
+	if !ok || user.TenantID != tenantID {
+		return store.ErrNotFound
+	}
+	delete(u.s.users, id)
+	delete(u.s.byEmail, user.Email)
+	return nil
+}
+
 func (u userStore) CreateIdentity(_ context.Context, id *store.UserIdentity) error {
 	if id == nil || id.UserID == "" || id.Provider == "" || id.Subject == "" {
 		return store.ErrInvalid

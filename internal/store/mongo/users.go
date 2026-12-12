@@ -63,6 +63,20 @@ func (u userStore) GetByEmail(ctx context.Context, email string) (*store.User, e
 	return userFromDoc(d), nil
 }
 
+func (u userStore) Delete(ctx context.Context, tenantID, id string) error {
+	res, err := u.s.coll(collUsers).DeleteOne(ctx, bson.D{
+		{Key: "_id", Value: id},
+		{Key: "tenant_id", Value: tenantID},
+	})
+	if err != nil {
+		return err
+	}
+	if res.DeletedCount == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
 func (u userStore) CreateIdentity(ctx context.Context, id *store.UserIdentity) error {
 	if id == nil || id.UserID == "" || id.Provider == "" || id.Subject == "" {
 		return store.ErrInvalid
