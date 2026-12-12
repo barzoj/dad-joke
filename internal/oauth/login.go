@@ -50,7 +50,7 @@ func loginViewFromParams(client *store.OAuthClient, p authorizeParams, csrf, err
 		v.SignupURL = "/oauth/signup?" + authorizeQuery(p).Encode()
 	}
 	if allowPasswordReset {
-		v.ForgotURL = "/oauth/forgot-password"
+		v.ForgotURL = "/oauth/forgot-password?" + authorizeQuery(p).Encode()
 	}
 	return v
 }

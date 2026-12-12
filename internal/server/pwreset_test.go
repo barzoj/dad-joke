@@ -56,17 +56,24 @@ func startPWResetServer(t *testing.T, st store.Store, m mailer.Mailer, cfg serve
 
 func extractResetToken(t *testing.T, body string) string {
 	t.Helper()
-	const marker = "/oauth/reset-password?token="
-	i := strings.Index(body, marker)
+	i := strings.Index(body, "http")
 	if i < 0 {
 		t.Fatalf("reset link missing in body: %q", body)
 	}
-	rest := body[i+len(marker):]
+	rest := body[i:]
 	end := strings.IndexAny(rest, " \r\n\t\"'")
-	if end < 0 {
-		return rest
+	if end >= 0 {
+		rest = rest[:end]
 	}
-	return rest[:end]
+	u, err := url.Parse(rest)
+	if err != nil {
+		t.Fatalf("parse reset link %q: %v", rest, err)
+	}
+	tok := u.Query().Get("token")
+	if tok == "" {
+		t.Fatalf("missing token in %q", rest)
+	}
+	return tok
 }
 
 func TestPasswordReset_HappyPathJSON(t *testing.T) {
@@ -560,19 +567,28 @@ func TestPasswordReset_HTMLForgotAndResetCSRF(t *testing.T) {
 	}
 	lb, _ := io.ReadAll(loginResp.Body)
 	_ = loginResp.Body.Close()
-	if !strings.Contains(string(lb), "Forgot password?") || !strings.Contains(string(lb), "/oauth/forgot-password") {
-		t.Fatalf("expected forgot link on login: %s", lb)
+	loginHTML := string(lb)
+	if !strings.Contains(loginHTML, "Forgot password?") || !strings.Contains(loginHTML, "/oauth/forgot-password?") {
+		t.Fatalf("expected OAuth-preserving forgot link on login: %s", loginHTML)
+	}
+	if strings.Contains(loginHTML, `href="/oauth/forgot-password"`) {
+		t.Fatalf("forgot must not be bare: %s", loginHTML)
 	}
 
 	jar, _ := cookiejar.New(nil)
 	c := &http.Client{Jar: jar}
+	// Standalone forgot (no pending authorize): no bare /oauth/authorize link.
 	g1, err := c.Get(base + "/oauth/forgot-password")
 	if err != nil {
 		t.Fatal(err)
 	}
 	b1, _ := io.ReadAll(g1.Body)
 	_ = g1.Body.Close()
-	csrf := formValueHTML(string(b1), "csrf")
+	forgotHTML := string(b1)
+	if strings.Contains(forgotHTML, `href="/oauth/authorize"`) {
+		t.Fatalf("standalone forgot bare authorize: %s", forgotHTML)
+	}
+	csrf := formValueHTML(forgotHTML, "csrf")
 	if csrf == "" {
 		t.Fatal("missing csrf")
 	}
@@ -626,8 +642,18 @@ func TestPasswordReset_HTMLForgotAndResetCSRF(t *testing.T) {
 	}
 	r2b, _ := io.ReadAll(r2.Body)
 	_ = r2.Body.Close()
-	if r2.StatusCode != 200 || !strings.Contains(string(r2b), "Password updated") {
-		t.Fatalf("reset post status=%d body=%s", r2.StatusCode, r2b)
+	success := string(r2b)
+	if r2.StatusCode != 200 || !strings.Contains(success, "Password updated") {
+		t.Fatalf("reset post status=%d body=%s", r2.StatusCode, success)
+	}
+	if strings.Contains(strings.ToLower(success), `http-equiv="refresh"`) ||
+		strings.Contains(success, `href="/oauth/authorize"`) ||
+		strings.Contains(success, "/oauth/authorize") {
+		t.Fatalf("standalone success must not refresh/link authorize: %s", success)
+	}
+	if !strings.Contains(strings.ToLower(success), "return to your app") &&
+		!strings.Contains(strings.ToLower(success), "return to your client") {
+		t.Fatalf("standalone success landing copy: %s", success)
 	}
 
 	user, err := st.Users().GetByEmail(context.Background(), email)

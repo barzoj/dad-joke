@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -88,15 +89,30 @@ func (s *Service) mintToken() (raw, hash string, err error) {
 }
 
 // ResetURL builds the HTML set-password URL for rawToken.
-func (s *Service) ResetURL(rawToken string) string {
+// Optional extra query values (already validated by the caller, e.g. pending
+// OAuth authorize params) are appended; "token" in extra is ignored.
+func (s *Service) ResetURL(rawToken string, extra ...url.Values) string {
 	base := strings.TrimRight(strings.TrimSpace(s.PublicBaseURL), "/")
-	return base + "/oauth/reset-password?token=" + rawToken
+	q := url.Values{}
+	q.Set("token", rawToken)
+	if len(extra) > 0 {
+		for k, vs := range extra[0] {
+			if k == "token" {
+				continue
+			}
+			for _, v := range vs {
+				q.Add(k, v)
+			}
+		}
+	}
+	return base + "/oauth/reset-password?" + q.Encode()
 }
 
 // Request starts a reset for email. Response must not reveal whether email exists
 // or whether delivery/store succeeded after a valid email shape.
 // When the email is registered, a single-use token is emailed.
-func (s *Service) Request(ctx context.Context, email string) error {
+// Optional extraQuery (validated authorize params) is threaded into the reset link.
+func (s *Service) Request(ctx context.Context, email string, extraQuery ...url.Values) error {
 	if !s.Enabled() {
 		return ErrDisabled
 	}
@@ -135,7 +151,11 @@ func (s *Service) Request(ctx context.Context, email string) error {
 		return nil
 	}
 
-	link := s.ResetURL(raw)
+	var extra url.Values
+	if len(extraQuery) > 0 {
+		extra = extraQuery[0]
+	}
+	link := s.ResetURL(raw, extra)
 	subject := "Dad Joke password reset"
 	body := "Use this link to set a new password. It expires soon and can be used once.\r\n\r\n" +
 		link + "\r\n\r\nIf you did not request this, you can ignore this email.\r\n"
