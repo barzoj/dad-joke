@@ -233,8 +233,9 @@ Enrollment **must** use an agent token (`dj_agt_…`) from `POST /v1/agent-token
 **Install / enroll fail closed on the wrong credential:**
 
 1. `install --token` requires the `dj_agt_…` prefix. A PAT (`dj_pat_…`), session token, or any other non-agent value exits non-zero with a clear error and does **not** install or start the service.
-2. When `--backend-url` is set, install verifies the token with AgentAPI (`POST /v1/heartbeat`) before the service is left running. An unknown or revoked `dj_agt_…` token (HTTP **401**) fails enroll loudly, rolls back the install, and leaves no silently running service.
+2. When `--backend-url` is set, install verifies the token with AgentAPI (`POST /v1/heartbeat`) before the service is left running. An unknown or revoked `dj_agt_…` token (HTTP **401**, message includes `agent token rejected by server`) fails enroll loudly, rolls back the install, and leaves no silently running service. Unreachable backends, timeouts, and other non-401 failures also fail closed with `enroll: heartbeat failed…` (do not treat that as a bad-token diagnosis).
 3. Create a real `dj_agt_…` from `POST /v1/agent-tokens` (or MCP `manage_agent_tokens` with `action=create`) before enrolling.
+4. Reinstall / upgrade **without** `--token` preserves the on-disk token. A legacy PAT left from an older agent therefore keeps the old silent-401 heartbeat loop until you re-run `install --token dj_agt_…` (and `--backend-url` if needed) to repair enrollment. A failed rotation to a bad `dj_agt_…` restores the previous config and restarts the service.
 
 ---
 

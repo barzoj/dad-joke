@@ -100,8 +100,9 @@ Windows enrollment **must** use an agent token (`dj_agt_…`) from `manage_agent
 **Install / enroll fail closed on the wrong credential:**
 
 1. `install --token` requires the `dj_agt_…` prefix. A PAT, session/OAuth token, or any other non-agent value exits non-zero with a clear error and does **not** install or start the service.
-2. Install verifies the token with the server (`POST /v1/heartbeat`) before the service is left running. An unknown or revoked `dj_agt_…` token (HTTP **401**) fails enroll loudly, rolls back the install, and leaves no silently running service.
+2. Install verifies the token with the server (`POST /v1/heartbeat`) before the service is left running. An unknown or revoked `dj_agt_…` token (HTTP **401**, `agent token rejected by server`) fails enroll loudly, rolls back the install, and leaves no silently running service. Unreachable backends / timeouts / other non-401 errors also fail closed (`enroll: heartbeat failed…`) — that is not the same as a bad token.
 3. Create a real `dj_agt_…` with `manage_agent_tokens` (`action=create`) before enrolling. Same behaviour: [self-host quickstart §4](SELF_HOST_QUICKSTART.md#4-agent-token-warning-dj_agt_).
+4. Reinstall without `--token` keeps the on-disk token. If an older install left a PAT, re-run install with a live `dj_agt_…` to repair. A failed token rotation restores the previous config and keeps the service Running.
 
 ---
 
@@ -134,7 +135,7 @@ Ask your assistant to list machines, or call MCP **`list_machines`**.
 
 Within a few minutes of a successful heartbeat (status `online` when last seen within about three minutes), the PC should appear in the `machines` list.
 
-If the list stays empty: confirm `Get-Service DadJoke` is Running, the `--backend-url` is the HTTPS hosted origin, and install completed with a live `dj_agt_…` (a PAT or revoked agent token fails at install/enroll — see above).
+If the list stays empty: confirm `Get-Service DadJoke` is Running, the `--backend-url` is the HTTPS hosted origin, and install completed with a live `dj_agt_…` (a PAT or revoked agent token fails at install/enroll; offline/network enroll failures also abort — see above). If you upgraded without `--token` and still see offline, re-install with a fresh `dj_agt_…`.
 
 ---
 

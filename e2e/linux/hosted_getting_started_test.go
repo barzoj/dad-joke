@@ -154,7 +154,8 @@ func TestE2E_HostedGettingStarted_SignupOAuthAgentTokenListMachines(t *testing.T
 		t.Fatalf("created name=%q want living-room-pc full=%#v", name, created)
 	}
 
-	// Same failure mode as docs: non-dj_agt_ must not work on AgentAPI heartbeat.
+	// Server still rejects wrong-kind credentials on AgentAPI. Windows install
+	// fail-closed for PAT / enroll-401 is covered by e2e/enroll_token_test.go.
 	assertPATRejectedOnHeartbeat(t, base, tokens.AccessToken)
 
 	machineID := uuid.NewString()

@@ -1,4 +1,6 @@
-package enroll
+// Package agenthttp provides the shared Zero-Trust HTTP client used by
+// AgentAPI callers (heartbeat loop and install-time enroll).
+package agenthttp
 
 import (
 	"context"
@@ -19,12 +21,13 @@ const (
 	maxHTTPRedirects   = 10
 )
 
-// newHTTPClient mirrors the Zero-Trust AgentAPI client used by heartbeats:
-// system CA, TLS 1.2+, redirects that never leak Authorization cross-origin.
-func newHTTPClient() *http.Client {
+// NewClient returns a Zero-Trust HTTP client for AgentAPI: system CA
+// verification, TLS 1.2+, and redirects that never leak Authorization to a
+// different host.
+func NewClient() *http.Client {
 	return &http.Client{
 		Timeout:       defaultHTTPTimeout,
-		CheckRedirect: checkRedirect,
+		CheckRedirect: CheckRedirect,
 		Transport: &http.Transport{
 			Proxy: http.ProxyFromEnvironment,
 			DialContext: (&net.Dialer{
@@ -43,7 +46,10 @@ func newHTTPClient() *http.Client {
 	}
 }
 
-func checkRedirect(req *http.Request, via []*http.Request) error {
+// CheckRedirect re-validates every redirect target and strips Authorization
+// when the host or scheme changes so Bearer credentials never follow a
+// cross-origin hop (including http→https on the same host).
+func CheckRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= maxHTTPRedirects {
 		return fmt.Errorf("stopped after %d redirects", maxHTTPRedirects)
 	}
@@ -69,7 +75,8 @@ func sameOrigin(a, b *url.URL) bool {
 		strings.EqualFold(strings.TrimSpace(a.Host), strings.TrimSpace(b.Host))
 }
 
-func bearerEditor(token string) agentapi.RequestEditorFn {
+// BearerEditor attaches Authorization: Bearer <token> without logging the secret.
+func BearerEditor(token string) agentapi.RequestEditorFn {
 	return func(_ context.Context, req *http.Request) error {
 		if token == "" {
 			return fmt.Errorf("agent token is empty")

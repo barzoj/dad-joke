@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/barzoj/dad-joke/gen/go/agentapi"
+	"github.com/barzoj/dad-joke/internal/agenthttp"
 	"github.com/barzoj/dad-joke/internal/buildinfo"
 	"github.com/barzoj/dad-joke/internal/config"
 	"github.com/barzoj/dad-joke/internal/tzmap"
@@ -26,7 +27,8 @@ import (
 // appliedPolicyVersion is reported on the heartbeat so a reinstall/token
 // rotation does not wipe the server's stored applied version (heartbeat upsert
 // replaces that field). Pass the local policy manifest's applied_version, or 0
-// on first enroll.
+// on first enroll / when the manifest is missing, corrupt, or negative (same
+// as a running agent with no readable manifest).
 func Verify(ctx context.Context, cfg config.Config, appliedPolicyVersion int32) error {
 	backend := strings.TrimSpace(cfg.BackendURL)
 	if backend == "" {
@@ -42,8 +44,7 @@ func Verify(ctx context.Context, cfg config.Config, appliedPolicyVersion int32) 
 		return fmt.Errorf("enroll: %w", err)
 	}
 
-	httpClient := newHTTPClient()
-	client, err := agentapi.NewClientWithResponses(backend, agentapi.WithHTTPClient(httpClient))
+	client, err := agentapi.NewClientWithResponses(backend, agentapi.WithHTTPClient(agenthttp.NewClient()))
 	if err != nil {
 		return fmt.Errorf("enroll: create client: %w", err)
 	}
@@ -66,7 +67,7 @@ func Verify(ctx context.Context, cfg config.Config, appliedPolicyVersion int32) 
 		TimeZone:             zone,
 		UtcOffsetMinutes:     &offset,
 	}
-	resp, err := client.PostHeartbeatWithResponse(ctx, body, bearerEditor(cfg.Token))
+	resp, err := client.PostHeartbeatWithResponse(ctx, body, agenthttp.BearerEditor(cfg.Token))
 	if err != nil {
 		return fmt.Errorf("enroll: heartbeat failed: %w", err)
 	}

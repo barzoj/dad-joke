@@ -188,9 +188,10 @@ func (s *Service) ensureConfig(opts InstallOptions) (out InstallOutcome, cfg con
 }
 
 // localAppliedPolicyVersion reads applied_version from the on-disk policy
-// manifest (ProgramData\DadJoke\policy\state.json). Missing/unreadable → 0 so
-// enroll heartbeats do not invent a version, and reinstalls preserve the
-// server's applied version when the manifest is still present.
+// manifest (ProgramData\DadJoke\policy\state.json). Missing, corrupt, or
+// negative → 0 (same as a running agent with no readable manifest). When the
+// file is present, reinstall/token-rotation enroll reports that version so the
+// server's applied_policy_version is not wiped by a probe heartbeat.
 func (s *Service) localAppliedPolicyVersion() int32 {
 	path := filepath.Join(s.paths.DataDir, "policy", "state.json")
 	raw, err := s.host.ReadFile(path)

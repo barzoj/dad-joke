@@ -618,6 +618,76 @@ func TestInstallEnrollPassesLocalAppliedVersion(t *testing.T) {
 	}
 }
 
+func TestLocalAppliedPolicyVersionMissingCorruptNegative(t *testing.T) {
+	t.Parallel()
+	paths := testPaths(t)
+	h := newMockHost()
+	s := NewService(Options{Host: h, Paths: paths})
+
+	if got := s.localAppliedPolicyVersion(); got != 0 {
+		t.Fatalf("missing manifest = %d, want 0", got)
+	}
+
+	h.dirs[filepath.Join(paths.DataDir, "policy")] = true
+	h.files[filepath.Join(paths.DataDir, "policy", "state.json")] = []byte(`{not-json`)
+	if got := s.localAppliedPolicyVersion(); got != 0 {
+		t.Fatalf("corrupt manifest = %d, want 0", got)
+	}
+
+	h.files[filepath.Join(paths.DataDir, "policy", "state.json")] = []byte(`{"schema":1,"applied_version":-3,"machine":[],"users":{}}`)
+	if got := s.localAppliedPolicyVersion(); got != 0 {
+		t.Fatalf("negative applied_version = %d, want 0", got)
+	}
+}
+
+func TestInstallEnrollFailureOnReinstallRestoresRunningService(t *testing.T) {
+	t.Parallel()
+	paths := testPaths(t)
+	h := newMockHost()
+	h.exePath = filepath.Join(t.TempDir(), "source-v2.exe")
+	h.files[h.exePath] = []byte("binary-v2")
+	h.files[paths.BinaryPath] = []byte("binary-v1")
+	goodToken := "dj_agt_" + strings.Repeat("aa", 32)
+	prevCfg := []byte(fmt.Sprintf(
+		`{"schema_version":1,"release_api_url":"http://x","poll_interval_seconds":60,"machine_id":"550e8400-e29b-41d4-a716-446655440000","token":%q,"backend_url":"http://127.0.0.1:9","heartbeat_interval_seconds":60,"sample_interval_seconds":60}`,
+		goodToken,
+	))
+	h.files[paths.ConfigPath] = append([]byte(nil), prevCfg...)
+	h.dirs[paths.InstallDir] = true
+	h.dirs[paths.DataDir] = true
+	h.services[ServiceName] = true
+	h.serviceState[ServiceName] = StateRunning
+	h.firewallRules[FirewallRuleName] = true
+
+	s := NewService(Options{
+		Host: h, Paths: paths, RequireElevated: true,
+		StartTimeout: time.Second, StopTimeout: time.Second,
+		Enroll: func(context.Context, config.Config, int32) error {
+			return errors.New("enroll: agent token rejected by server (HTTP 401)")
+		},
+	})
+	badToken := "dj_agt_" + strings.Repeat("bb", 32)
+	_, err := s.Install(context.Background(), InstallOptions{
+		TokenSet: true, Token: badToken,
+		BackendURLSet: true, BackendURL: "http://127.0.0.1:9",
+	})
+	if err == nil || !strings.Contains(err.Error(), "rejected by server") {
+		t.Fatalf("Install = %v, want enroll rejection", err)
+	}
+	if got := string(h.files[paths.ConfigPath]); got != string(prevCfg) {
+		t.Fatalf("config not restored byte-for-byte:\ngot  %s\nwant %s", got, prevCfg)
+	}
+	if string(h.files[paths.BinaryPath]) != "binary-v1" {
+		t.Fatalf("binary not restored: %q", h.files[paths.BinaryPath])
+	}
+	if h.serviceState[ServiceName] != StateRunning {
+		t.Fatalf("service state = %q, want Running after enroll rollback", h.serviceState[ServiceName])
+	}
+	if !h.services[ServiceName] {
+		t.Fatal("service deleted on reinstall enroll failure")
+	}
+}
+
 func TestInstallBackfillsMissingIdentity(t *testing.T) {
 	t.Parallel()
 	paths := testPaths(t)
