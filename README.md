@@ -7,7 +7,7 @@ Dad Joke is open-source parental control for **Windows Home** (Pro/Enterprise co
 | | |
 | --- | --- |
 | **Self-host** | Deploy the open-source server and agent. Start at the [self-host quickstart](docs/SELF_HOST_QUICKSTART.md) (zero → MCP). |
-| **Hosted** | Connect in minutes at [https://dj.barzoj.co](https://dj.barzoj.co). |
+| **Hosted** | Connect in minutes at [https://dj.barzoj.co](https://dj.barzoj.co). Parent walkthrough: [hosted getting started](docs/HOSTED_GETTING_STARTED.md). |
 
 ## Table of contents
 
@@ -15,6 +15,7 @@ Dad Joke is open-source parental control for **Windows Home** (Pro/Enterprise co
 - [Architecture at a glance](#architecture-at-a-glance)
 - [Quick start](#quick-start)
 - [Self-host quickstart](docs/SELF_HOST_QUICKSTART.md)
+- [Hosted getting started](docs/HOSTED_GETTING_STARTED.md)
 - [Install the server (self-host)](#install-the-server-self-host)
 - [Connect an MCP client](#connect-an-mcp-client)
 - [Install the Windows agent](#install-the-windows-agent)
