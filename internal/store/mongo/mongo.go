@@ -22,6 +22,9 @@ const (
 	collUsers             = "users"
 	collUserIdentities    = "user_identities"
 	collSessions          = "sessions"
+	collOAuthClients   = "oauth_clients"    // #nosec G101 -- collection name, not a credential
+	collOAuthAuthCodes = "oauth_auth_codes" // #nosec G101 -- collection name, not a credential
+	collOAuthTokens    = "oauth_tokens"     // #nosec G101 -- collection name, not a credential
 	collTokens            = "tokens"
 	collMachines          = "machines"
 	collPolicies          = "policies"
@@ -120,6 +123,9 @@ func (s *Store) Close(ctx context.Context) error {
 func (s *Store) Tenants() store.TenantStore                     { return tenantStore{s} }
 func (s *Store) Users() store.UserStore                         { return userStore{s} }
 func (s *Store) Sessions() store.SessionStore                   { return sessionStore{s} }
+func (s *Store) OAuthClients() store.OAuthClientStore           { return oauthClientStore{s} }
+func (s *Store) OAuthAuthCodes() store.OAuthAuthCodeStore       { return oauthAuthCodeStore{s} }
+func (s *Store) OAuthTokens() store.OAuthTokenStore             { return oauthTokenStore{s} }
 func (s *Store) Tokens() store.TokenStore                       { return tokenStore{s} }
 func (s *Store) Machines() store.MachineStore                   { return machineStore{s} }
 func (s *Store) Policies() store.PolicyStore                    { return policyStore{s} }

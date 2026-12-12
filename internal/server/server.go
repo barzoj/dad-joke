@@ -15,6 +15,7 @@ import (
 	"github.com/barzoj/dad-joke/gen/go/controlapi"
 	"github.com/barzoj/dad-joke/internal/audit"
 	djmcp "github.com/barzoj/dad-joke/internal/mcp"
+	"github.com/barzoj/dad-joke/internal/oauth"
 	"github.com/barzoj/dad-joke/internal/ratelimit"
 	"github.com/barzoj/dad-joke/internal/store"
 )
@@ -31,6 +32,7 @@ const (
 	defaultAuthFailMax  = 30
 	defaultMutationMax  = 120
 	defaultLoginFailMax = 10
+	defaultDCRMax       = 10
 	defaultLimitWindow  = time.Minute
 )
 
@@ -44,6 +46,7 @@ type Config struct {
 	AuthFailureLimiter  *ratelimit.Limiter
 	MutationLimiter     *ratelimit.Limiter
 	LoginFailureLimiter *ratelimit.Limiter
+	DCRLimiter          *ratelimit.Limiter
 	Clock               func() time.Time
 
 	// AllowSignup controls POST /v1/auth/register (default true when unset via pointer).
@@ -55,6 +58,11 @@ type Config struct {
 	// FactsRetentionDays bounds how old a fact ts may be (1..365; 0 → default 30).
 	// Must match the Mongo facts TTL configured at store open.
 	FactsRetentionDays int
+
+	// PublicBaseURL is the absolute public origin (scheme://host[:port]) used as
+	// the OAuth issuer and to derive the MCP resource URI. Empty disables OAuth.
+	// A non-empty path is rejected at startup.
+	PublicBaseURL string
 }
 
 // Server is a hardened HTTP listener.
@@ -107,6 +115,14 @@ func New(cfg Config) (*Server, error) {
 			Clock:   clock,
 		})
 	}
+	dcrLimit := cfg.DCRLimiter
+	if dcrLimit == nil {
+		dcrLimit = ratelimit.New(ratelimit.Config{
+			Window:  defaultLimitWindow,
+			MaxHits: defaultDCRMax,
+			Clock:   clock,
+		})
+	}
 
 	allowSignup := true
 	if cfg.AllowSignup != nil {
@@ -152,6 +168,20 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{cfg: cfg, logger: logger}
 	root.HandleFunc("GET /healthz", s.handleHealthz)
 
+	oauthSrv, err := oauth.New(oauth.Config{
+		Store:         cfg.Store,
+		PublicBaseURL: cfg.PublicBaseURL,
+		CookieSecure:  cookieSecure,
+		Clock:         clock,
+		LoginFailures: loginFail,
+		Registrations: dcrLimit,
+		Log:           logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("server: oauth: %w", err)
+	}
+	oauthSrv.Mount(root)
+
 	controlHandler := controlapi.HandlerWithOptions(
 		controlapi.NewStrictHandlerWithOptions(control, nil, controlapi.StrictHTTPServerOptions{
 			RequestErrorHandlerFunc:  writeRequestBindError,
@@ -195,7 +225,19 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("server: mcp control client: %w", err)
 	}
-	mcpSrv, err := djmcp.New(djmcp.Config{Client: mcpClient, Log: logger})
+	mcpCfg := djmcp.Config{
+		Client:              mcpClient,
+		Log:                 logger,
+		ResourceMetadataURL: oauthSrv.ResourceMetadataURL(),
+		ExpectedResource:    oauthSrv.MCPResource(),
+	}
+	if oauthSrv.Enabled() {
+		mcpResource := oauthSrv.MCPResource()
+		mcpCfg.OAuthAccessCheck = func(ctx context.Context, rawToken string) error {
+			return checkOAuthAccessAudience(ctx, cfg.Store, rawToken, mcpResource, clock)
+		}
+	}
+	mcpSrv, err := djmcp.New(mcpCfg)
 	if err != nil {
 		return nil, fmt.Errorf("server: mcp: %w", err)
 	}

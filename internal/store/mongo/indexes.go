@@ -60,6 +60,41 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 			},
 		},
 		{
+			coll: collOAuthAuthCodes,
+			models: []mongo.IndexModel{
+				{
+					Keys:    bson.D{{Key: "hash", Value: 1}},
+					Options: options.Index().SetUnique(true).SetName("uniq_oauth_auth_code_hash"),
+				},
+				{
+					Keys:    bson.D{{Key: "expires_at", Value: 1}},
+					Options: options.Index().SetExpireAfterSeconds(0).SetName("ttl_oauth_auth_codes"),
+				},
+			},
+		},
+		{
+			coll: collOAuthTokens,
+			models: []mongo.IndexModel{
+				{
+					Keys: bson.D{
+						{Key: "kind", Value: 1},
+						{Key: "hash", Value: 1},
+					},
+					Options: options.Index().SetUnique(true).SetName("uniq_oauth_token_kind_hash"),
+				},
+				{
+					Keys:    bson.D{{Key: "refresh_token_id", Value: 1}},
+					Options: options.Index().SetName("idx_oauth_token_refresh_id"),
+				},
+				{
+					Keys:    bson.D{{Key: "parent_refresh_id", Value: 1}},
+					Options: options.Index().SetName("idx_oauth_token_parent_refresh_id"),
+				},
+				// TTL index is created/reconciled separately (CreateMany cannot
+				// change expireAfterSeconds on an existing index).
+			},
+		},
+		{
 			coll: collTokens,
 			models: []mongo.IndexModel{
 				{
@@ -230,6 +265,66 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 	}
 	if err := s.ensureFactsTTL(ctx, store.FactTTLSecondsFor(s.FactsRetentionDays())); err != nil {
 		return err
+	}
+	if err := s.ensureOAuthTokensTTL(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+const oauthTokensTTLIndexName = "ttl_oauth_tok_expires_at" // #nosec G101 -- index name, not a credential
+
+// ensureOAuthTokensTTL creates a TTL index on expires_at (expireAfterSeconds=0)
+// or reconciles it via collMod when an existing index differs.
+func (s *Store) ensureOAuthTokensTTL(ctx context.Context) error {
+	const expireSecs int32 = 0
+	cur, err := s.coll(collOAuthTokens).Indexes().List(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeCursor(ctx, cur)
+
+	found := false
+	var currentExpire int32
+	for cur.Next(ctx) {
+		var idx bson.M
+		if err := cur.Decode(&idx); err != nil {
+			return err
+		}
+		name, _ := idx["name"].(string)
+		if name != oauthTokensTTLIndexName {
+			continue
+		}
+		found = true
+		currentExpire = expireAfterSecondsFromBSON(idx["expireAfterSeconds"])
+	}
+	if err := cur.Err(); err != nil {
+		return err
+	}
+	if !found {
+		_, err := s.coll(collOAuthTokens).Indexes().CreateOne(ctx, mongo.IndexModel{
+			Keys: bson.D{{Key: "expires_at", Value: 1}},
+			Options: options.Index().
+				SetExpireAfterSeconds(expireSecs).
+				SetName(oauthTokensTTLIndexName),
+		})
+		if err != nil {
+			return fmt.Errorf("mongo: create oauth_tokens TTL: %w", err)
+		}
+		return nil
+	}
+	if currentExpire == expireSecs {
+		return nil
+	}
+	cmd := bson.D{
+		{Key: "collMod", Value: collOAuthTokens},
+		{Key: "index", Value: bson.D{
+			{Key: "name", Value: oauthTokensTTLIndexName},
+			{Key: "expireAfterSeconds", Value: expireSecs},
+		}},
+	}
+	if err := s.db.RunCommand(ctx, cmd).Err(); err != nil {
+		return fmt.Errorf("mongo: collMod oauth_tokens TTL: %w", err)
 	}
 	return nil
 }

@@ -41,6 +41,60 @@ type UserIdentity struct {
 	CreatedAt time.Time
 }
 
+// OAuth token kinds (opaque access / refresh credentials).
+const (
+	OAuthTokenKindAccess  = "access"
+	OAuthTokenKindRefresh = "refresh"
+)
+
+// OAuthClient is a registered OAuth public (or confidential) client.
+type OAuthClient struct {
+	ID                      string
+	ClientSecretHash        string // empty when TokenEndpointAuthMethod is "none"
+	Name                    string
+	RedirectURIs            []string
+	GrantTypes              []string
+	ResponseTypes           []string
+	TokenEndpointAuthMethod string // "none" | "client_secret_post" | "client_secret_basic"
+	CreatedAt               time.Time
+}
+
+// OAuthAuthCode is a single-use authorization code (hashed at rest).
+type OAuthAuthCode struct {
+	ID                  string
+	Hash                string
+	ClientID            string
+	UserID              string
+	TenantID            string
+	RedirectURI         string
+	CodeChallenge       string
+	CodeChallengeMethod string // S256
+	Resource            string // RFC 8707 resource indicator
+	Scope               string
+	ExpiresAt        time.Time
+	UsedAt           *time.Time
+	IssuedRefreshID  string // set after successful code→token exchange (for replay revoke)
+	CreatedAt        time.Time
+}
+
+// OAuthToken is an opaque access or refresh token (hashed at rest).
+type OAuthToken struct {
+	ID              string
+	Kind            string // access | refresh
+	Hash            string
+	Prefix          string
+	ClientID        string
+	UserID          string
+	TenantID        string
+	Resource        string
+	Scope           string
+	RefreshTokenID  string // access → owning refresh id; refresh → empty
+	ParentRefreshID string // refresh rotation chain
+	ExpiresAt       time.Time
+	RevokedAt       *time.Time
+	CreatedAt       time.Time
+}
+
 // TokenKind distinguishes agent credentials from control-plane PATs.
 type TokenKind string
 

@@ -8,11 +8,11 @@ import (
 )
 
 // tokenPattern matches raw Dad Joke credentials that must never appear in logs
-// or error responses (PAT, agent token, or user session).
-var tokenPattern = regexp.MustCompile(`dj_(?:pat|agt|ses)_[A-Za-z0-9]+`)
+// or error responses (PAT, agent, session, or OAuth access/refresh).
+var tokenPattern = regexp.MustCompile(`dj_(?:pat|agt|ses|oat|ort)_[A-Za-z0-9]+`)
 
-// RedactSecrets replaces raw dj_pat_ / dj_agt_ / dj_ses_ credentials and any
-// explicitly known secrets with the standard redaction marker.
+// RedactSecrets replaces raw dj_pat_ / dj_agt_ / dj_ses_ / dj_oat_ / dj_ort_
+// credentials and any explicitly known secrets with the standard redaction marker.
 func RedactSecrets(s string, known ...string) string {
 	if s == "" {
 		return s

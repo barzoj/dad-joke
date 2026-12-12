@@ -123,6 +123,7 @@ func runServe(args []string) int {
 
 	allowSignup := envBool("ALLOW_SIGNUP", true)
 	cookieSecure := envBool("COOKIE_SECURE", true)
+	publicBaseURL := strings.TrimSpace(os.Getenv("DAD_JOKE_PUBLIC_BASE_URL"))
 	srv, err := server.New(server.Config{
 		Addr:               *addr,
 		Store:              st,
@@ -130,6 +131,7 @@ func runServe(args []string) int {
 		AllowSignup:        &allowSignup,
 		CookieSecure:       &cookieSecure,
 		FactsRetentionDays: mongoCfg.FactsRetentionDays,
+		PublicBaseURL:      publicBaseURL,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "server: %v\n", err)
