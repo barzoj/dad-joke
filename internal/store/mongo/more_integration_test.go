@@ -356,4 +356,28 @@ func TestIntegration_PasswordResetAndRevokeAll(t *testing.T) {
 	if err != nil || sesFresh2.RevokedAt == nil {
 		t.Fatalf("atomic session revoke: %v %+v", err, sesFresh2)
 	}
+
+	// ReplaceUnused: prior unused token is invalidated; new token is live.
+	prior := &store.PasswordResetToken{
+		UserID: user.ID, TenantID: ten.ID, TokenHash: "th-prior-" + uuid.NewString(),
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now,
+	}
+	if err := st.PasswordResets().Create(ctx, prior); err != nil {
+		t.Fatal(err)
+	}
+	newer := &store.PasswordResetToken{
+		UserID: user.ID, TenantID: ten.ID, TokenHash: "th-newer-" + uuid.NewString(),
+		ExpiresAt: now.Add(2 * time.Hour), CreatedAt: now.Add(time.Second),
+	}
+	if err := st.PasswordResets().ReplaceUnused(ctx, newer); err != nil {
+		t.Fatal(err)
+	}
+	priorGot, err := st.PasswordResets().GetByHash(ctx, prior.TokenHash)
+	if err != nil || priorGot.UsedAt == nil {
+		t.Fatalf("ReplaceUnused should invalidate prior: %v %+v", err, priorGot)
+	}
+	newerGot, err := st.PasswordResets().GetByHash(ctx, newer.TokenHash)
+	if err != nil || newerGot.UsedAt != nil || newerGot.ID != newer.ID {
+		t.Fatalf("ReplaceUnused should keep new token: %v %+v", err, newerGot)
+	}
 }

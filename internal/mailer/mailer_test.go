@@ -71,6 +71,13 @@ func TestLogAndRecordingMailer(t *testing.T) {
 	if !ok || msg.To != "a@b.c" || msg.Subject != "S" || msg.Body != "B" {
 		t.Fatalf("%+v", msg)
 	}
+	if snap := rec.Snapshot(); len(snap) != 1 || snap[0].Body != "B" {
+		t.Fatalf("snapshot=%+v", snap)
+	}
+	rec.Reset()
+	if _, ok := rec.Last(); ok {
+		t.Fatal("expected empty after Reset")
+	}
 	rec.Err = io.EOF
 	if err := rec.Send(context.Background(), "a@b.c", "S", "B"); err != io.EOF {
 		t.Fatalf("err=%v", err)
