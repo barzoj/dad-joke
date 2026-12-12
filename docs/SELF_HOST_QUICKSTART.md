@@ -71,7 +71,7 @@ curl -fsS -X POST http://127.0.0.1:8080/v1/agent-tokens \
   -d '{"name":"living-room-pc"}'
 ```
 
-Expect **201** with `token` (`dj_agt_…`) once. **Only** this value is valid for Windows `install --token` (see §5 warning).
+Expect **201** with `token` (`dj_agt_…`) once. **Only** this value is valid for Windows `install --token` (see §4 warning).
 
 ### 5. Enroll a Windows agent
 
@@ -137,7 +137,14 @@ Need a parent email/password account?
 | Path A: `create-user` | **Prod default** (`ALLOW_SIGNUP=false`) | Tenant + user (no session until login) | Yes, after `POST /v1/auth/login` |
 | Path B: `bootstrap` | PAT-only ops; no parent password | Tenant + one `dj_pat_…` | No — there is no email/password user |
 
-With `ALLOW_SIGNUP=false`, `POST /v1/auth/register` and `GET|POST /oauth/signup` return **403** (`code: forbidden`, `message: signups are disabled`). Prod compose / [`deploy/env.example`](../deploy/env.example) prefer `ALLOW_SIGNUP=false`.
+With `ALLOW_SIGNUP=false` (prod compose / [`deploy/env.example`](../deploy/env.example) prefer this):
+
+| Path | When available | Closed-signup response |
+| --- | --- | --- |
+| `POST /v1/auth/register` | Always | **403** JSON `ErrorResponse`: `code: forbidden`, `message: signups are disabled` |
+| `GET\|POST /oauth/signup` | Only when OAuth is enabled (`DAD_JOKE_PUBLIC_BASE_URL` set) | **403** HTML (`Content-Type: text/html`), title/h1 **Signups are disabled** — not JSON |
+
+When OAuth is off, `/oauth/signup` is not mounted (**404**). The OAuth login page also omits the “No account? Sign up” link when signup is closed.
 
 ### Path A — `create-user` (signup closed)
 
@@ -261,7 +268,8 @@ OAuth connectors: point at the same `/mcp` URL and complete browser login when `
 | Check | Command / expectation |
 | --- | --- |
 | Server ready | `GET /healthz` → `{"status":"ok"}` |
-| Signup closed | `ALLOW_SIGNUP=false` → register **403** |
+| Signup closed (API) | `ALLOW_SIGNUP=false` → `POST /v1/auth/register` **403** JSON (`forbidden` / `signups are disabled`) |
+| Signup closed (HTML) | With OAuth on → `GET\|POST /oauth/signup` **403** HTML (“Signups are disabled”) |
 | PAT works on MCP | `Authorization: Bearer dj_pat_…` → `tools/list` / `list_machines` |
 | Agent enrolled | `GET /v1/machines` or MCP `list_machines` shows the PC |
 | Wrong token on AgentAPI | `POST /v1/heartbeat` with a PAT → **401** |

@@ -6,22 +6,25 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/barzoj/dad-joke/internal/bootstrap"
 	"github.com/barzoj/dad-joke/internal/createuser"
+	"github.com/barzoj/dad-joke/internal/mailer"
 	"github.com/barzoj/dad-joke/internal/server"
 	mongostore "github.com/barzoj/dad-joke/internal/store/mongo"
 	"github.com/google/uuid"
 )
 
 // Exercises the self-host quickstart server-side paths (docs/SELF_HOST_QUICKSTART.md):
-// signup closed (403), create-user → login → PAT → agent → MCP, bootstrap → PAT → agent → MCP,
-// and AgentAPI rejection of a non-dj_agt_ bearer (PAT → 401).
+// signup closed (API JSON 403 + OAuth HTML 403), create-user → login → PAT → agent → MCP,
+// bootstrap → PAT → agent → MCP, and AgentAPI rejection of a non-dj_agt_ bearer (PAT → 401).
 func TestE2E_SelfHostQuickstart_SignupModesAndAgentToken(t *testing.T) {
 	st := openStore(t)
 	baseClosed := startLiveServerSignup(t, st, false)
@@ -48,6 +51,26 @@ func TestE2E_SelfHostQuickstart_SignupModesAndAgentToken(t *testing.T) {
 		if er.Code != "forbidden" || !strings.Contains(er.Message, "signups are disabled") {
 			t.Fatalf("unexpected ErrorResponse: %+v", er)
 		}
+	})
+
+	t.Run("oauth_signup_html_forbidden_when_signup_closed", func(t *testing.T) {
+		off := false
+		baseOAuth := startLiveServerOAuthCfg(t, st, &mailer.RecordingMailer{}, nil, &server.Config{AllowSignup: &off})
+
+		getResp, err := http.Get(baseOAuth + "/oauth/signup")
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertSignupDisabledHTML(t, getResp)
+
+		postResp, err := http.PostForm(baseOAuth+"/oauth/signup", url.Values{
+			"csrf": {"x"}, "email": {"blocked-" + uuid.NewString()[:8] + "@example.com"},
+			"password": {"password123"}, "password_confirm": {"password123"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertSignupDisabledHTML(t, postResp)
 	})
 
 	t.Run("create_user_login_pat_agent_mcp", func(t *testing.T) {
@@ -139,6 +162,32 @@ func startLiveServerSignup(t *testing.T, st *mongostore.Store, allowSignup bool)
 	t.Cleanup(cancel)
 	go func() { _ = srv.Serve(ctx, ln) }()
 	return "http://" + ln.Addr().String()
+}
+
+// assertSignupDisabledHTML checks GET|POST /oauth/signup when ALLOW_SIGNUP=false:
+// 403, text/html Content-Type, and the Signups are disabled landing (not JSON ErrorResponse).
+func assertSignupDisabledHTML(t *testing.T, res *http.Response) {
+	t.Helper()
+	defer func() { _ = res.Body.Close() }()
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(raw)
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("signup status=%d want 403 body=%s", res.StatusCode, body)
+	}
+	ct := res.Header.Get("Content-Type")
+	if !strings.HasPrefix(strings.ToLower(ct), "text/html") {
+		t.Fatalf("Content-Type=%q want text/html body=%s", ct, body)
+	}
+	assertHTMLNotJSONError(t, res.StatusCode, body)
+	if !strings.Contains(body, "Signups are disabled") {
+		t.Fatalf("missing Signups are disabled heading: %s", body)
+	}
+	if strings.Contains(body, `"code"`) && strings.Contains(body, `"forbidden"`) {
+		t.Fatalf("got JSON ErrorResponse shape, want HTML: %s", body)
+	}
 }
 
 func assertPATRejectedOnHeartbeat(t *testing.T, base, pat string) {

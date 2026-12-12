@@ -320,8 +320,53 @@ if d.get("code")!="forbidden":
   raise SystemExit(f"want code=forbidden, got {d}")
 if "signups are disabled" not in (d.get("message") or ""):
   raise SystemExit(f"unexpected message: {d}")
-print("signup-closed register 403 ok")
+print("signup-closed register JSON 403 ok")
 '
+  # HTML /oauth/signup (requires OAuth / DAD_JOKE_PUBLIC_BASE_URL on the target).
+  assert_oauth_signup_disabled_html() {
+    local method="$1"
+    local url="$2"
+    local hdr body code ct
+    hdr="$(mktemp)"
+    body="$(mktemp)"
+    if [[ "${method}" == "GET" ]]; then
+      code=$(curl -sS -D "${hdr}" -o "${body}" -w '%{http_code}' "${url}")
+    else
+      code=$(curl -sS -D "${hdr}" -o "${body}" -w '%{http_code}' -X POST "${url}" \
+        -H 'Content-Type: application/x-www-form-urlencoded' \
+        --data 'csrf=x&email=blocked@example.com&password=password123&password_confirm=password123')
+    fi
+    if [[ "${code}" != "403" ]]; then
+      echo "oauth signup ${method} expected 403, got ${code}" >&2
+      cat "${body}" >&2 || true
+      exit 1
+    fi
+    ct="$(python3 -c 'import sys
+h=open(sys.argv[1],encoding="utf-8",errors="replace").read().splitlines()
+for line in h:
+  if line.lower().startswith("content-type:"):
+    print(line.split(":",1)[1].strip()); break
+' "${hdr}")"
+    case "$(printf '%s' "${ct}" | tr '[:upper:]' '[:lower:]')" in
+      text/html*) ;;
+      *) echo "oauth signup ${method} Content-Type want text/html, got ${ct}" >&2; exit 1 ;;
+    esac
+    python3 -c 'import sys
+body=open(sys.argv[1],encoding="utf-8",errors="replace").read()
+if "Signups are disabled" not in body:
+  raise SystemExit(f"missing Signups are disabled: {body[:500]}")
+trim=body.lstrip()
+if trim.startswith("{") and ("\"code\"" in trim or "\"error\"" in trim):
+  raise SystemExit(f"got JSON error body, want HTML: {body[:500]}")
+if "<html" not in body.lower() and "<!doctype" not in body.lower():
+  raise SystemExit(f"expected HTML body: {body[:500]}")
+print("oauth signup", sys.argv[2], "HTML 403 ok")
+' "${body}" "${method}"
+    rm -f "${hdr}" "${body}"
+  }
+  echo "==> GET|POST /oauth/signup must 403 HTML when ALLOW_SIGNUP=false (OAuth on)"
+  assert_oauth_signup_disabled_html GET "${CLOSED_BASE}/oauth/signup"
+  assert_oauth_signup_disabled_html POST "${CLOSED_BASE}/oauth/signup"
   if [[ -n "${SMOKE_SIGNUP_CLOSED_DOCKER_SERVER}" ]]; then
     need_cmd docker
     CU_PASS="Closed!${CLOSED_SUFFIX}Aa1"
