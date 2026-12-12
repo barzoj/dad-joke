@@ -121,7 +121,7 @@ func TestTC10_HeartbeatToLocalAgentAPI(t *testing.T) {
 	t.Cleanup(func() { cleanupInstall(t, bin) })
 
 	mock := startMockAgentAPI(t)
-	token := "e2e-heartbeat-token-" + randomSuffix(8)
+	token := agentToken("e2e-heartbeat-token-" + randomSuffix(8))
 	wantVersion := expectVersion(t)
 
 	pinNoSelfUpdate(t)

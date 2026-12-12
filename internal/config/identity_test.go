@@ -82,11 +82,20 @@ func TestValidateTokenArg(t *testing.T) {
 	if err := ValidateTokenArg("   "); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("whitespace: %v", err)
 	}
-	if err := ValidateTokenArg("backend-issued-token-value"); err != nil {
-		t.Fatalf("valid: %v", err)
+	if err := ValidateTokenArg("dj_pat_" + strings.Repeat("ab", 32)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("PAT: %v", err)
 	}
-	// Verbatim acceptance includes unusual lengths / alphabets.
-	if err := ValidateTokenArg("short"); err != nil {
-		t.Fatalf("short supplied token: %v", err)
+	if err := ValidateTokenArg(strings.Repeat("a", 64+len(AgentTokenPrefix))); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("wrong prefix right length: %v", err)
+	}
+	if err := ValidateTokenArg("dj_agt_" + strings.Repeat("ab", 32)); err != nil {
+		t.Fatalf("valid agent token: %v", err)
+	}
+	// Verbatim acceptance after prefix includes unusual lengths / alphabets.
+	if err := ValidateTokenArg("dj_agt_short"); err != nil {
+		t.Fatalf("short supplied agent token: %v", err)
+	}
+	if err := ValidateTokenArg("dj_agt_backend-issued/token+with=special"); err != nil {
+		t.Fatalf("verbatim agent token: %v", err)
 	}
 }

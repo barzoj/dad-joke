@@ -307,7 +307,7 @@ func installPolicyAgent(t *testing.T, mock *mockPolicyAPI) {
 	bin := testBinary(t)
 	cleanupInstall(t, bin)
 	t.Cleanup(func() { cleanupInstall(t, bin) })
-	token := "e2e-policy-token-" + randomSuffix(8)
+	token := agentToken("e2e-policy-token-" + randomSuffix(8))
 	pinNoSelfUpdate(t)
 	out, err := runAdmin(t, bin,
 		"install",

@@ -136,51 +136,51 @@ func reconcileConfig(existing *config.Config, opts InstallOptions) (config.Confi
 // ensureConfig loads/creates config.json, applying identity rules. previous is
 // the prior file bytes when an existing file was modified (for rollback).
 // written is true when the file was created or overwritten.
-func (s *Service) ensureConfig(opts InstallOptions) (out InstallOutcome, previous []byte, written bool, err error) {
+func (s *Service) ensureConfig(opts InstallOptions) (out InstallOutcome, cfg config.Config, previous []byte, written bool, err error) {
 	exists, err := s.host.FileExists(s.paths.ConfigPath)
 	if err != nil {
-		return out, nil, false, fmt.Errorf("stat config: %w", err)
+		return out, cfg, nil, false, fmt.Errorf("stat config: %w", err)
 	}
 
 	var existing *config.Config
 	if exists {
 		previous, err = s.host.ReadFile(s.paths.ConfigPath)
 		if err != nil {
-			return out, nil, false, fmt.Errorf("read config: %w", err)
+			return out, cfg, nil, false, fmt.Errorf("read config: %w", err)
 		}
 		parsed, perr := config.Parse(bytes.NewReader(previous))
 		if perr != nil {
-			return out, nil, false, fmt.Errorf("parse existing config: %w", perr)
+			return out, cfg, nil, false, fmt.Errorf("parse existing config: %w", perr)
 		}
 		existing = &parsed
 	}
 
-	cfg, out, err := reconcileConfig(existing, opts)
+	cfg, out, err = reconcileConfig(existing, opts)
 	if err != nil {
-		return out, nil, false, err
+		return out, cfg, nil, false, err
 	}
 
 	raw, err := config.MarshalJSONBytes(cfg)
 	if err != nil {
-		return out, nil, false, err
+		return out, cfg, nil, false, err
 	}
 
 	if !exists {
 		if err := s.host.WriteFile(s.paths.ConfigPath, raw); err != nil {
-			return out, nil, false, fmt.Errorf("write config: %w", err)
+			return out, cfg, nil, false, fmt.Errorf("write config: %w", err)
 		}
 		s.host.Log("install: wrote config %s (token=%s)", s.paths.ConfigPath, out.TokenStatus)
-		return out, nil, true, nil
+		return out, cfg, nil, true, nil
 	}
 
 	if bytes.Equal(previous, raw) {
 		s.host.Log("install: preserving existing config %s (token=%s)", s.paths.ConfigPath, out.TokenStatus)
-		return out, previous, false, nil
+		return out, cfg, previous, false, nil
 	}
 
 	if err := s.host.WriteFile(s.paths.ConfigPath, raw); err != nil {
-		return out, previous, false, fmt.Errorf("update config: %w", err)
+		return out, cfg, previous, false, fmt.Errorf("update config: %w", err)
 	}
 	s.host.Log("install: updated config %s (token=%s)", s.paths.ConfigPath, out.TokenStatus)
-	return out, previous, true, nil
+	return out, cfg, previous, true, nil
 }

@@ -293,6 +293,11 @@ func TestTC02_StandardUserCannotTamper(t *testing.T) {
 	}
 }
 
+// agentToken builds an explicit --token value with the required AgentAPI prefix.
+func agentToken(label string) string {
+	return "dj_agt_" + label
+}
+
 func randomSuffix(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
@@ -374,7 +379,7 @@ func TestTC06_MachineIdentityPersistence(t *testing.T) {
 		t.Fatalf("identity rotated on reinstall: %#v -> %#v", cfg1, cfg2)
 	}
 
-	newToken := "e2e-explicit-token-" + randomSuffix(8)
+	newToken := agentToken("e2e-explicit-token-" + randomSuffix(8))
 	out3, err := runAdmin(t, bin, "install", "--token", newToken)
 	if err != nil {
 		t.Fatalf("reinstall with --token: %v\n%s", err, out3)

@@ -22,7 +22,7 @@ func TestT21_SessionAgentLaunchAndSupervision(t *testing.T) {
 	t.Cleanup(func() { cleanupInstall(t, bin) })
 
 	mock := startMockFactsAPI(t)
-	token := "e2e-session-token-" + randomSuffix(8)
+	token := agentToken("e2e-session-token-" + randomSuffix(8))
 
 	pinNoSelfUpdate(t)
 	out, err := runAdmin(t, bin,

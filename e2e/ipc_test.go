@@ -71,7 +71,7 @@ func TestT22_VersionedIPC(t *testing.T) {
 	})
 
 	mock := startMockFactsAPI(t)
-	token := "e2e-ipc-token-" + randomSuffix(8)
+	token := agentToken("e2e-ipc-token-" + randomSuffix(8))
 
 	pinNoSelfUpdate(t)
 	out, err := runAdmin(t, bin,

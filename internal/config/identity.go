@@ -13,6 +13,11 @@ const TokenByteLen = 32
 // TokenHexLen is the lowercase-hex encoding length of an auto-generated token.
 const TokenHexLen = TokenByteLen * 2 // 64
 
+// AgentTokenPrefix is required on every explicit --token value (AgentAPI
+// enrollment). Auto-generated local tokens are unprefixed hex and do not use
+// this constant.
+const AgentTokenPrefix = "dj_agt_"
+
 // RedactedToken is the placeholder used whenever a token must appear in logs
 // or fmt output. The raw secret must never be printed by the service.
 const RedactedToken = "[REDACTED]"
@@ -72,11 +77,16 @@ func ValidateMachineID(s string) error {
 }
 
 // ValidateTokenArg checks a CLI-supplied --token value: reject empty /
-// whitespace-only. The value is otherwise accepted verbatim (no length or
-// encoding mutation) so backend-issued tokens work as-is.
+// whitespace-only and require the AgentAPI prefix. The value is otherwise
+// accepted verbatim (no length or encoding mutation) so backend-issued
+// agent tokens work as-is. Used by both the install CLI parser and the
+// installer so prefix rules live in one place.
 func ValidateTokenArg(token string) error {
 	if strings.TrimSpace(token) == "" {
 		return fmt.Errorf("%w: token must be non-empty", ErrInvalid)
+	}
+	if !strings.HasPrefix(token, AgentTokenPrefix) {
+		return fmt.Errorf("%w: token must be an agent token starting with %s (not a PAT or other credential)", ErrInvalid, AgentTokenPrefix)
 	}
 	return nil
 }

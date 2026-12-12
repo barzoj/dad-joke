@@ -166,7 +166,7 @@ func TestInstallRollbackPreservesExistingConfig(t *testing.T) {
 	h.ensureServiceErr = errors.New("scm boom")
 
 	s := NewService(Options{Host: h, Paths: paths, RequireElevated: true})
-	_, err := s.Install(context.Background(), InstallOptions{TokenSet: true, Token: "replacement-token-value"})
+	_, err := s.Install(context.Background(), InstallOptions{TokenSet: true, Token: "dj_agt_replacement-token-value"})
 	if err == nil || !strings.Contains(err.Error(), "scm boom") {
 		t.Fatalf("Install = %v, want scm boom", err)
 	}
@@ -410,7 +410,7 @@ func TestReconcileConfigFreshGeneratesIdentity(t *testing.T) {
 
 func TestReconcileConfigSuppliedTokenVerbatim(t *testing.T) {
 	t.Parallel()
-	secret := "backend-issued/token+with=special"
+	secret := "dj_agt_backend-issued/token+with=special"
 	cfg, out, err := reconcileConfig(nil, InstallOptions{TokenSet: true, Token: secret})
 	if err != nil {
 		t.Fatal(err)
@@ -470,7 +470,7 @@ func TestReconcileConfigSetsBackendURLFlag(t *testing.T) {
 func TestReconcileConfigRejectsExternalHTTPBackend(t *testing.T) {
 	t.Parallel()
 	_, _, err := reconcileConfig(nil, InstallOptions{
-		TokenSet: true, Token: "tok",
+		TokenSet: true, Token: "dj_agt_tok",
 		BackendURLSet: true, BackendURL: "http://example.com",
 	})
 	if err == nil {
@@ -483,11 +483,11 @@ func TestReconcileConfigUpdatesTokenKeepsMachineID(t *testing.T) {
 	existing := &config.Config{
 		SchemaVersion: 1, ReleaseAPIURL: "http://x", PollIntervalSeconds: 3,
 		MachineID: "550e8400-e29b-41d4-a716-446655440000", Token: strings.Repeat("ab", 32), SampleIntervalSeconds: 60}
-	cfg, out, err := reconcileConfig(existing, InstallOptions{TokenSet: true, Token: "new-secret"})
+	cfg, out, err := reconcileConfig(existing, InstallOptions{TokenSet: true, Token: "dj_agt_new-secret"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.MachineID != existing.MachineID || cfg.Token != "new-secret" || out.TokenStatus != TokenStatusSupplied {
+	if cfg.MachineID != existing.MachineID || cfg.Token != "dj_agt_new-secret" || out.TokenStatus != TokenStatusSupplied {
 		t.Fatalf("cfg=%+v out=%+v", cfg, out)
 	}
 }
@@ -520,7 +520,7 @@ func TestInstallFreshAndReinstallIdentity(t *testing.T) {
 		t.Fatal("config rotated on reinstall without --token")
 	}
 
-	out3, err := s.Install(context.Background(), InstallOptions{TokenSet: true, Token: "explicit-new-token"})
+	out3, err := s.Install(context.Background(), InstallOptions{TokenSet: true, Token: "dj_agt_explicit-new-token"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +528,7 @@ func TestInstallFreshAndReinstallIdentity(t *testing.T) {
 		t.Fatalf("out3=%+v", out3)
 	}
 	raw3 := string(h.files[paths.ConfigPath])
-	if !strings.Contains(raw3, "explicit-new-token") || strings.Contains(raw3, out1.Token) {
+	if !strings.Contains(raw3, "dj_agt_explicit-new-token") || strings.Contains(raw3, out1.Token) {
 		t.Fatalf("token not updated: %s", raw3)
 	}
 }
@@ -543,6 +543,51 @@ func TestInstallRejectsEmptyTokenFlag(t *testing.T) {
 	_, err := s.Install(context.Background(), InstallOptions{TokenSet: true, Token: ""})
 	if err == nil {
 		t.Fatal("expected error for empty --token")
+	}
+}
+
+func TestInstallRejectsNonAgentTokenPrefix(t *testing.T) {
+	t.Parallel()
+	paths := testPaths(t)
+	h := newMockHost()
+	h.exePath = filepath.Join(t.TempDir(), "source.exe")
+	h.files[h.exePath] = []byte("bin")
+	s := NewService(Options{Host: h, Paths: paths, RequireElevated: true})
+	_, err := s.Install(context.Background(), InstallOptions{
+		TokenSet: true, Token: "dj_pat_" + strings.Repeat("ab", 32),
+	})
+	if err == nil || !strings.Contains(err.Error(), "dj_agt_") {
+		t.Fatalf("Install = %v, want dj_agt_ prefix error", err)
+	}
+	if h.services[ServiceName] {
+		t.Fatal("service registered after rejected token")
+	}
+}
+
+func TestInstallEnrollFailureRollsBack(t *testing.T) {
+	t.Parallel()
+	paths := testPaths(t)
+	h := newMockHost()
+	h.exePath = filepath.Join(t.TempDir(), "source.exe")
+	h.files[h.exePath] = []byte("bin")
+	s := NewService(Options{
+		Host: h, Paths: paths, RequireElevated: true, StartTimeout: time.Second,
+		Enroll: func(context.Context, config.Config) error {
+			return errors.New("enroll: agent token rejected by server (HTTP 401)")
+		},
+	})
+	_, err := s.Install(context.Background(), InstallOptions{
+		TokenSet: true, Token: "dj_agt_" + strings.Repeat("cd", 32),
+		BackendURLSet: true, BackendURL: "http://127.0.0.1:9",
+	})
+	if err == nil || !strings.Contains(err.Error(), "rejected by server") {
+		t.Fatalf("Install = %v, want enroll rejection", err)
+	}
+	if h.services[ServiceName] {
+		t.Fatal("service left installed after enroll failure")
+	}
+	if h.files[paths.ConfigPath] != nil {
+		t.Fatalf("config left after enroll rollback: %s", h.files[paths.ConfigPath])
 	}
 }
 
