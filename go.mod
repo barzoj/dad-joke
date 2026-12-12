@@ -2,6 +2,8 @@ module github.com/barzoj/dad-joke
 
 go 1.26.0
 
+toolchain go1.26.12
+
 require (
 	github.com/google/uuid v1.6.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
