@@ -250,7 +250,7 @@ Example generic client config (PAT):
 
 For Claude Connectors / ChatGPT-style OAuth clients, point the connector at the MCP URL above and complete the browser login/consent with a parent account. Set `DAD_JOKE_PUBLIC_BASE_URL` to that same public origin (scheme + host [+ port] only; no path).
 
-**Tools (12):** each has a human `title` and MCP annotations (`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`). Read-only: `list_machines`, `get_machine`, `list_events`, `list_facts`, `get_usage`, `search_policy_catalog`, `manage_profile`, `get_policy_status`. Not read-only (destructive): `assign_policy`, `run_script`, `get_job` (includes `action=cancel`), `manage_agent_tokens` (`create`/`list`/`revoke`).
+**Tools (12):** each has a human `title` and MCP annotations (`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`). Read-only: `list_machines`, `get_machine`, `list_events`, `list_facts`, `get_usage`, `search_policy_catalog`, `manage_profile`, `get_policy_status`. Not read-only (destructive): `assign_policy`, `run_script` (`openWorldHint=true`; arbitrary script payload), `get_job` (includes `action=cancel`), `manage_agent_tokens` (`create`/`list`/`revoke`).
 
 Sample prompt: *List my machines, then create an agent token named `laptop` and show the new token id (not the secret if already shown).*
 

@@ -298,7 +298,7 @@ func TestMCP_ToolTitlesAndAnnotations(t *testing.T) {
 			Title: "Assign policy", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false,
 		},
 		"run_script": {
-			Title: "Run script", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false,
+			Title: "Run script", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: true,
 		},
 		"get_job": {
 			Title: "Get or cancel job", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false,

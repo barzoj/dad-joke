@@ -46,13 +46,15 @@ func readToolAnnotations() *mcpsdk.ToolAnnotations {
 
 // writeToolAnnotations marks a tool that can change tenant or child-machine state.
 // destructive=true when the tool can overwrite policy, revoke access, cancel work,
-// or otherwise affect the child's session.
-func writeToolAnnotations(destructive bool) *mcpsdk.ToolAnnotations {
+// or otherwise affect the child's session. openWorld=true when the tool can reach
+// open-ended external entities (e.g. arbitrary script payloads), not only the
+// bounded tenant workspace.
+func writeToolAnnotations(destructive, openWorld bool) *mcpsdk.ToolAnnotations {
 	return &mcpsdk.ToolAnnotations{
 		ReadOnlyHint:    false,
 		DestructiveHint: boolPtr(destructive),
 		IdempotentHint:  false,
-		OpenWorldHint:   boolPtr(false),
+		OpenWorldHint:   boolPtr(openWorld),
 	}
 }
 
@@ -75,21 +77,21 @@ func (s *Server) registerTools(srv *mcpsdk.Server) {
 		Name:        "assign_policy",
 		Title:       "Assign policy",
 		Description: "Assign blueprint profiles (+ overrides) to a machine; preview=true writes nothing",
-		Annotations: writeToolAnnotations(true),
+		Annotations: writeToolAnnotations(true, false),
 	}, s.assignPolicy)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "run_script",
 		Title:       "Run script",
 		Description: "Enqueue a one-shot script/job for a machine",
-		Annotations: writeToolAnnotations(true),
+		Annotations: writeToolAnnotations(true, true),
 	}, s.runScript)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "get_job",
 		Title:       "Get or cancel job",
 		Description: "Get job status/output, or cancel a pending job (action=cancel)",
-		Annotations: writeToolAnnotations(true),
+		Annotations: writeToolAnnotations(true, false),
 	}, s.getJob)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
@@ -117,7 +119,7 @@ func (s *Server) registerTools(srv *mcpsdk.Server) {
 		Name:        "manage_agent_tokens",
 		Title:       "Manage agent tokens",
 		Description: "Create, list, or revoke agent tokens (action=create|list|revoke)",
-		Annotations: writeToolAnnotations(true),
+		Annotations: writeToolAnnotations(true, false),
 	}, s.manageAgentTokens)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
