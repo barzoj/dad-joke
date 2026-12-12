@@ -1,17 +1,28 @@
 #!/usr/bin/env bash
 # End-to-end smoke against a running Docker Compose stack (dev or prod frontend).
-# Covers: /healthz → signup/login → PAT + agent token → heartbeat → MCP tools/list
-# + list_machines. Exits non-zero on any failure.
+# Mirrors docs/SELF_HOST_QUICKSTART.md server-side commands:
+#   /healthz → signup modes → PAT + agent token → heartbeat → MCP → negative PAT-on-AgentAPI.
 #
 # Usage:
 #   BASE_URL=http://127.0.0.1:8080 ./scripts/smoke-e2e.sh
-#   ALLOW_SIGNUP must be true on the target (dev compose default).
+#   ALLOW_SIGNUP must be true on BASE_URL for the register path (dev compose default).
+#
+# Optional admin-CLI paths (same commands as the quickstart):
+#   SMOKE_DOCKER_SERVER=<container id or name>  # docker exec … /server create-user|bootstrap
+#   SMOKE_COMPOSE_FILE=docker-compose.yml       # unused by exec; documented for operators
+#
+# Optional signup-closed probe (separate process with ALLOW_SIGNUP=false):
+#   SMOKE_SIGNUP_CLOSED_BASE_URL=http://127.0.0.1:…   # expect register 403
+#   SMOKE_SIGNUP_CLOSED_DOCKER_SERVER=<container>      # create-user on that container + login
 
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8080}"
 BASE_URL="${BASE_URL%/}"
 TIMEOUT_SECS="${TIMEOUT_SECS:-90}"
+SMOKE_DOCKER_SERVER="${SMOKE_DOCKER_SERVER:-}"
+SMOKE_SIGNUP_CLOSED_BASE_URL="${SMOKE_SIGNUP_CLOSED_BASE_URL:-}"
+SMOKE_SIGNUP_CLOSED_DOCKER_SERVER="${SMOKE_SIGNUP_CLOSED_DOCKER_SERVER:-}"
 
 need_cmd() {
   command -v "$1" >/dev/null 2>&1 || {
@@ -31,21 +42,138 @@ json_field() {
 }
 
 wait_healthz() {
+  local base="$1"
   local deadline=$((SECONDS + TIMEOUT_SECS))
+  local code=""
   while ((SECONDS < deadline)); do
-    if code=$(curl -sS -o /tmp/dj-smoke-healthz.json -w '%{http_code}' "${BASE_URL}/healthz" || true); then
+    if code=$(curl -sS -o /tmp/dj-smoke-healthz.json -w '%{http_code}' "${base}/healthz" || true); then
       if [[ "${code}" == "200" ]]; then
         return 0
       fi
     fi
     sleep 2
   done
-  echo "healthz not ready after ${TIMEOUT_SECS}s (last code=${code:-none})" >&2
+  echo "healthz not ready after ${TIMEOUT_SECS}s at ${base} (last code=${code:-none})" >&2
   exit 1
 }
 
+assert_token_prefix() {
+  local value="$1"
+  local prefix="$2"
+  local label="$3"
+  case "${value}" in
+    ${prefix}*) ;;
+    *) echo "unexpected ${label} (want prefix ${prefix})" >&2; exit 1 ;;
+  esac
+}
+
+issue_pat() {
+  local base="$1"
+  local session="$2"
+  local name="$3"
+  local body
+  body=$(curl -sS -X POST "${base}/v1/api-keys" \
+    -H "Authorization: Bearer ${session}" \
+    -H 'Content-Type: application/json' \
+    -d "{\"name\":\"${name}\"}")
+  json_field "${body}" 'd["token"]'
+}
+
+issue_agent_token() {
+  local base="$1"
+  local pat="$2"
+  local name="$3"
+  local body
+  body=$(curl -sS -X POST "${base}/v1/agent-tokens" \
+    -H "Authorization: Bearer ${pat}" \
+    -H 'Content-Type: application/json' \
+    -d "{\"name\":\"${name}\"}")
+  json_field "${body}" 'd["token"]'
+}
+
+# Negative case from the quickstart: AgentAPI rejects a PAT with 401 ErrorResponse.
+assert_pat_heartbeat_rejected() {
+  local base="$1"
+  local pat="$2"
+  local machine_id
+  machine_id="$(python3 -c 'import uuid; print(str(uuid.uuid4()))')"
+  local code body
+  code=$(curl -sS -o /tmp/dj-smoke-pat-hb.json -w '%{http_code}' -X POST "${base}/v1/heartbeat" \
+    -H "Authorization: Bearer ${pat}" \
+    -H 'Content-Type: application/json' \
+    -d "{\"machine_id\":\"${machine_id}\",\"agent_version\":\"0.0.1-smoke\",\"hostname\":\"smoke\",\"os_version\":\"linux\",\"applied_policy_version\":0,\"time_zone\":\"UTC\",\"utc_offset_minutes\":0}")
+  if [[ "${code}" != "401" ]]; then
+    echo "PAT heartbeat expected 401, got ${code}" >&2
+    cat /tmp/dj-smoke-pat-hb.json >&2 || true
+    exit 1
+  fi
+  python3 -c 'import json,sys
+d=json.load(open("/tmp/dj-smoke-pat-hb.json"))
+if d.get("code")!="unauthorized":
+  raise SystemExit(f"want code=unauthorized, got {d}")
+if "missing or invalid bearer token" not in (d.get("message") or ""):
+  raise SystemExit(f"unexpected message: {d}")
+if not d.get("request_id"):
+  raise SystemExit(f"missing request_id: {d}")
+print("pat-on-agentapi 401 ok")
+'
+}
+
+mcp_list_machines_ok() {
+  local base="$1"
+  local pat="$2"
+  local expect_mid="${3:-}"
+  local mcp
+  mcp=$(curl -sS -X POST "${base}/mcp" \
+    -H "Authorization: Bearer ${pat}" \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_machines","arguments":{}}}')
+  python3 -c 'import json,sys
+raw=sys.argv[1]
+mid=sys.argv[2]
+d=json.loads(raw)
+result=d.get("result") or d
+text=""
+for c in (result.get("content") or []):
+  if c.get("type")=="text":
+    text=c.get("text") or ""
+    break
+if not text:
+  raise SystemExit("empty list_machines content")
+payload=json.loads(text)
+machines=payload.get("machines") if isinstance(payload, dict) else payload
+if not isinstance(machines, list):
+  raise SystemExit(f"list_machines expected machines array, got {type(machines).__name__}")
+sc=result.get("structuredContent")
+if sc is not None and not isinstance(sc, dict):
+  raise SystemExit(f"structuredContent must be object, got {type(sc).__name__}")
+if mid:
+  ids=[m.get("machine_id") or m.get("id") for m in machines]
+  if mid not in ids:
+    raise SystemExit(f"machine {mid} not in {ids}")
+print("list_machines ok")
+' "${mcp}" "${expect_mid}"
+}
+
+heartbeat_ok() {
+  local base="$1"
+  local agt="$2"
+  local machine_id="$3"
+  local code
+  code=$(curl -sS -o /tmp/dj-smoke-hb.json -w '%{http_code}' -X POST "${base}/v1/heartbeat" \
+    -H "Authorization: Bearer ${agt}" \
+    -H 'Content-Type: application/json' \
+    -d "{\"machine_id\":\"${machine_id}\",\"agent_version\":\"0.0.1-smoke\",\"hostname\":\"smoke\",\"os_version\":\"linux\",\"applied_policy_version\":0,\"time_zone\":\"UTC\",\"utc_offset_minutes\":0}")
+  if [[ "${code}" != "200" ]]; then
+    echo "heartbeat failed: ${code}" >&2
+    cat /tmp/dj-smoke-hb.json >&2 || true
+    exit 1
+  fi
+}
+
 echo "==> waiting for ${BASE_URL}/healthz"
-wait_healthz
+wait_healthz "${BASE_URL}"
 echo "healthz ok"
 
 SUFFIX="$(python3 -c 'import uuid; print(uuid.uuid4().hex[:10])')"
@@ -53,49 +181,27 @@ EMAIL="smoke-${SUFFIX}@example.com"
 PASSWORD="Smoke!${SUFFIX}Aa1"
 TENANT="smoke-${SUFFIX}"
 
-echo "==> register ${EMAIL}"
+echo "==> register ${EMAIL} (ALLOW_SIGNUP path)"
 REG=$(curl -sS -X POST "${BASE_URL}/v1/auth/register" \
   -H 'Content-Type: application/json' \
   -d "{\"email\":\"${EMAIL}\",\"password\":\"${PASSWORD}\",\"tenant_name\":\"${TENANT}\"}")
 SESSION=$(json_field "${REG}" 'd["access_token"]')
-case "${SESSION}" in
-  dj_ses_*) ;;
-  *) echo "unexpected session token" >&2; exit 1 ;;
-esac
+assert_token_prefix "${SESSION}" "dj_ses_" "session token"
 
 echo "==> issue PAT"
-PAT_JSON=$(curl -sS -X POST "${BASE_URL}/v1/api-keys" \
-  -H "Authorization: Bearer ${SESSION}" \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"smoke-pat"}')
-PAT=$(json_field "${PAT_JSON}" 'd["token"]')
-case "${PAT}" in
-  dj_pat_*) ;;
-  *) echo "unexpected pat" >&2; exit 1 ;;
-esac
+PAT=$(issue_pat "${BASE_URL}" "${SESSION}" "smoke-pat")
+assert_token_prefix "${PAT}" "dj_pat_" "pat"
+
+echo "==> negative: heartbeat with PAT (non-dj_agt_) must 401"
+assert_pat_heartbeat_rejected "${BASE_URL}" "${PAT}"
 
 echo "==> issue agent token"
-AGT_JSON=$(curl -sS -X POST "${BASE_URL}/v1/agent-tokens" \
-  -H "Authorization: Bearer ${PAT}" \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"smoke-agent"}')
-AGT=$(json_field "${AGT_JSON}" 'd["token"]')
-case "${AGT}" in
-  dj_agt_*) ;;
-  *) echo "unexpected agent token" >&2; exit 1 ;;
-esac
+AGT=$(issue_agent_token "${BASE_URL}" "${PAT}" "smoke-agent")
+assert_token_prefix "${AGT}" "dj_agt_" "agent token"
 
 MACHINE_ID="$(python3 -c 'import uuid; print(str(uuid.uuid4()))')"
 echo "==> heartbeat machine ${MACHINE_ID}"
-HB_CODE=$(curl -sS -o /tmp/dj-smoke-hb.json -w '%{http_code}' -X POST "${BASE_URL}/v1/heartbeat" \
-  -H "Authorization: Bearer ${AGT}" \
-  -H 'Content-Type: application/json' \
-  -d "{\"machine_id\":\"${MACHINE_ID}\",\"agent_version\":\"0.0.1-smoke\",\"hostname\":\"smoke\",\"os_version\":\"linux\",\"applied_policy_version\":0,\"time_zone\":\"UTC\",\"utc_offset_minutes\":0}")
-if [[ "${HB_CODE}" != "200" ]]; then
-  echo "heartbeat failed: ${HB_CODE}" >&2
-  cat /tmp/dj-smoke-hb.json >&2 || true
-  exit 1
-fi
+heartbeat_ok "${BASE_URL}" "${AGT}" "${MACHINE_ID}"
 
 STREAM_ID="$(python3 -c 'import uuid; print(str(uuid.uuid4()))')"
 SENT_AT="$(python3 -c 'from datetime import datetime,timezone; print(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
@@ -138,7 +244,6 @@ MCP_LIST=$(curl -sS -X POST "${BASE_URL}/mcp" \
 python3 -c 'import json,sys
 raw=sys.argv[1]
 d=json.loads(raw)
-# Streamable JSON may wrap result under "result"
 tools=(d.get("result") or d).get("tools") or []
 names={t.get("name") for t in tools}
 need={"list_machines","get_machine","assign_policy","run_script","get_job","list_events","list_facts","get_usage","manage_agent_tokens","search_policy_catalog","manage_profile","get_policy_status"}
@@ -151,38 +256,94 @@ print("tools ok:", ",".join(sorted(names)))
 ' "${MCP_LIST}"
 
 echo "==> MCP list_machines via tools/call"
-MCP_MACHINES=$(curl -sS -X POST "${BASE_URL}/mcp" \
-  -H "Authorization: Bearer ${PAT}" \
-  -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_machines","arguments":{}}}')
-python3 -c 'import json,sys
-raw=sys.argv[1]
-mid=sys.argv[2]
-d=json.loads(raw)
-result=d.get("result") or d
-# Prefer structured content text
-text=""
-for c in (result.get("content") or []):
-  if c.get("type")=="text":
-    text=c.get("text") or ""
-    break
-if not text:
-  raise SystemExit("empty list_machines content")
-payload=json.loads(text)
-# MCP structuredContent / content text is an object: {"machines":[...]}
-machines=payload.get("machines") if isinstance(payload, dict) else payload
-if not isinstance(machines, list):
-  raise SystemExit(f"list_machines expected machines array, got {type(machines).__name__}")
-sc=result.get("structuredContent")
-if sc is not None and not isinstance(sc, dict):
-  raise SystemExit(f"structuredContent must be object, got {type(sc).__name__}")
-if not any(m.get("machine_id")==mid or m.get("id")==mid for m in machines):
-  # MachineSummary uses machine_id
-  ids=[m.get("machine_id") or m.get("id") for m in machines]
-  if mid not in ids:
-    raise SystemExit(f"machine {mid} not in {ids}")
-print("list_machines ok")
-' "${MCP_MACHINES}" "${MACHINE_ID}"
+mcp_list_machines_ok "${BASE_URL}" "${PAT}" "${MACHINE_ID}"
+
+# --- create-user path (quickstart Path A; same docker exec as the doc) ---
+if [[ -n "${SMOKE_DOCKER_SERVER}" ]]; then
+  need_cmd docker
+  CU_SUFFIX="$(python3 -c 'import uuid; print(uuid.uuid4().hex[:10])')"
+  CU_EMAIL="cu-${CU_SUFFIX}@example.com"
+  CU_PASS="Create!${CU_SUFFIX}Aa1"
+  CU_TENANT="cu-${CU_SUFFIX}"
+  echo "==> create-user via docker exec (${SMOKE_DOCKER_SERVER})"
+  docker exec "${SMOKE_DOCKER_SERVER}" /server create-user \
+    --email "${CU_EMAIL}" --password "${CU_PASS}" --tenant-name "${CU_TENANT}"
+  echo "==> login after create-user"
+  LOGIN=$(curl -sS -X POST "${BASE_URL}/v1/auth/login" \
+    -H 'Content-Type: application/json' \
+    -d "{\"email\":\"${CU_EMAIL}\",\"password\":\"${CU_PASS}\"}")
+  CU_SESSION=$(json_field "${LOGIN}" 'd["access_token"]')
+  assert_token_prefix "${CU_SESSION}" "dj_ses_" "create-user session"
+  CU_PAT=$(issue_pat "${BASE_URL}" "${CU_SESSION}" "cu-pat")
+  assert_token_prefix "${CU_PAT}" "dj_pat_" "create-user pat"
+  assert_pat_heartbeat_rejected "${BASE_URL}" "${CU_PAT}"
+  CU_AGT=$(issue_agent_token "${BASE_URL}" "${CU_PAT}" "cu-agent")
+  assert_token_prefix "${CU_AGT}" "dj_agt_" "create-user agent"
+  CU_MID="$(python3 -c 'import uuid; print(str(uuid.uuid4()))')"
+  heartbeat_ok "${BASE_URL}" "${CU_AGT}" "${CU_MID}"
+  mcp_list_machines_ok "${BASE_URL}" "${CU_PAT}" "${CU_MID}"
+  echo "create-user path ok"
+
+  # --- bootstrap path (quickstart Path B) ---
+  BOOT_TENANT="boot-${CU_SUFFIX}"
+  echo "==> bootstrap via docker exec --tenant ${BOOT_TENANT}"
+  BOOT_PAT="$(docker exec "${SMOKE_DOCKER_SERVER}" /server bootstrap --tenant "${BOOT_TENANT}" | tr -d '\r' | tail -n1)"
+  assert_token_prefix "${BOOT_PAT}" "dj_pat_" "bootstrap pat"
+  assert_pat_heartbeat_rejected "${BASE_URL}" "${BOOT_PAT}"
+  BOOT_AGT=$(issue_agent_token "${BASE_URL}" "${BOOT_PAT}" "boot-agent")
+  assert_token_prefix "${BOOT_AGT}" "dj_agt_" "bootstrap agent"
+  BOOT_MID="$(python3 -c 'import uuid; print(str(uuid.uuid4()))')"
+  heartbeat_ok "${BASE_URL}" "${BOOT_AGT}" "${BOOT_MID}"
+  mcp_list_machines_ok "${BASE_URL}" "${BOOT_PAT}" "${BOOT_MID}"
+  echo "bootstrap path ok"
+fi
+
+# --- signup closed (ALLOW_SIGNUP=false): register 403 + create-user still works ---
+if [[ -n "${SMOKE_SIGNUP_CLOSED_BASE_URL}" ]]; then
+  CLOSED_BASE="${SMOKE_SIGNUP_CLOSED_BASE_URL%/}"
+  echo "==> signup-closed healthz ${CLOSED_BASE}"
+  wait_healthz "${CLOSED_BASE}"
+  CLOSED_SUFFIX="$(python3 -c 'import uuid; print(uuid.uuid4().hex[:10])')"
+  CLOSED_EMAIL="closed-${CLOSED_SUFFIX}@example.com"
+  echo "==> register must 403 when ALLOW_SIGNUP=false"
+  CLOSED_CODE=$(curl -sS -o /tmp/dj-smoke-closed-reg.json -w '%{http_code}' -X POST "${CLOSED_BASE}/v1/auth/register" \
+    -H 'Content-Type: application/json' \
+    -d "{\"email\":\"${CLOSED_EMAIL}\",\"password\":\"Closed!${CLOSED_SUFFIX}Aa1\",\"tenant_name\":\"closed-${CLOSED_SUFFIX}\"}")
+  if [[ "${CLOSED_CODE}" != "403" ]]; then
+    echo "signup-closed register expected 403, got ${CLOSED_CODE}" >&2
+    cat /tmp/dj-smoke-closed-reg.json >&2 || true
+    exit 1
+  fi
+  python3 -c 'import json
+d=json.load(open("/tmp/dj-smoke-closed-reg.json"))
+if d.get("code")!="forbidden":
+  raise SystemExit(f"want code=forbidden, got {d}")
+if "signups are disabled" not in (d.get("message") or ""):
+  raise SystemExit(f"unexpected message: {d}")
+print("signup-closed register 403 ok")
+'
+  if [[ -n "${SMOKE_SIGNUP_CLOSED_DOCKER_SERVER}" ]]; then
+    need_cmd docker
+    CU_PASS="Closed!${CLOSED_SUFFIX}Aa1"
+    CU_TENANT="closed-${CLOSED_SUFFIX}"
+    echo "==> create-user on signup-closed server"
+    docker exec "${SMOKE_SIGNUP_CLOSED_DOCKER_SERVER}" /server create-user \
+      --email "${CLOSED_EMAIL}" --password "${CU_PASS}" --tenant-name "${CU_TENANT}"
+    LOGIN=$(curl -sS -X POST "${CLOSED_BASE}/v1/auth/login" \
+      -H 'Content-Type: application/json' \
+      -d "{\"email\":\"${CLOSED_EMAIL}\",\"password\":\"${CU_PASS}\"}")
+    CL_SESSION=$(json_field "${LOGIN}" 'd["access_token"]')
+    assert_token_prefix "${CL_SESSION}" "dj_ses_" "signup-closed session"
+    CL_PAT=$(issue_pat "${CLOSED_BASE}" "${CL_SESSION}" "closed-pat")
+    assert_token_prefix "${CL_PAT}" "dj_pat_" "signup-closed pat"
+    assert_pat_heartbeat_rejected "${CLOSED_BASE}" "${CL_PAT}"
+    CL_AGT=$(issue_agent_token "${CLOSED_BASE}" "${CL_PAT}" "closed-agent")
+    assert_token_prefix "${CL_AGT}" "dj_agt_" "signup-closed agent"
+    CL_MID="$(python3 -c 'import uuid; print(str(uuid.uuid4()))')"
+    heartbeat_ok "${CLOSED_BASE}" "${CL_AGT}" "${CL_MID}"
+    mcp_list_machines_ok "${CLOSED_BASE}" "${CL_PAT}" "${CL_MID}"
+    echo "signup-closed create-user path ok"
+  fi
+fi
 
 echo "smoke-e2e passed"

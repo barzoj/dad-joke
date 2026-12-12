@@ -328,10 +328,44 @@ jobs:
           docker logs "${cid}" || true
           test "${ok}" = "1"
 
-      - name: Run scripts/smoke-e2e.sh against compose
+      - name: Run scripts/smoke-e2e.sh against compose (quickstart paths)
         run: |
           set -euo pipefail
-          BASE_URL=http://127.0.0.1:8080 ./scripts/smoke-e2e.sh
+          # Same commands as docs/SELF_HOST_QUICKSTART.md: register, create-user,
+          # bootstrap, PAT, agent token, MCP, and PAT-on-AgentAPI 401.
+          sid="$(docker compose -f docker-compose.yml ps -q server)"
+          net="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "${sid}")"
+          # Signup-closed throwaway (prod default ALLOW_SIGNUP=false); publish 8081 for host curl.
+          closed_cid="$(docker run -d \
+            --network "${net}" \
+            -p 127.0.0.1:8081:8080 \
+            --read-only \
+            --tmpfs /tmp \
+            --user 65532:65532 \
+            --security-opt no-new-privileges:true \
+            --cap-drop ALL \
+            -e DAD_JOKE_MONGODB_URI=mongodb://mongo:27017 \
+            -e DAD_JOKE_MONGODB_DATABASE=dadjoke_signup_closed_smoke \
+            -e DAD_JOKE_HTTP_ADDR=:8080 \
+            -e COOKIE_SECURE=false \
+            -e ALLOW_SIGNUP=false \
+            dad-joke-server:ci)"
+          cleanup_closed() { docker rm -f "${closed_cid}" >/dev/null 2>&1 || true; }
+          trap cleanup_closed EXIT
+          ok=0
+          for i in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:8081/healthz | grep -q '"status":"ok"'; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          test "${ok}" = "1"
+          BASE_URL=http://127.0.0.1:8080 \
+            SMOKE_DOCKER_SERVER="${sid}" \
+            SMOKE_SIGNUP_CLOSED_BASE_URL=http://127.0.0.1:8081 \
+            SMOKE_SIGNUP_CLOSED_DOCKER_SERVER="${closed_cid}" \
+            ./scripts/smoke-e2e.sh
 
       - name: Tear down compose
         if: always()
