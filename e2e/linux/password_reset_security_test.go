@@ -49,7 +49,7 @@ func confirmPasswordResetJSON(t *testing.T, base, token, pass string) (int, stri
 	return code, string(raw)
 }
 
-func postForgotHTML(t *testing.T, c *http.Client, base, email string, authQ url.Values) (int, string) {
+func postForgotHTML(t *testing.T, c *http.Client, base, email string, authQ url.Values) (status int, location, body string) {
 	t.Helper()
 	path := base + "/oauth/forgot-password"
 	if len(authQ) > 0 {
@@ -59,11 +59,11 @@ func postForgotHTML(t *testing.T, c *http.Client, base, email string, authQ url.
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := readBody(t, g)
+	getBody := readBody(t, g)
 	if g.StatusCode != 200 {
-		t.Fatalf("forgot get status=%d body=%s", g.StatusCode, body)
+		t.Fatalf("forgot get status=%d body=%s", g.StatusCode, getBody)
 	}
-	csrf := htmlFormValue(body, "csrf")
+	csrf := htmlFormValue(getBody, "csrf")
 	if csrf == "" {
 		t.Fatal("missing csrf on forgot form")
 	}
@@ -75,7 +75,7 @@ func postForgotHTML(t *testing.T, c *http.Client, base, email string, authQ url.
 	if err != nil {
 		t.Fatal(err)
 	}
-	return posted.StatusCode, readBody(t, posted)
+	return posted.StatusCode, posted.Header.Get("Location"), readBody(t, posted)
 }
 
 func assertAuthErrorCode(t *testing.T, body, wantCode string) {
@@ -153,21 +153,34 @@ func TestE2E_PasswordReset_KnownUnknownSameResponse(t *testing.T) {
 	}
 
 	c := cookieClient()
-	statusKnown, htmlKnown := postForgotHTML(t, c, base, known, nil)
-	statusUnknown, htmlUnknown := postForgotHTML(t, c, base, unknown, nil)
-	if statusKnown != 200 || statusUnknown != 200 {
+	statusKnown, locKnown, htmlKnown := postForgotHTML(t, c, base, known, nil)
+	statusUnknown, locUnknown, htmlUnknown := postForgotHTML(t, c, base, unknown, nil)
+	if statusKnown != statusUnknown {
 		t.Fatalf("html status known=%d unknown=%d", statusKnown, statusUnknown)
 	}
-	if !strings.Contains(htmlKnown, "reset link is on its way") || !strings.Contains(htmlUnknown, "reset link is on its way") {
-		t.Fatalf("html sent copy missing known=%s unknown=%s", htmlKnown, htmlUnknown)
+	if statusKnown != 200 {
+		t.Fatalf("html status=%d (want 200) known body=%s", statusKnown, htmlKnown)
 	}
-	// Compare the stable status copy (ignore csrf cookies / ephemeral bits by
-	// checking the same success banner and no error alert on either path).
-	if strings.Contains(htmlKnown, `role="alert"`) || strings.Contains(htmlUnknown, `role="alert"`) {
-		t.Fatalf("sent page must not show an error alert")
+	// Sent page is a 200 HTML body (no redirect); Location must match and be empty.
+	if locKnown != locUnknown {
+		t.Fatalf("html Location known=%q unknown=%q", locKnown, locUnknown)
 	}
-	if hasBareOAuthAuthorizeTarget(htmlKnown) || hasBareOAuthAuthorizeTarget(htmlUnknown) {
-		t.Fatalf("forgot-sent must not link bare authorize")
+	if locKnown != "" {
+		t.Fatalf("forgot-sent must not redirect: Location=%q", locKnown)
+	}
+	// handleForgotPost renders Sent with empty CSRF and no email echo, so the
+	// two HTML bodies must be byte-identical (same bar as the JSON path above).
+	if htmlKnown != htmlUnknown {
+		t.Fatalf("html bodies must match known=%s unknown=%s", htmlKnown, htmlUnknown)
+	}
+	if !strings.Contains(htmlKnown, "reset link is on its way") {
+		t.Fatalf("html sent copy missing: %s", htmlKnown)
+	}
+	if strings.Contains(htmlKnown, `role="alert"`) {
+		t.Fatalf("sent page must not show an error alert: %s", htmlKnown)
+	}
+	if hasBareOAuthAuthorizeTarget(htmlKnown) {
+		t.Fatalf("forgot-sent must not link bare authorize: %s", htmlKnown)
 	}
 	if n := len(rec.Snapshot()); n != 2 {
 		t.Fatalf("second email only for second known request; got %d messages", n)
@@ -369,7 +382,7 @@ func TestE2E_PasswordReset_TamperedTokenHTML(t *testing.T) {
 	_ = registerLogin(t, base, email, "password123", "tenant-"+uuid.NewString()[:8])
 
 	c := cookieClient()
-	_, sent := postForgotHTML(t, c, base, email, nil)
+	_, _, sent := postForgotHTML(t, c, base, email, nil)
 	if !strings.Contains(sent, "reset link is on its way") {
 		t.Fatalf("forgot sent: %s", sent)
 	}
