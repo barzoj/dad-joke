@@ -557,6 +557,91 @@ func TestE2E_OAuth_LoginNegatives(t *testing.T) {
 	if !strings.Contains(strings.ToLower(missCSRFBody), "csrf") {
 		t.Fatalf("csrf missing unclear: %s", missCSRFBody)
 	}
+	if missCSRF.Header.Get("Location") != "" {
+		t.Fatalf("csrf missing must not redirect: %s", missCSRF.Header.Get("Location"))
+	}
+}
+
+// TestE2E_OAuth_AuthorizeStatePassThrough covers successful authorize with
+// tampered/special-character state: Location carries exactly the client-posted
+// state (unchanged/unomitted), so a mismatched state is client-detectable.
+func TestE2E_OAuth_AuthorizeStatePassThrough(t *testing.T) {
+	st := openStore(t)
+	rec := &mailer.RecordingMailer{}
+	base := startLiveServerOAuth(t, st, rec, nil)
+
+	email := "state-pass-" + uuid.NewString()[:8] + "@example.com"
+	pass := "password123"
+	_ = registerLogin(t, base, email, pass, "tenant-"+uuid.NewString()[:8])
+
+	redir := "http://127.0.0.1:39109/callback"
+	clientID := e2eRegisterClient(t, base, redir)
+	_, challenge := e2ePKCE(t)
+	resource := e2eResource(base)
+
+	// Special characters that exercise URL encoding round-trip on Location.
+	initialState := "initial-state-" + uuid.NewString()[:8]
+	postedState := `tampered/state?x=1&y=2 +plus%25enc "quotes"`
+
+	c := cookieClient()
+	authQ := authorizeQueryValues(clientID, redir, challenge, resource, initialState)
+	loginResp, err := c.Get(base + "/oauth/authorize?" + authQ.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginBody := readBody(t, loginResp)
+	if loginResp.StatusCode != 200 {
+		t.Fatalf("authorize get status=%d body=%s", loginResp.StatusCode, loginBody)
+	}
+	if htmlFormValue(loginBody, "state") != initialState {
+		t.Fatalf("login form state=%q want initial %q", htmlFormValue(loginBody, "state"), initialState)
+	}
+	csrf := htmlFormValue(loginBody, "csrf")
+	if csrf == "" {
+		t.Fatal("missing csrf")
+	}
+
+	// POST with a different (tampered) state than the authorize query / form seed.
+	postQ := mergeForm(authQ, url.Values{
+		"csrf": {csrf}, "email": {email}, "password": {pass},
+		"state": {postedState},
+	})
+	authPost, err := c.PostForm(base+"/oauth/authorize", postQ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authBody := readBody(t, authPost)
+	if authPost.StatusCode != http.StatusFound {
+		t.Fatalf("authorize post status=%d body=%s", authPost.StatusCode, authBody)
+	}
+	loc := authPost.Header.Get("Location")
+	lu, err := url.Parse(loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(loc, redir) {
+		t.Fatalf("code Location must land on redirect_uri=%q got %q", redir, loc)
+	}
+	gotState := lu.Query().Get("state")
+	if gotState != postedState {
+		t.Fatalf("Location state=%q want exactly posted %q (must not alter/omit); loc=%s", gotState, postedState, loc)
+	}
+	if gotState == initialState {
+		t.Fatalf("Location echoed initial query state instead of posted tampered state: %s", loc)
+	}
+	if lu.Query().Get("code") == "" {
+		t.Fatalf("code redirect missing code: %s", loc)
+	}
+
+	// Client-side: expected session state still matches the original authorize
+	// query; echoed Location state differs → mismatch is detectable.
+	clientExpectedState := initialState
+	if gotState == clientExpectedState {
+		t.Fatal("client expected state unexpectedly equals tampered Location state")
+	}
+	if gotState != postedState {
+		t.Fatalf("client cannot rely on pass-through: got=%q posted=%q", gotState, postedState)
+	}
 }
 
 // TestE2E_OAuth_HappyPathConnect covers authorize → login → code → token → MCP,
@@ -646,6 +731,9 @@ func TestE2E_OAuth_HappyPathConnect(t *testing.T) {
 	if replay.StatusCode != http.StatusBadRequest {
 		t.Fatalf("reused code status=%d body=%s", replay.StatusCode, replayBody)
 	}
+	if oauthErrorCode(t, replayBody) != "invalid_grant" {
+		t.Fatalf("reused code error=%s body=%s", oauthErrorCode(t, replayBody), replayBody)
+	}
 	meCode, _ := bearerGET(t, base+"/v1/auth/me", first.AccessToken)
 	if meCode != http.StatusUnauthorized {
 		t.Fatalf("access after code replay want 401 got %d", meCode)
@@ -684,6 +772,9 @@ func TestE2E_OAuth_HappyPathConnect(t *testing.T) {
 	reuseBody := readBody(t, reuse)
 	if reuse.StatusCode != http.StatusBadRequest {
 		t.Fatalf("refresh reuse status=%d body=%s", reuse.StatusCode, reuseBody)
+	}
+	if oauthErrorCode(t, reuseBody) != "invalid_grant" {
+		t.Fatalf("refresh reuse error=%s body=%s", oauthErrorCode(t, reuseBody), reuseBody)
 	}
 	meDead, _ := bearerGET(t, base+"/v1/auth/me", second.AccessToken)
 	if meDead != http.StatusUnauthorized {
@@ -1071,9 +1162,10 @@ func TestE2E_OAuth_SignupNegatives(t *testing.T) {
 	// CSRF mismatch / missing → rejected (JSON), no account created.
 	csrf = htmlFormValue(dupBody, "csrf")
 	badEmail := "csrf-" + uuid.NewString()[:8] + "@example.com"
+	badPass := "password123"
 	badCSRF, err := c.PostForm(base+"/oauth/signup", mergeForm(authQ, url.Values{
 		"csrf": {"not-the-cookie"}, "email": {badEmail},
-		"password": {"password123"}, "password_confirm": {"password123"},
+		"password": {badPass}, "password_confirm": {badPass},
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -1088,9 +1180,14 @@ func TestE2E_OAuth_SignupNegatives(t *testing.T) {
 	if badCSRF.Header.Get("Location") != "" {
 		t.Fatalf("csrf mismatch must not redirect: %s", badCSRF.Header.Get("Location"))
 	}
+	loginCode, loginBody := loginAPI(t, base, badEmail, badPass)
+	if loginCode == http.StatusOK || loginCode == http.StatusCreated {
+		t.Fatalf("csrf mismatch must not create account; login status=%d body=%s", loginCode, loginBody)
+	}
 
+	missEmail := "csrf-miss-" + uuid.NewString()[:8] + "@example.com"
 	missCSRF, err := c.PostForm(base+"/oauth/signup", mergeForm(authQ, url.Values{
-		"email": {badEmail}, "password": {"password123"}, "password_confirm": {"password123"},
+		"email": {missEmail}, "password": {badPass}, "password_confirm": {badPass},
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -1098,5 +1195,12 @@ func TestE2E_OAuth_SignupNegatives(t *testing.T) {
 	missCSRFBody := readBody(t, missCSRF)
 	if missCSRF.StatusCode != http.StatusBadRequest || !strings.Contains(strings.ToLower(missCSRFBody), "csrf") {
 		t.Fatalf("csrf missing status=%d body=%s", missCSRF.StatusCode, missCSRFBody)
+	}
+	if missCSRF.Header.Get("Location") != "" {
+		t.Fatalf("csrf missing must not redirect: %s", missCSRF.Header.Get("Location"))
+	}
+	missLoginCode, missLoginBody := loginAPI(t, base, missEmail, badPass)
+	if missLoginCode == http.StatusOK || missLoginCode == http.StatusCreated {
+		t.Fatalf("csrf missing must not create account; login status=%d body=%s", missLoginCode, missLoginBody)
 	}
 }
