@@ -359,6 +359,25 @@ func (o oauthTokenStore) RevokeFamily(ctx context.Context, refreshID string, at 
 	return nil
 }
 
+func (o oauthTokenStore) RetainUntil(ctx context.Context, id string, until time.Time) error {
+	until = until.UTC()
+	res, err := o.s.coll(collOAuthTokens).UpdateOne(ctx,
+		bson.D{
+			{Key: "_id", Value: id},
+			{Key: "expires_at", Value: bson.D{{Key: "$lt", Value: until}}},
+		},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "expires_at", Value: until}}}},
+	)
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 1 || res.ModifiedCount == 1 {
+		return nil
+	}
+	_, err = o.GetByID(ctx, id)
+	return err
+}
+
 func keys(m map[string]struct{}) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {

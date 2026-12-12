@@ -93,4 +93,20 @@ func TestOAuthStores_CodeMarkUsedAndTokenFamily(t *testing.T) {
 	if err != nil || c2.RevokedAt == nil {
 		t.Fatalf("child refresh revoke: %v %#v", err, c2)
 	}
+
+	later := now.Add(48 * time.Hour)
+	if err := st.OAuthTokens().RetainUntil(ctx, refresh.ID, later); err != nil {
+		t.Fatal(err)
+	}
+	r3, err := st.OAuthTokens().GetByID(ctx, refresh.ID)
+	if err != nil || !r3.ExpiresAt.Equal(later) {
+		t.Fatalf("retain until: %v %#v", err, r3)
+	}
+	if err := st.OAuthTokens().RetainUntil(ctx, refresh.ID, later.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	r4, err := st.OAuthTokens().GetByID(ctx, refresh.ID)
+	if err != nil || !r4.ExpiresAt.Equal(later) {
+		t.Fatalf("retain must not shorten: %v %#v", err, r4)
+	}
 }

@@ -72,6 +72,9 @@ type OAuthTokenStore interface {
 	// RevokeFamily revokes a refresh token, its access tokens, and rotated
 	// descendants (parent_refresh_id chain).
 	RevokeFamily(ctx context.Context, refreshID string, at time.Time) error
+	// RetainUntil raises ExpiresAt to until when until is later (keeps revoked
+	// refresh tombstones alive for reuse detection under TTL cleanup).
+	RetainUntil(ctx context.Context, id string, until time.Time) error
 }
 
 // TokenStore persists hashed agent tokens and control-plane PATs.

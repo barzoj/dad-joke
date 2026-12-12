@@ -172,7 +172,27 @@ func (s *Server) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "token issue failed")
 		return
 	}
+	// Keep revoked ancestors until the new refresh would expire so TTL cannot
+	// erase reuse-detection evidence while the rotated grant is still live.
+	s.retainRefreshEvidence(r, old, now.Add(refreshTokenTTL))
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) retainRefreshEvidence(r *http.Request, start *store.OAuthToken, until time.Time) {
+	id := ""
+	if start != nil {
+		id = start.ID
+	}
+	for id != "" {
+		if err := s.store.OAuthTokens().RetainUntil(r.Context(), id, until); err != nil {
+			return
+		}
+		tok, err := s.store.OAuthTokens().GetByID(r.Context(), id)
+		if err != nil || tok == nil || tok.ParentRefreshID == "" || tok.ParentRefreshID == id {
+			return
+		}
+		id = tok.ParentRefreshID
+	}
 }
 
 // issueTokenPair creates refresh+access. refreshID, when non-empty, is the

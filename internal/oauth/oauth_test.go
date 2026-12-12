@@ -560,6 +560,22 @@ func TestOAuth_RefreshReuseRevokesRotatedGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Revoked parent must be retained until the new refresh expiry (TTL-safe reuse detection).
+	parent, err := st.OAuthTokens().GetByHash(context.Background(), store.OAuthTokenKindRefresh, tokenhash.Hash(first.RefreshToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := st.OAuthTokens().GetByHash(context.Background(), store.OAuthTokenKindRefresh, tokenhash.Hash(second.RefreshToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parent.RevokedAt == nil {
+		t.Fatal("parent refresh should be revoked after rotation")
+	}
+	if !parent.ExpiresAt.Equal(child.ExpiresAt) {
+		t.Fatalf("parent expires_at=%v want child expires_at=%v (retain for TTL reuse detection)", parent.ExpiresAt, child.ExpiresAt)
+	}
+
 	// Replaying the old refresh token must fail and kill the rotated grant.
 	reuse, err := http.PostForm(base+"/oauth/token", url.Values{
 		"grant_type": {"refresh_token"}, "refresh_token": {first.RefreshToken}, "client_id": {clientID},

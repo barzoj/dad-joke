@@ -272,7 +272,7 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 	return nil
 }
 
-const oauthTokensTTLIndexName = "ttl_oauth_tokens_expires_at"
+const oauthTokensTTLIndexName = "ttl_oauth_tok_expires_at" // #nosec G101 -- index name, not a credential
 
 // ensureOAuthTokensTTL creates a TTL index on expires_at (expireAfterSeconds=0)
 // or reconciles it via collMod when an existing index differs.

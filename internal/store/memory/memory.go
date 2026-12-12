@@ -531,6 +531,21 @@ func (o oauthTokenStore) RevokeFamily(_ context.Context, refreshID string, at ti
 	return nil
 }
 
+func (o oauthTokenStore) RetainUntil(_ context.Context, id string, until time.Time) error {
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	tok, ok := o.s.oauthTokens[id]
+	if !ok {
+		return store.ErrNotFound
+	}
+	until = until.UTC()
+	if until.After(tok.ExpiresAt) {
+		tok.ExpiresAt = until
+		o.s.oauthTokens[id] = tok
+	}
+	return nil
+}
+
 func oauthFamilyIDs(tokens map[string]store.OAuthToken, root string) map[string]struct{} {
 	marked := map[string]struct{}{root: {}}
 	changed := true
