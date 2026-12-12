@@ -274,6 +274,122 @@ func TestMCP_ToolsListExactSet(t *testing.T) {
 	}
 }
 
+func TestMCP_ToolTitlesAndAnnotations(t *testing.T) {
+	t.Parallel()
+	boolPtr := func(v bool) *bool { return &v }
+
+	// Expected titles + annotations for every MCP tool. A new tool without a
+	// row here fails; a row whose wire values differ from tools/list fails.
+	type wantMeta struct {
+		Title           string
+		ReadOnlyHint    bool
+		DestructiveHint bool
+		IdempotentHint  bool
+		OpenWorldHint   bool
+	}
+	wantByName := map[string]wantMeta{
+		"list_machines": {
+			Title: "List machines", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
+		},
+		"get_machine": {
+			Title: "Get machine", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
+		},
+		"assign_policy": {
+			Title: "Assign policy", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false,
+		},
+		"run_script": {
+			Title: "Run script", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false,
+		},
+		"get_job": {
+			Title: "Get or cancel job", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false,
+		},
+		"list_events": {
+			Title: "List events", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
+		},
+		"list_facts": {
+			Title: "List facts", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
+		},
+		"get_usage": {
+			Title: "Get usage", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
+		},
+		"manage_agent_tokens": {
+			Title: "Manage agent tokens", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false,
+		},
+		"search_policy_catalog": {
+			Title: "Search policy catalog", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
+		},
+		"manage_profile": {
+			Title: "List or get profiles", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
+		},
+		"get_policy_status": {
+			Title: "Get policy status", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
+		},
+	}
+
+	wantNames := djmcp.ToolNames()
+	if len(wantByName) != len(wantNames) {
+		t.Fatalf("want table has %d tools, ToolNames has %d", len(wantByName), len(wantNames))
+	}
+	for _, name := range wantNames {
+		if _, ok := wantByName[name]; !ok {
+			t.Fatalf("ToolNames entry %q missing from annotation table", name)
+		}
+	}
+
+	st := memory.New()
+	_, pat := seedPAT(t, st, "mcp-ann-"+uuid.NewString()[:8])
+	base := startFullServer(t, st, server.Config{})
+	session := mcpConnect(t, base, pat, "")
+
+	listed, err := session.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Tools) != len(wantByName) {
+		t.Fatalf("tools/list returned %d tools, want %d", len(listed.Tools), len(wantByName))
+	}
+
+	seen := make(map[string]bool, len(listed.Tools))
+	for _, tool := range listed.Tools {
+		want, ok := wantByName[tool.Name]
+		if !ok {
+			t.Fatalf("unexpected tool %q in tools/list", tool.Name)
+		}
+		if seen[tool.Name] {
+			t.Fatalf("duplicate tool %q", tool.Name)
+		}
+		seen[tool.Name] = true
+
+		if strings.TrimSpace(tool.Title) == "" {
+			t.Fatalf("tool %q: empty title", tool.Name)
+		}
+		if tool.Title != want.Title {
+			t.Fatalf("tool %q: title=%q, want %q", tool.Name, tool.Title, want.Title)
+		}
+		if tool.Annotations == nil {
+			t.Fatalf("tool %q: missing annotations", tool.Name)
+		}
+		ann := tool.Annotations
+		if ann.ReadOnlyHint != want.ReadOnlyHint {
+			t.Fatalf("tool %q: readOnlyHint=%v, want %v", tool.Name, ann.ReadOnlyHint, want.ReadOnlyHint)
+		}
+		if ann.DestructiveHint == nil || *ann.DestructiveHint != want.DestructiveHint {
+			t.Fatalf("tool %q: destructiveHint=%v, want %v", tool.Name, ann.DestructiveHint, boolPtr(want.DestructiveHint))
+		}
+		if ann.IdempotentHint != want.IdempotentHint {
+			t.Fatalf("tool %q: idempotentHint=%v, want %v", tool.Name, ann.IdempotentHint, want.IdempotentHint)
+		}
+		if ann.OpenWorldHint == nil || *ann.OpenWorldHint != want.OpenWorldHint {
+			t.Fatalf("tool %q: openWorldHint=%v, want %v", tool.Name, ann.OpenWorldHint, boolPtr(want.OpenWorldHint))
+		}
+	}
+	for name := range wantByName {
+		if !seen[name] {
+			t.Fatalf("tools/list missing %q", name)
+		}
+	}
+}
+
 func TestMCP_AuthPATAndSession_Invalid401(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
