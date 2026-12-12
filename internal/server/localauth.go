@@ -146,10 +146,38 @@ func (c *ControlAPI) Login(ctx context.Context, req controlapi.LoginRequestObjec
 		}, nil
 	}
 
+	// Re-load after verify so a concurrent password reset cannot leave a session
+	// minted from the old hash with created_at after password_changed_at.
+	fresh, err := c.Store.Users().GetByID(ctx, user.TenantID, user.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return controlapi.Login401JSONResponse{
+				Code: "unauthorized", Message: "invalid email or password", RequestId: reqID,
+			}, nil
+		}
+		return controlapi.Login503JSONResponse{
+			Code: "unavailable", Message: "authentication backend unavailable", RequestId: reqID,
+		}, nil
+	}
+	if fresh.PasswordHash != hash {
+		return controlapi.Login401JSONResponse{
+			Code: "unauthorized", Message: "invalid email or password", RequestId: reqID,
+		}, nil
+	}
+	user = fresh
+
 	sess, raw, err := c.issueSession(ctx, user)
 	if err != nil {
 		return controlapi.Login500JSONResponse{
 			Code: "internal_error", Message: "session create failed", RequestId: reqID,
+		}, nil
+	}
+	// Hash re-check closes the window where confirm writes after IssueSession
+	// with a later created_at (password_changed_at alone would accept it).
+	if again, aerr := c.Store.Users().GetByID(ctx, user.TenantID, user.ID); aerr == nil && again.PasswordHash != hash {
+		_ = c.Store.Sessions().Revoke(ctx, sess.ID, c.now())
+		return controlapi.Login401JSONResponse{
+			Code: "unauthorized", Message: "invalid email or password", RequestId: reqID,
 		}, nil
 	}
 	body, err := toAuthSession(user, raw, sess.ExpiresAt)

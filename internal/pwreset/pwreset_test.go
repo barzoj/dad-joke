@@ -326,6 +326,7 @@ func TestService_ConfirmPasswordFailReleasesToken(t *testing.T) {
 		t.Fatalf("session must remain active: %v %+v", err, ses2)
 	}
 	st.ConfirmFailStep = ""
+	now = now.Add(time.Minute)
 	if err := svc.Confirm(context.Background(), tok, "password456", "password456"); err != nil {
 		t.Fatalf("token must remain usable after released claim: %v", err)
 	}
@@ -373,6 +374,7 @@ func TestService_ConfirmCleanupSkipStillRevokesViaPasswordChangedAt(t *testing.T
 	tok := extractToken(t, rec.Messages[0].Body)
 
 	st.ConfirmFailStep = "cleanup"
+	now = now.Add(time.Minute)
 	if err := svc.Confirm(context.Background(), tok, "password456", "password456"); err != nil {
 		t.Fatal(err)
 	}

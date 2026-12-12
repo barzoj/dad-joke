@@ -148,10 +148,10 @@ func (s *Service) Request(ctx context.Context, email string) error {
 
 // Confirm validates token + new password and commits via Store.ConfirmPasswordReset.
 // The password hash and password_changed_at are written in one user-document
-// update; sessions and OAuth tokens issued at or before that instant are rejected
-// at auth time (PATs and agent tokens unchanged). Physical session/OAuth cleanup
-// is best-effort. Password hashing runs before any durable consume so a hash
-// failure leaves the token usable.
+// update; sessions and OAuth tokens issued strictly before that instant are
+// rejected at auth time (PATs and agent tokens unchanged). Physical session/OAuth
+// cleanup is best-effort. Password hashing runs before any durable consume so a
+// hash failure leaves the token usable.
 func (s *Service) Confirm(ctx context.Context, rawToken, pass, confirm string) error {
 	if !s.Enabled() {
 		return ErrDisabled
@@ -198,12 +198,15 @@ func (s *Service) Confirm(ctx context.Context, rawToken, pass, confirm string) e
 		return fmt.Errorf("pwreset: hash password: %w", err)
 	}
 
+	// Stamp password_changed_at at commit time (after hashing) so the cutoff is
+	// as late as possible relative to concurrent logins.
+	at := s.now()
 	err = s.Store.ConfirmPasswordReset(ctx, store.PasswordResetConfirm{
 		TokenID:         tok.ID,
 		UserID:          user.ID,
 		TenantID:        user.TenantID,
 		NewPasswordHash: newHash,
-		At:              now,
+		At:              at,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) {

@@ -243,7 +243,7 @@ func (s *Server) handleSignupPost(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, s.clearCSRFCookie())
 
 	if hasAuthorize {
-		s.issueAuthCodeAndRedirect(w, r, client, p, user)
+		s.issueAuthCodeAndRedirect(w, r, client, p, user, user.PasswordHash)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

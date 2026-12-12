@@ -19,16 +19,18 @@ type User struct {
 	Email        string
 	PasswordHash string `json:"-"` // never serialize; argon2id at rest
 	// PasswordChangedAt is set whenever the password hash is replaced. Web
-	// sessions and OAuth access/refresh tokens with CreatedAt at or before this
-	// instant are rejected; PATs and agent tokens are unaffected. Nil means the
-	// password has never been changed via UpdatePasswordHash.
+	// sessions and OAuth access/refresh tokens with CreatedAt strictly before
+	// this instant are rejected; PATs and agent tokens are unaffected. Nil
+	// means the password has never been changed via UpdatePasswordHash.
 	PasswordChangedAt *time.Time `json:"-"`
 	CreatedAt         time.Time
 }
 
 // RejectsCredentialIssuedAt reports whether a web session or OAuth token
-// created at issuedAt must be rejected because the password changed at or after
-// that time. Reset tokens use the same cutoff.
+// created at issuedAt must be rejected because it was issued strictly before
+// password_changed_at. Equal timestamps are allowed so a login in the same
+// clock tick as confirm still works; concurrent old-password logins are closed
+// by re-checking PasswordHash after verify. Reset tokens use the same cutoff.
 func (u *User) RejectsCredentialIssuedAt(issuedAt time.Time) bool {
 	if u == nil || u.PasswordChangedAt == nil {
 		return false
@@ -37,7 +39,7 @@ func (u *User) RejectsCredentialIssuedAt(issuedAt time.Time) bool {
 	if changed.IsZero() {
 		return false
 	}
-	return !issuedAt.UTC().After(changed)
+	return issuedAt.UTC().Before(changed)
 }
 
 // Session is a revocable user login session. The raw secret is never persisted.

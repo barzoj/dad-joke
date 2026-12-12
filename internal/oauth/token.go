@@ -151,7 +151,16 @@ func (s *Server) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, err := s.store.Users().GetByID(r.Context(), old.TenantID, old.UserID)
-	if err != nil || user.RejectsCredentialIssuedAt(old.CreatedAt) {
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			_ = s.store.OAuthTokens().RevokeFamily(r.Context(), old.ID, now)
+			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token revoked or expired")
+			return
+		}
+		writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "authentication unavailable")
+		return
+	}
+	if user.RejectsCredentialIssuedAt(old.CreatedAt) {
 		_ = s.store.OAuthTokens().RevokeFamily(r.Context(), old.ID, now)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token revoked or expired")
 		return

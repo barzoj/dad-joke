@@ -262,8 +262,8 @@ func TestUserRejectsCredentialIssuedAt(t *testing.T) {
 	if !u.RejectsCredentialIssuedAt(changed.Add(-time.Second)) {
 		t.Fatal("before")
 	}
-	if !u.RejectsCredentialIssuedAt(changed) {
-		t.Fatal("equal")
+	if u.RejectsCredentialIssuedAt(changed) {
+		t.Fatal("equal must be allowed")
 	}
 	if u.RejectsCredentialIssuedAt(changed.Add(time.Second)) {
 		t.Fatal("after")
