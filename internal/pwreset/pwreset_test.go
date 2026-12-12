@@ -113,6 +113,46 @@ func TestService_RequestUnknownAndKnown(t *testing.T) {
 	}
 }
 
+func TestService_ConcurrentRequestsLeaveLatestUsable(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	rec := &mailer.RecordingMailer{}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	svc := newSvc(t, st, rec, &now)
+	email := "race-" + uuid.NewString()[:8] + "@example.com"
+	if _, err := createuser.Run(context.Background(), st, email, "password123", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 8
+	errCh := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			errCh <- svc.Request(context.Background(), email)
+		}()
+	}
+	for i := 0; i < n; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(rec.Messages) == 0 {
+		t.Fatal("expected at least one email")
+	}
+	// At least one emailed token must still confirm (ReplaceUnused is atomic).
+	var confirmed bool
+	for _, msg := range rec.Messages {
+		tok := extractToken(t, msg.Body)
+		if err := svc.Confirm(context.Background(), tok, "password456", "password456"); err == nil {
+			confirmed = true
+			break
+		}
+	}
+	if !confirmed {
+		t.Fatal("concurrent requests must leave at least one usable token")
+	}
+}
+
 func TestService_RequestUnknownMintsToken(t *testing.T) {
 	t.Parallel()
 	st := memory.New()
@@ -349,4 +389,7 @@ func (f failingResetCreate) MarkUsed(ctx context.Context, id string, at time.Tim
 }
 func (f failingResetCreate) InvalidateUnusedForUser(ctx context.Context, userID string, at time.Time, exceptID string) error {
 	return f.inner.InvalidateUnusedForUser(ctx, userID, at, exceptID)
+}
+func (f failingResetCreate) ReplaceUnused(context.Context, *store.PasswordResetToken) error {
+	return f.err
 }

@@ -219,6 +219,9 @@ func (f failingPWResetCreate) MarkUsed(ctx context.Context, id string, at time.T
 func (f failingPWResetCreate) InvalidateUnusedForUser(ctx context.Context, userID string, at time.Time, exceptID string) error {
 	return f.inner.InvalidateUnusedForUser(ctx, userID, at, exceptID)
 }
+func (f failingPWResetCreate) ReplaceUnused(context.Context, *store.PasswordResetToken) error {
+	return f.err
+}
 
 func TestPasswordReset_DisabledWithoutMailer(t *testing.T) {
 	t.Parallel()

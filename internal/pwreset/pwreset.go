@@ -129,13 +129,10 @@ func (s *Service) Request(ctx context.Context, email string) error {
 		ExpiresAt: now.Add(s.ttl()),
 		CreatedAt: now,
 	}
-	if err := s.Store.PasswordResets().Create(ctx, tok); err != nil {
+	// Atomic invalidate-prior + create avoids concurrent requests killing each other's tokens.
+	if err := s.Store.PasswordResets().ReplaceUnused(ctx, tok); err != nil {
 		s.logf("pwreset: store token: %v", err)
 		return nil
-	}
-	if err := s.Store.PasswordResets().InvalidateUnusedForUser(ctx, user.ID, now, tok.ID); err != nil {
-		s.logf("pwreset: invalidate prior: %v", err)
-		// Token already stored; still attempt delivery below.
 	}
 
 	link := s.ResetURL(raw)

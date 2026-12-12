@@ -450,6 +450,42 @@ func (p passwordResetStore) InvalidateUnusedForUser(_ context.Context, userID st
 	return nil
 }
 
+func (p passwordResetStore) ReplaceUnused(_ context.Context, t *store.PasswordResetToken) error {
+	if t == nil || t.UserID == "" || t.TenantID == "" || t.TokenHash == "" {
+		return store.ErrInvalid
+	}
+	p.s.mu.Lock()
+	defer p.s.mu.Unlock()
+	if _, ok := p.s.passwordResetHash[t.TokenHash]; ok {
+		return store.ErrConflict
+	}
+	ts := t.CreatedAt.UTC()
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	for id, tok := range p.s.passwordResets {
+		if tok.UserID != t.UserID || tok.UsedAt != nil {
+			continue
+		}
+		tok.UsedAt = &ts
+		p.s.passwordResets[id] = tok
+	}
+	cp := *t
+	if cp.ID == "" {
+		cp.ID = uuid.NewString()
+	}
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = ts
+	}
+	if _, ok := p.s.passwordResets[cp.ID]; ok {
+		return store.ErrConflict
+	}
+	p.s.passwordResets[cp.ID] = cp
+	p.s.passwordResetHash[cp.TokenHash] = cp.ID
+	*t = cp
+	return nil
+}
+
 // ConfirmPasswordReset applies mark-used, password update, other-token
 // invalidation, and session/OAuth revocation under one lock. On any failure
 // (including ConfirmFailStep) all mutations are rolled back.

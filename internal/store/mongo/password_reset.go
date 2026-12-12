@@ -85,3 +85,47 @@ func (p passwordResetStore) InvalidateUnusedForUser(ctx context.Context, userID 
 	)
 	return err
 }
+
+func (p passwordResetStore) ReplaceUnused(ctx context.Context, t *store.PasswordResetToken) error {
+	if t == nil || t.UserID == "" || t.TenantID == "" || t.TokenHash == "" {
+		return store.ErrInvalid
+	}
+	sess, err := p.s.client.StartSession()
+	if err != nil {
+		return err
+	}
+	defer sess.EndSession(ctx)
+
+	_, err = sess.WithTransaction(ctx, func(sc context.Context) (any, error) {
+		return nil, p.replaceUnusedOps(sc, t)
+	})
+	if err == nil {
+		return nil
+	}
+	if isTransactionUnsupported(err) {
+		// Ordered fallback: invalidate then create. Concurrent callers may both
+		// succeed (two live tokens) but cannot mutually kill each other's inserts.
+		return p.replaceUnusedOps(ctx, t)
+	}
+	return err
+}
+
+func (p passwordResetStore) replaceUnusedOps(ctx context.Context, t *store.PasswordResetToken) error {
+	cp := *t
+	if cp.ID == "" {
+		cp.ID = uuid.NewString()
+	}
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = time.Now().UTC()
+	}
+	at := cp.CreatedAt.UTC()
+	if err := p.InvalidateUnusedForUser(ctx, cp.UserID, at, ""); err != nil {
+		return err
+	}
+	_, err := p.s.coll(collPasswordResets).InsertOne(ctx, passwordResetToDoc(&cp))
+	if err != nil {
+		return mapWriteError(err)
+	}
+	*t = cp
+	return nil
+}

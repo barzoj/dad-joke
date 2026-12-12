@@ -60,6 +60,10 @@ type PasswordResetStore interface {
 	// InvalidateUnusedForUser marks every unused token for userID as used (at).
 	// When exceptID is non-empty that token is left unused.
 	InvalidateUnusedForUser(ctx context.Context, userID string, at time.Time, exceptID string) error
+	// ReplaceUnused invalidates every unused token for t.UserID, then creates t.
+	// Implementations hold a lock / transaction so concurrent callers cannot
+	// mutually invalidate each other's newly created tokens.
+	ReplaceUnused(ctx context.Context, t *PasswordResetToken) error
 }
 
 // PasswordResetConfirm is the atomic password-reset commit payload.
