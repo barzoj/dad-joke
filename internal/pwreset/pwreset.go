@@ -148,7 +148,7 @@ func (s *Service) Request(ctx context.Context, email string) error {
 
 // Confirm validates token + new password and commits via Store.ConfirmPasswordReset.
 // The password hash and password_changed_at are written in one user-document
-// update; sessions and OAuth tokens issued strictly before that instant are
+// update; sessions and OAuth tokens issued at or before that instant are
 // rejected at auth time (PATs and agent tokens unchanged). Physical session/OAuth
 // cleanup is best-effort. Password hashing runs before any durable consume so a
 // hash failure leaves the token usable.

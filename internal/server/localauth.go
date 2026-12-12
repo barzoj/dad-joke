@@ -172,9 +172,21 @@ func (c *ControlAPI) Login(ctx context.Context, req controlapi.LoginRequestObjec
 			Code: "internal_error", Message: "session create failed", RequestId: reqID,
 		}, nil
 	}
-	// Hash re-check closes the window where confirm writes after IssueSession
-	// with a later created_at (password_changed_at alone would accept it).
-	if again, aerr := c.Store.Users().GetByID(ctx, user.TenantID, user.ID); aerr == nil && again.PasswordHash != hash {
+	// Post-mint re-check must fail closed: a lookup blip would otherwise leave a
+	// credential that can outrun password_changed_at if confirm commits next.
+	again, aerr := c.Store.Users().GetByID(ctx, user.TenantID, user.ID)
+	if aerr != nil {
+		_ = c.Store.Sessions().Revoke(ctx, sess.ID, c.now())
+		if errors.Is(aerr, store.ErrNotFound) {
+			return controlapi.Login401JSONResponse{
+				Code: "unauthorized", Message: "invalid email or password", RequestId: reqID,
+			}, nil
+		}
+		return controlapi.Login503JSONResponse{
+			Code: "unavailable", Message: "authentication backend unavailable", RequestId: reqID,
+		}, nil
+	}
+	if again.PasswordHash != hash {
 		_ = c.Store.Sessions().Revoke(ctx, sess.ID, c.now())
 		return controlapi.Login401JSONResponse{
 			Code: "unauthorized", Message: "invalid email or password", RequestId: reqID,
@@ -261,7 +273,7 @@ func (c *ControlAPI) GetMe(ctx context.Context, _ controlapi.GetMeRequestObject)
 }
 
 func (c *ControlAPI) issueSession(ctx context.Context, user *store.User) (*store.Session, string, error) {
-	return createuser.IssueSession(ctx, c.Store, user, c.now(), createuser.SessionTTL)
+	return createuser.IssueSession(ctx, c.Store, user, user.CredentialIssueTime(c.now()), createuser.SessionTTL)
 }
 
 func (c *ControlAPI) recordLoginFailure(keys ...string) {

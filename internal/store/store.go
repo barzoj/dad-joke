@@ -363,11 +363,11 @@ type Store interface {
 	// ConfirmPasswordReset claims the reset token (conditional unused→used), then
 	// writes the new password hash and password_changed_at in one single-document
 	// update. Correctness rests on that write: sessions and OAuth tokens issued
-	// strictly before password_changed_at are rejected at auth time; other reset
-	// tokens created before that instant are also invalid. Physical cleanup
-	// (invalidate other tokens, revoke sessions/OAuth) is best-effort and never
-	// fails the confirm. If the password write fails, the token is released with
-	// a conditional UnmarkUsed; if that release also fails, an error is returned
-	// (password unchanged; user can request a new link).
+	// at or before password_changed_at are rejected at auth time; other reset
+	// tokens created at or before that instant are also invalid. New credentials
+	// should use User.CredentialIssueTime so post-reset login clears the cutoff.
+	// Physical cleanup is best-effort and never fails the confirm. If the
+	// password write fails, the token is released with UnmarkUsed; if that
+	// release also fails, an error is returned (password unchanged).
 	ConfirmPasswordReset(ctx context.Context, c PasswordResetConfirm) error
 }

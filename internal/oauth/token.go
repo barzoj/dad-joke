@@ -84,6 +84,20 @@ func (s *Server) tokenAuthorizationCode(w http.ResponseWriter, r *http.Request) 
 		writeOAuthError(w, http.StatusBadRequest, "invalid_target", "resource mismatch")
 		return
 	}
+	user, err := s.store.Users().GetByID(r.Context(), code.TenantID, code.UserID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "invalid authorization code")
+			return
+		}
+		writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "authentication unavailable")
+		return
+	}
+	if user.RejectsCredentialIssuedAt(code.CreatedAt) {
+		_ = s.store.OAuthAuthCodes().MarkUsed(r.Context(), code.ID, now, "")
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "invalid authorization code")
+		return
+	}
 
 	// Pre-allocate refresh id and bind it atomically with MarkUsed so a concurrent
 	// replay can always revoke the winning grant's family.

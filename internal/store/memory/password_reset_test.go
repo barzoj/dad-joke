@@ -262,13 +262,20 @@ func TestUserRejectsCredentialIssuedAt(t *testing.T) {
 	if !u.RejectsCredentialIssuedAt(changed.Add(-time.Second)) {
 		t.Fatal("before")
 	}
-	if u.RejectsCredentialIssuedAt(changed) {
-		t.Fatal("equal must be allowed")
+	if !u.RejectsCredentialIssuedAt(changed) {
+		t.Fatal("equal")
 	}
 	if u.RejectsCredentialIssuedAt(changed.Add(time.Second)) {
 		t.Fatal("after")
 	}
 	if (&store.User{}).RejectsCredentialIssuedAt(changed) {
 		t.Fatal("nil cutoff")
+	}
+	if got := u.CredentialIssueTime(changed); !got.After(changed) {
+		t.Fatalf("CredentialIssueTime must be after cutoff, got %v", got)
+	}
+	later := changed.Add(time.Second)
+	if got := u.CredentialIssueTime(later); !got.Equal(later) {
+		t.Fatalf("CredentialIssueTime later: got %v want %v", got, later)
 	}
 }

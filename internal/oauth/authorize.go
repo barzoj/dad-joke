@@ -134,7 +134,7 @@ func (s *Server) issueAuthCodeAndRedirect(w http.ResponseWriter, r *http.Request
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "code issue failed")
 		return
 	}
-	now := s.now()
+	now := user.CredentialIssueTime(s.now())
 	scope := p.Scope
 	if scope == "" {
 		scope = defaultScope
@@ -157,7 +157,19 @@ func (s *Server) issueAuthCodeAndRedirect(w http.ResponseWriter, r *http.Request
 		writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "code store failed")
 		return
 	}
-	if again, aerr := s.store.Users().GetByID(r.Context(), user.TenantID, user.ID); aerr == nil && again.PasswordHash != verifiedHash {
+	again, aerr := s.store.Users().GetByID(r.Context(), user.TenantID, user.ID)
+	if aerr != nil {
+		_ = s.store.OAuthAuthCodes().MarkUsed(r.Context(), code.ID, now, "")
+		if errors.Is(aerr, store.ErrNotFound) {
+			csrf, _ := newCSRF()
+			http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
+			s.renderLogin(w, loginViewFromParams(client, p, csrf, "invalid email or password", s.allowSignup, s.passwordResetEnabled()))
+			return
+		}
+		writeOAuthError(w, http.StatusServiceUnavailable, "server_error", "authentication unavailable")
+		return
+	}
+	if again.PasswordHash != verifiedHash {
 		_ = s.store.OAuthAuthCodes().MarkUsed(r.Context(), code.ID, now, "")
 		csrf, _ := newCSRF()
 		http.SetCookie(w, s.csrfCookie(csrf, s.now().Add(csrfTTL)))
