@@ -237,6 +237,82 @@ func TestOAuthForgotReset_StandaloneLanding(t *testing.T) {
 	}
 }
 
+func TestOAuthReset_InvalidAuthorizeParamsStillShowsForm(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	rec := &mailer.RecordingMailer{}
+	public := "http://oauth.test.invalid"
+	secure := false
+	base, _ := startOAuthServerCfg(t, st, server.Config{
+		PublicBaseURL: public,
+		CookieSecure:  &secure,
+		Mailer:        rec,
+	})
+	email := "bad-oauth-" + uuid.NewString()[:8] + "@example.com"
+	seedUser(t, st, email, "password123")
+
+	jar, _ := cookiejar.New(nil)
+	c := &http.Client{Jar: jar}
+	g1, err := c.Get(base + "/oauth/forgot-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := io.ReadAll(g1.Body)
+	_ = g1.Body.Close()
+	csrf := formValue(string(b1), "csrf")
+	posted, err := c.PostForm(base+"/oauth/forgot-password", url.Values{"csrf": {csrf}, "email": {email}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = posted.Body.Close()
+	tok := extractResetToken(t, rec.Messages[0].Body)
+
+	// Stale/invalid authorize params must not block the reset form (no JSON error).
+	badQ := url.Values{
+		"token": {tok}, "client_id": {"not-a-real-client"},
+		"redirect_uri": {"http://evil.example/cb"}, "response_type": {"code"},
+		"code_challenge": {"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+		"code_challenge_method": {"S256"}, "resource": {public + "/mcp"}, "scope": {"mcp"},
+	}
+	r1, err := c.Get(base + "/oauth/reset-password?" + badQ.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, _ := io.ReadAll(r1.Body)
+	_ = r1.Body.Close()
+	body := string(rb)
+	if r1.StatusCode != 200 {
+		t.Fatalf("status=%d body=%s", r1.StatusCode, body)
+	}
+	if strings.HasPrefix(strings.TrimSpace(body), "{") {
+		t.Fatalf("want HTML reset form, got JSON: %s", body)
+	}
+	if !strings.Contains(body, "Set new password") {
+		t.Fatalf("expected reset form: %s", body)
+	}
+	if formValue(body, "client_id") != "" || hasBareAuthorize(body) {
+		t.Fatalf("invalid authorize params must fall back to standalone: %s", body)
+	}
+	rcsrf := formValue(body, "csrf")
+	r2, err := c.PostForm(base+"/oauth/reset-password", url.Values{
+		"csrf": {rcsrf}, "token": {tok},
+		"password": {"password456"}, "password_confirm": {"password456"},
+		"client_id": {"not-a-real-client"}, "redirect_uri": {"http://evil.example/cb"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2b, _ := io.ReadAll(r2.Body)
+	_ = r2.Body.Close()
+	success := string(r2b)
+	if r2.StatusCode != 200 || !strings.Contains(success, "Password updated") {
+		t.Fatalf("reset with bad oauth params status=%d body=%s", r2.StatusCode, success)
+	}
+	if strings.Contains(success, "/oauth/authorize") || hasMetaRefresh(success) {
+		t.Fatalf("standalone fallback success: %s", success)
+	}
+}
+
 func TestOAuthForgot_DisabledWithoutMailer(t *testing.T) {
 	t.Parallel()
 	st := memory.New()

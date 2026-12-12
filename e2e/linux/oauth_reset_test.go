@@ -605,7 +605,9 @@ func mergeForm(auth, extra url.Values) url.Values {
 func TestE2E_PasswordReset_Negatives(t *testing.T) {
 	st := openStore(t)
 	rec := &mailer.RecordingMailer{}
-	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	// Use wall-clock-aligned injectable time so csrfCookie MaxAge (from time.Until)
+	// stays healthy; only advance for the expired-token case below.
+	now := time.Now().UTC().Truncate(time.Second)
 	clock := &now
 	base := startLiveServerOAuth(t, st, rec, clock)
 
@@ -782,6 +784,26 @@ func TestE2E_PasswordReset_Negatives(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(expBody), "invalid") && !strings.Contains(strings.ToLower(expBody), "expired") {
 		t.Fatalf("expired token missing form error: %s", expBody)
+	}
+
+	// Invalid authorize params on a reset URL must still show the HTML form
+	// (standalone fallback), never authorize JSON / client redirect.
+	badGet, err := c.Get(base + "/oauth/reset-password?" + url.Values{
+		"token": {"deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"},
+		"client_id": {"missing-client"}, "redirect_uri": {redir},
+		"code_challenge": {challenge}, "code_challenge_method": {"S256"},
+		"resource": {resource}, "scope": {"mcp"},
+	}.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	badBody := readBody(t, badGet)
+	assertHTMLNotJSONError(t, badGet.StatusCode, badBody)
+	if badGet.StatusCode != 200 || !strings.Contains(badBody, "Set new password") {
+		t.Fatalf("invalid authorize params must still show reset form: %d %s", badGet.StatusCode, badBody)
+	}
+	if htmlFormValue(badBody, "client_id") != "" {
+		t.Fatalf("invalid authorize must drop OAuth resume fields: %s", badBody)
 	}
 }
 

@@ -74,6 +74,9 @@ func TestService_EnabledAndResetURL(t *testing.T) {
 	if parsed.Query().Get("token") != "abc" || parsed.Query().Get("client_id") != "cid" || parsed.Query().Get("state") != "s1" {
 		t.Fatalf("extra query url=%q", u2)
 	}
+	if !strings.HasPrefix(parsed.RawQuery, "token=abc&") {
+		t.Fatalf("token must be first query key: %q", parsed.RawQuery)
+	}
 }
 
 func TestService_RequestUnknownAndKnown(t *testing.T) {

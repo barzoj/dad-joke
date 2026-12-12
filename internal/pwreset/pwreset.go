@@ -90,22 +90,28 @@ func (s *Service) mintToken() (raw, hash string, err error) {
 
 // ResetURL builds the HTML set-password URL for rawToken.
 // Optional extra query values (already validated by the caller, e.g. pending
-// OAuth authorize params) are appended; "token" in extra is ignored.
+// OAuth authorize params) are appended after token; "token" in extra is ignored.
+// token is always the first query key so long authorize fields cannot push it
+// past SMTP line-length truncations.
 func (s *Service) ResetURL(rawToken string, extra ...url.Values) string {
 	base := strings.TrimRight(strings.TrimSpace(s.PublicBaseURL), "/")
-	q := url.Values{}
-	q.Set("token", rawToken)
-	if len(extra) > 0 {
-		for k, vs := range extra[0] {
-			if k == "token" {
-				continue
-			}
-			for _, v := range vs {
-				q.Add(k, v)
-			}
+	link := base + "/oauth/reset-password?token=" + url.QueryEscape(rawToken)
+	if len(extra) == 0 || len(extra[0]) == 0 {
+		return link
+	}
+	eq := url.Values{}
+	for k, vs := range extra[0] {
+		if k == "token" {
+			continue
+		}
+		for _, v := range vs {
+			eq.Add(k, v)
 		}
 	}
-	return base + "/oauth/reset-password?" + q.Encode()
+	if enc := eq.Encode(); enc != "" {
+		link += "&" + enc
+	}
+	return link
 }
 
 // Request starts a reset for email. Response must not reveal whether email exists
