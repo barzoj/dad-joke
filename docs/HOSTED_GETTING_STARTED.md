@@ -156,7 +156,7 @@ Some clients (or older builds) only accept a fixed HTTP header instead of OAuth:
 }
 ```
 
-Creating a `dj_pat_…` today requires the HTTP API after you already have a parent session (see [self-host quickstart — Issue a PAT](SELF_HOST_QUICKSTART.md#3-issue-a-pat)). There is no parent web page or MCP tool that mints a PAT. Prefer OAuth in step 3 whenever the client offers it.
+Create, list, and revoke personal access tokens on the parent page **`/account/tokens`** (sign in at `/account/login` if needed). The raw `dj_pat_…` value is shown once at creation; later views show only the non-secret prefix. There is no MCP tool that mints a PAT. Prefer OAuth in step 3 whenever the client offers it. Advanced operators can still call `POST /v1/api-keys` with a session (see [self-host quickstart — Issue a PAT](SELF_HOST_QUICKSTART.md#3-issue-a-pat)).
 
 ---
 
@@ -169,4 +169,4 @@ Creating a `dj_pat_…` today requires the HTTP API after you already have a par
 | [README — Install the Windows agent](../README.md#install-the-windows-agent) | Download, verify, flags, uninstall |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Design invariants |
 
-Automated coverage of this hosted server-side path (standalone `/oauth/signup` → OAuth connect → MCP `manage_agent_tokens` → `list_machines`, plus related OAuth/reset/self-host cases): `go test -tags=e2e ./e2e/linux/...` and `./scripts/smoke-e2e.sh`.
+Automated coverage of this hosted server-side path (standalone `/oauth/signup` → OAuth connect → MCP `manage_agent_tokens` → `list_machines`, parent `/account/tokens` PAT journey, plus related OAuth/reset/self-host cases): `go test -tags=e2e ./e2e/linux/...` and `./scripts/smoke-e2e.sh`.

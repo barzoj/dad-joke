@@ -20,7 +20,7 @@ When email/password auth is used, the control plane stores:
 - Optional `password_changed_at` when a password is replaced
 - Revocable **sessions** (`dj_ses_…`, hashed at rest)
 - Optional **OAuth** clients, auth codes, and opaque access/refresh tokens (`dj_oat_…` / `dj_ort_…`, hashed at rest) when `DAD_JOKE_PUBLIC_BASE_URL` is set
-- **API keys** (`dj_pat_…`) and **agent tokens** (`dj_agt_…`): SHA-256 hash + non-secret prefix only after creation; the raw secret is returned once on `201 Created`
+- **API keys** (`dj_pat_…`) and **agent tokens** (`dj_agt_…`): SHA-256 hash + non-secret prefix only after creation; the raw secret is returned once on `201 Created` (HTTP) or once on the parent `/account/tokens` create response (HTML)
 
 Signup and password reset are env-gated (see [Signup and password reset](#signup-and-password-reset)).
 

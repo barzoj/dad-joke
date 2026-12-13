@@ -211,6 +211,7 @@ func New(cfg Config) (*Server, error) {
 		PasswordReset:      pwResetSvc,
 		FactsRetentionDays: cfg.FactsRetentionDays,
 	}
+	control.MountAccountPages(root)
 	agent := &AgentAPI{
 		Store:              cfg.Store,
 		Audit:              auditLogger,

@@ -26,7 +26,7 @@ They cannot cross tenants. Agent tokens cannot call ControlAPI or MCP.
 
 ## MCP tools (exactly 12)
 
-Streamable HTTP endpoint: `/mcp`. Auth: Bearer `dj_pat_…`, session `dj_ses_…` / `dj_session` cookie, or OAuth access `dj_oat_…` when OAuth is enabled. Each tool publishes MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
+Streamable HTTP endpoint: `/mcp`. Auth: Bearer `dj_pat_…`, session `dj_ses_…` / `dj_session` cookie, or OAuth access `dj_oat_…` when OAuth is enabled. Parents mint and revoke PATs on `/account/tokens` (not via MCP). Each tool publishes MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
 
 <!-- docs-drift:mcp-tools -->
 
