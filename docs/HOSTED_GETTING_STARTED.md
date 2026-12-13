@@ -59,11 +59,11 @@ If you somehow start connect before signup, the authorize page may show **No acc
 
 ## 3. Connect your assistant
 
-Paste this MCP server URL into your assistant (labels in the client vary; the repo does not ship Claude, ChatGPT, or Cursor screens):
+Install **`io.github.barzoj/dad-joke`** from the [official MCP Registry](https://registry.modelcontextprotocol.io) when your client supports registry install, or paste this MCP server URL (labels in the client vary; the repo does not ship Claude, ChatGPT, or Cursor screens):
 
 `https://dj.barzoj.co/mcp`
 
-Prefer **OAuth** (browser sign-in) for every client that supports remote-MCP OAuth. The hosted service is its own OAuth server for that MCP URL: clients can discover metadata, register as a public client, and complete authorize + token in the browser. No third-party login provider is required.
+Prefer **OAuth** (browser sign-in) for every client that supports remote-MCP OAuth. The hosted service is its own OAuth server for that MCP URL: clients can discover metadata (including from a `401` `WWW-Authenticate` challenge), register as a public client, and complete authorize + token in the browser. No third-party login provider is required.
 
 | Client | How this guide treats it |
 | --- | --- |
@@ -165,8 +165,9 @@ Create, list, and revoke personal access tokens on the parent page **`/account/t
 | Doc | When |
 | --- | --- |
 | [Self-host quickstart](SELF_HOST_QUICKSTART.md) | You run Docker Compose / prod Caddy yourself |
-| [README — Connect an MCP client](../README.md#connect-an-mcp-client) | Full MCP auth notes and tool list |
+| [README — Connect an MCP client](../README.md#connect-an-mcp-client) | Registry install, OAuth, Advanced PAT, tool list |
 | [README — Install the Windows agent](../README.md#install-the-windows-agent) | Download, verify, flags, uninstall |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Design invariants |
+| [`server.json`](../server.json) | Official MCP Registry metadata for `io.github.barzoj/dad-joke` |
 
-Automated coverage of this hosted server-side path (standalone `/oauth/signup` → OAuth connect → MCP `manage_agent_tokens` → `list_machines`, parent `/account/tokens` PAT journey, plus related OAuth/reset/self-host cases): `go test -tags=e2e ./e2e/linux/...` and `./scripts/smoke-e2e.sh`.
+Automated coverage of this hosted server-side path (standalone `/oauth/signup` → OAuth connect → MCP `manage_agent_tokens` → `list_machines`, parent `/account/tokens` PAT journey, registry client-config auth (401/`WWW-Authenticate`, PAT, bad PAT), plus related OAuth/reset/self-host cases): `go test -tags=e2e ./e2e/linux/...` and `./scripts/smoke-e2e.sh`.

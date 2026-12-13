@@ -24,4 +24,4 @@ What exists on `main` today. Parent-readable summary: [`README.md`](../README.md
 
 Streamable HTTP at `/mcp` with twelve tools (each with a human `title` and MCP annotations: `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`): `list_machines`, `get_machine`, `assign_policy`, `run_script`, `get_job`, `list_events`, `list_facts`, `get_usage`, `manage_agent_tokens`, `search_policy_catalog`, `manage_profile`, `get_policy_status`.
 
-Optional OAuth 2.1 + PKCE (own authorization server) when `DAD_JOKE_PUBLIC_BASE_URL` is set; bearer PAT/session auth always remains available. Full MCP contract: [`ARCHITECTURE.md`](ARCHITECTURE.md#remote-mcp-streamable-http).
+Optional OAuth 2.1 + PKCE (own authorization server) when `DAD_JOKE_PUBLIC_BASE_URL` is set — preferred for clients that support it; bearer PAT/session auth remains available (Advanced). The hosted offer is listed in the official MCP Registry as `io.github.barzoj/dad-joke` (`server.json`; published on each `v*` release). Full MCP contract: [`ARCHITECTURE.md`](ARCHITECTURE.md#remote-mcp-streamable-http).

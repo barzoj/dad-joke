@@ -394,6 +394,31 @@ jobs:
       - name: Release promote self-test
         run: ./scripts/release-promote_test.sh
 
+      - name: MCP server.json version substitution self-test
+        run: ./scripts/mcp-server-json-version_test.sh
+
+      - name: Install cosign (mcp-publisher verify)
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Validate MCP Registry server.json (pinned schema + publisher)
+        env:
+          # Keep in sync with scripts/mcp-registry-validate.sh defaults and release.yml.
+          MCP_PUBLISHER_VERSION: v1.8.26
+          MCP_SERVER_SCHEMA_URL: https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json
+          MCP_SERVER_SCHEMA_SHA256: 3fba09590c99f61735d234822279f4223fab9e300c0a81e81c91ab62a4114de0
+        run: |
+          set -euo pipefail
+          ./scripts/mcp-registry-validate.sh
+          # Also validate a release-shaped rewrite (version from tag).
+          tmp="$(mktemp -d)"
+          ./scripts/mcp-server-json-version.sh v1.2.3 server.json "${tmp}/server.json"
+          ./scripts/mcp-registry-validate.sh "${tmp}/server.json"
+          # Negative: template version must not pass tag rewrite.
+          if ./scripts/mcp-server-json-version.sh v0.0.0 server.json "${tmp}/bad.json" 2>/dev/null; then
+            echo "expected v0.0.0 rewrite to fail" >&2
+            exit 1
+          fi
+
   coverage:
     name: Coverage (linux-amd64)
     runs-on: ubuntu-latest

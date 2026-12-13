@@ -55,6 +55,8 @@ Stable public pages for directory forms: [`PRIVACY.md`](../PRIVACY.md), [`SAFETY
 ./scripts/docs-check_test.sh
 ./scripts/no-leak-check.sh
 ./scripts/release-promote_test.sh
+./scripts/mcp-server-json-version_test.sh
+MCP_REGISTRY_SKIP_PUBLISHER=1 ./scripts/mcp-registry-validate.sh
 go test ./internal/publicdocs/...
 ```
 
