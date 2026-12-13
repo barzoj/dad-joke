@@ -38,7 +38,7 @@ The Windows agent uploads append-only **facts** to AgentAPI `POST /v1/facts`. Cu
 - `proc.sample` — per-user process samples (feeds usage buckets `app:<exe>`)
 - `fg.sample` — foreground window samples: executable path/name, PID, **window title** (truncated to 256 runes), and raw idle seconds
 - `policy.result` / `policy.drift` — policy apply / drift markers (`dur_s` must be 0)
-- Other marker kinds the agent may emit (for example queue/session restart markers)
+- Other marker kinds the agent may emit (for example `queue.dropped`, `session.restarted`)
 
 ControlAPI `GET /v1/machines/{machine_id}/facts` and MCP `list_facts` return raw facts for a required `[from,to)` range (including window titles when present). Daily usage aggregates live in `usage_daily` (per-exe `seconds` / `fg_seconds`) and are **not** expired by the facts TTL.
 

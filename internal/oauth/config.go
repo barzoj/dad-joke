@@ -12,16 +12,24 @@ import (
 )
 
 const (
-	defaultScope             = "mcp"
-	authCodeTTL              = 5 * time.Minute
-	accessTokenTTL           = time.Hour
-	refreshTokenTTL          = 30 * 24 * time.Hour
+	defaultScope = "mcp"
+	authCodeTTL  = 5 * time.Minute
+	// AccessTokenTTL is the opaque OAuth access-token lifetime (docs/CI pin).
+	AccessTokenTTL = time.Hour
+	// RefreshTokenTTL is the opaque OAuth refresh-token lifetime (docs/CI pin).
+	RefreshTokenTTL          = 30 * 24 * time.Hour
 	csrfCookieName           = "dj_oauth_csrf"
 	csrfTTL                  = 30 * time.Minute
 	maxRedirectURIsPerClient = 16
 	maxClientNameLen         = 128
 	maxRedirectURILen        = 2048
 	maxScopeLen              = 64
+)
+
+// Unexported aliases keep existing call sites readable.
+const (
+	accessTokenTTL  = AccessTokenTTL
+	refreshTokenTTL = RefreshTokenTTL
 )
 
 // Config configures the OAuth authorization server.

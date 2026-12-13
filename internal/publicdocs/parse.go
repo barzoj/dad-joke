@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -13,11 +14,14 @@ var (
 	mcpRowRe = regexp.MustCompile(
 		`\|\s*` + "`" + `([a-z_]+)` + "`" + `\s*\|\s*([^|]+)\s*\|\s*(true|false)\s*\|\s*(true|false)\s*\|\s*(true|false)\s*\|`,
 	)
-	factsValidRe = regexp.MustCompile(`(?i)valid[^0-9]*(\d+)\.\.(\d+)`)
-	pwResetTTLRe = regexp.MustCompile(`(?i)(?:default\s+lifetime\s+\*\*|default\s+\*\*|default\s+` + "`" + `)(\d+[smhd])`)
-	boldIntRe    = regexp.MustCompile(`\*\*(\d+)\*\*`)
-	boldDurRe    = regexp.MustCompile(`\*\*(\d+[smhd])\*\*|` + "`" + `(\d+[smhd])` + "`")
-	anyIntRe     = regexp.MustCompile(`\d+`)
+	factsValidRe   = regexp.MustCompile(`(?i)valid[^0-9]*(\d+)\.\.(\d+)`)
+	pwResetRangeRe = regexp.MustCompile("(?i)valid\\s+`([^`]+)`\\.\\.`([^`]+)`")
+	pwResetTTLRe   = regexp.MustCompile(`(?i)(?:default\s+lifetime\s+\*\*|default\s+\*\*|default\s+` + "`" + `)(\d+[smhd])`)
+	boldIntRe      = regexp.MustCompile(`\*\*(\d+)\*\*`)
+	boldDurRe      = regexp.MustCompile(`\*\*(\d+[smhd])\*\*|` + "`" + `(\d+[smhd])` + "`")
+	boldHourRe     = regexp.MustCompile(`(?i)\*\*(\d+)\s*hours?\*\*`)
+	boldDayRe      = regexp.MustCompile(`(?i)\*\*(\d+)\s*days?\*\*`)
+	anyIntRe       = regexp.MustCompile(`\d+`)
 )
 
 // RetentionClaims are machine-checked values extracted from PRIVACY.md.
@@ -27,6 +31,13 @@ type RetentionClaims struct {
 	FactsRetentionDaysMax     int
 	EventsTTLDays             int
 	PasswordResetTTLDefault   string // e.g. "45m"
+	PasswordResetTTLMin       string // e.g. "5m"
+	PasswordResetTTLMax       string // e.g. "24h"
+	SessionTTLDays            int
+	OAuthAccess               time.Duration
+	OAuthRefreshDays          int
+	UsageDailyNoTTL           bool
+	CompletedJobsNoTTL        bool
 }
 
 // MCPToolClaim is one row from the SAFETY.md docs-drift MCP table.
@@ -65,6 +76,8 @@ func ParseRetentionClaims(privacyBody string) (RetentionClaims, error) {
 	c.FactsRetentionDaysMax = -1
 	c.FactsRetentionDaysDefault = -1
 	c.EventsTTLDays = -1
+	c.SessionTTLDays = -1
+	c.OAuthRefreshDays = -1
 
 	scanner := bufio.NewScanner(strings.NewReader(section))
 	for scanner.Scan() {
@@ -90,7 +103,9 @@ func ParseRetentionClaims(privacyBody string) (RetentionClaims, error) {
 				return RetentionClaims{}, fmt.Errorf("events ttl days: %w", err)
 			}
 			c.EventsTTLDays = days
-		case strings.Contains(line, "DAD_JOKE_PASSWORD_RESET_TOKEN_TTL"):
+		case strings.Contains(low, "usage_daily"):
+			c.UsageDailyNoTTL = strings.Contains(low, "not ttl") || strings.Contains(low, "not ttl'd") || strings.Contains(low, "not ttl’d")
+		case strings.Contains(line, "DAD_JOKE_PASSWORD_RESET_TOKEN_TTL") || strings.Contains(low, "password-reset"):
 			if m := pwResetTTLRe.FindStringSubmatch(line); len(m) == 2 {
 				c.PasswordResetTTLDefault = m[1]
 			} else if m := boldDurRe.FindStringSubmatch(line); m != nil {
@@ -100,6 +115,25 @@ func ParseRetentionClaims(privacyBody string) (RetentionClaims, error) {
 					c.PasswordResetTTLDefault = m[2]
 				}
 			}
+			if m := pwResetRangeRe.FindStringSubmatch(line); len(m) == 3 {
+				c.PasswordResetTTLMin = m[1]
+				c.PasswordResetTTLMax = m[2]
+			}
+		case strings.Contains(low, "oauth access"):
+			if m := boldHourRe.FindStringSubmatch(line); len(m) == 2 {
+				n, _ := strconv.Atoi(m[1])
+				c.OAuthAccess = time.Duration(n) * time.Hour
+			}
+		case strings.Contains(low, "oauth refresh"):
+			if m := boldDayRe.FindStringSubmatch(line); len(m) == 2 {
+				c.OAuthRefreshDays, _ = strconv.Atoi(m[1])
+			}
+		case strings.Contains(low, "user sessions") || (strings.Contains(low, "sessions") && strings.Contains(line, "SessionTTL")):
+			if m := boldDayRe.FindStringSubmatch(line); len(m) == 2 {
+				c.SessionTTLDays, _ = strconv.Atoi(m[1])
+			}
+		case strings.Contains(low, "completed jobs") || (strings.Contains(low, "jobs") && strings.Contains(low, "ttl")):
+			c.CompletedJobsNoTTL = strings.Contains(low, "no mongo ttl") || strings.Contains(low, "no ttl")
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -117,6 +151,24 @@ func ParseRetentionClaims(privacyBody string) (RetentionClaims, error) {
 	if c.PasswordResetTTLDefault == "" {
 		return RetentionClaims{}, fmt.Errorf("PRIVACY retention: missing password-reset default TTL")
 	}
+	if c.PasswordResetTTLMin == "" || c.PasswordResetTTLMax == "" {
+		return RetentionClaims{}, fmt.Errorf("PRIVACY retention: missing password-reset valid min..max")
+	}
+	if c.SessionTTLDays < 0 {
+		return RetentionClaims{}, fmt.Errorf("PRIVACY retention: missing session TTL days")
+	}
+	if c.OAuthAccess <= 0 {
+		return RetentionClaims{}, fmt.Errorf("PRIVACY retention: missing OAuth access TTL")
+	}
+	if c.OAuthRefreshDays < 0 {
+		return RetentionClaims{}, fmt.Errorf("PRIVACY retention: missing OAuth refresh TTL days")
+	}
+	if !c.UsageDailyNoTTL {
+		return RetentionClaims{}, fmt.Errorf("PRIVACY retention: usage_daily must state not TTL'd")
+	}
+	if !c.CompletedJobsNoTTL {
+		return RetentionClaims{}, fmt.Errorf("PRIVACY retention: completed jobs must state no Mongo TTL")
+	}
 	return c, nil
 }
 
@@ -129,6 +181,20 @@ func firstInt(s string) (int, error) {
 		return 0, fmt.Errorf("no integer in %q", s)
 	}
 	return strconv.Atoi(m)
+}
+
+// CompactDuration formats a duration the way PRIVACY.md states bounds (5m, 45m, 24h).
+func CompactDuration(d time.Duration) string {
+	if d <= 0 {
+		return d.String()
+	}
+	if d%time.Hour == 0 {
+		return fmt.Sprintf("%dh", int(d/time.Hour))
+	}
+	if d%time.Minute == 0 {
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	}
+	return d.String()
 }
 
 // ParseMCPToolClaims reads the SAFETY.md MCP tools table.
@@ -192,6 +258,17 @@ func EnvFlagsFromMarkedSections(bodies ...string) ([]string, error) {
 	return out, nil
 }
 
+// MissingEnvFlags returns flag names that do not appear in configBlob.
+func MissingEnvFlags(flags []string, configBlob string) []string {
+	var missing []string
+	for _, name := range flags {
+		if !strings.Contains(configBlob, name) {
+			missing = append(missing, name)
+		}
+	}
+	return missing
+}
+
 // ProseMentionsRetentionDefault reports whether privacy prose states the facts default.
 func ProseMentionsRetentionDefault(privacyBody string, days int) bool {
 	if strings.Contains(privacyBody, fmt.Sprintf("default **%d**", days)) {
@@ -202,4 +279,22 @@ func ProseMentionsRetentionDefault(privacyBody string, days int) bool {
 	}
 	return strings.Contains(privacyBody, "DAD_JOKE_FACTS_RETENTION_DAYS") &&
 		strings.Contains(privacyBody, strconv.Itoa(days))
+}
+
+// IndexBlockHasExpireAfterSeconds reports whether the named coll: constant's
+// EnsureIndexes block in indexes.go source sets ExpireAfterSeconds.
+func IndexBlockHasExpireAfterSeconds(indexesGoSrc, collConst string) (bool, error) {
+	needle := "coll: " + collConst
+	i := strings.Index(indexesGoSrc, needle)
+	if i < 0 {
+		return false, fmt.Errorf("indexes.go missing %q", needle)
+	}
+	rest := indexesGoSrc[i:]
+	// End at the next top-level collection entry or end of EnsureIndexes slice.
+	next := strings.Index(rest[len(needle):], "\n\t\t{\n\t\t\tcoll:")
+	block := rest
+	if next >= 0 {
+		block = rest[:len(needle)+next]
+	}
+	return strings.Contains(block, "SetExpireAfterSeconds") || strings.Contains(block, "ExpireAfterSeconds"), nil
 }

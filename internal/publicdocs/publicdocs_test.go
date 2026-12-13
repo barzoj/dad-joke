@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/barzoj/dad-joke/internal/createuser"
 	djmcp "github.com/barzoj/dad-joke/internal/mcp"
+	"github.com/barzoj/dad-joke/internal/oauth"
 	"github.com/barzoj/dad-joke/internal/publicdocs"
 	"github.com/barzoj/dad-joke/internal/pwreset"
 	"github.com/barzoj/dad-joke/internal/store"
@@ -30,6 +32,16 @@ func readRepoFile(t *testing.T, rel string) string {
 		t.Fatalf("read %s: %v", rel, err)
 	}
 	return string(raw)
+}
+
+func configSourcesBlob(t *testing.T) string {
+	t.Helper()
+	return strings.Join([]string{
+		readRepoFile(t, "cmd/server/main.go"),
+		readRepoFile(t, "deploy/env.example"),
+		readRepoFile(t, "docker-compose.yml"),
+		readRepoFile(t, "deploy/compose.prod.yml"),
+	}, "\n")
 }
 
 func TestStablePublicPagesExist(t *testing.T) {
@@ -68,16 +80,61 @@ func TestPRIVACYRetentionMatchesCode(t *testing.T) {
 		t.Fatalf("events ttl days=%d, want %d (EventTTLSeconds=%d)",
 			claims.EventsTTLDays, wantEventsDays, store.EventTTLSeconds)
 	}
-	if claims.PasswordResetTTLDefault != pwreset.DefaultTokenTTL.String() {
-		// DefaultTokenTTL.String() is "45m0s"; docs say "45m".
-		want := "45m"
-		if pwreset.DefaultTokenTTL != 45*time.Minute {
-			t.Fatalf("pwreset.DefaultTokenTTL changed to %v; update PRIVACY + test", pwreset.DefaultTokenTTL)
-		}
-		if claims.PasswordResetTTLDefault != want {
-			t.Fatalf("password-reset TTL default=%q, want %q", claims.PasswordResetTTLDefault, want)
-		}
+	wantPWDefault := publicdocs.CompactDuration(pwreset.DefaultTokenTTL)
+	if claims.PasswordResetTTLDefault != wantPWDefault {
+		t.Fatalf("password-reset TTL default=%q, want %q (pwreset.DefaultTokenTTL)",
+			claims.PasswordResetTTLDefault, wantPWDefault)
 	}
+	wantPWMin := publicdocs.CompactDuration(pwreset.MinTokenTTL)
+	wantPWMax := publicdocs.CompactDuration(pwreset.MaxTokenTTL)
+	if claims.PasswordResetTTLMin != wantPWMin || claims.PasswordResetTTLMax != wantPWMax {
+		t.Fatalf("password-reset valid %s..%s, want %s..%s",
+			claims.PasswordResetTTLMin, claims.PasswordResetTTLMax, wantPWMin, wantPWMax)
+	}
+	wantSessionDays := int(createuser.SessionTTL / (24 * time.Hour))
+	if claims.SessionTTLDays != wantSessionDays {
+		t.Fatalf("session TTL days=%d, want %d (createuser.SessionTTL=%v)",
+			claims.SessionTTLDays, wantSessionDays, createuser.SessionTTL)
+	}
+	if claims.OAuthAccess != oauth.AccessTokenTTL {
+		t.Fatalf("OAuth access TTL=%v, want oauth.AccessTokenTTL=%v", claims.OAuthAccess, oauth.AccessTokenTTL)
+	}
+	wantRefreshDays := int(oauth.RefreshTokenTTL / (24 * time.Hour))
+	if claims.OAuthRefreshDays != wantRefreshDays {
+		t.Fatalf("OAuth refresh days=%d, want %d (oauth.RefreshTokenTTL=%v)",
+			claims.OAuthRefreshDays, wantRefreshDays, oauth.RefreshTokenTTL)
+	}
+	if !claims.UsageDailyNoTTL {
+		t.Fatal("PRIVACY must state usage_daily is not TTL'd")
+	}
+	if !claims.CompletedJobsNoTTL {
+		t.Fatal("PRIVACY must state completed jobs have no Mongo TTL")
+	}
+
+	indexes := readRepoFile(t, "internal/store/mongo/indexes.go")
+	jobsTTL, err := publicdocs.IndexBlockHasExpireAfterSeconds(indexes, "collJobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jobsTTL {
+		t.Fatal("indexes.go collJobs unexpectedly has ExpireAfterSeconds; update PRIVACY + this assertion")
+	}
+	usageTTL, err := publicdocs.IndexBlockHasExpireAfterSeconds(indexes, "collUsageDaily")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usageTTL {
+		t.Fatal("indexes.go collUsageDaily unexpectedly has ExpireAfterSeconds; update PRIVACY + this assertion")
+	}
+	// Sanity: known TTL collections still declare ExpireAfterSeconds.
+	eventsTTL, err := publicdocs.IndexBlockHasExpireAfterSeconds(indexes, "collEvents")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !eventsTTL {
+		t.Fatal("indexes.go collEvents missing ExpireAfterSeconds (test harness broken)")
+	}
+
 	if !strings.Contains(body, "DAD_JOKE_FACTS_RETENTION_DAYS") {
 		t.Fatal("PRIVACY must name DAD_JOKE_FACTS_RETENTION_DAYS")
 	}
@@ -87,10 +144,12 @@ func TestPRIVACYRetentionMatchesCode(t *testing.T) {
 	if !publicdocs.ProseMentionsRetentionDefault(body, store.FactRetentionDaysDefault) {
 		t.Fatal("PRIVACY prose must state the facts retention default")
 	}
-	// Events must be described as fixed (not env-configurable) in current design.
 	low := strings.ToLower(body)
 	if !strings.Contains(low, "not configurable") && !strings.Contains(low, "not** configurable") {
 		t.Fatal("PRIVACY must state events TTL is not configurable by env")
+	}
+	if !strings.Contains(body, "`queue.dropped`") || !strings.Contains(body, "`session.restarted`") {
+		t.Fatal("PRIVACY must name exact fact kinds queue.dropped and session.restarted")
 	}
 }
 
@@ -140,6 +199,16 @@ func TestSAFETYMCPToolsMatchServer(t *testing.T) {
 	if len(claims) != 12 {
 		t.Fatalf("expected exactly 12 MCP tools, got %d", len(claims))
 	}
+
+	// Prose pin: SAFETY claims every tool has idempotentHint=false.
+	if !strings.Contains(body, "idempotentHint=false") {
+		t.Fatal("SAFETY must state idempotentHint=false for the tool set")
+	}
+	for _, s := range specs {
+		if s.IdempotentHint {
+			t.Fatalf("ToolSpecs %q has IdempotentHint=true; SAFETY prose / ToolSpecs disagree", s.Name)
+		}
+	}
 }
 
 func TestEnvFlagsNamedInDocsExistInConfig(t *testing.T) {
@@ -150,17 +219,8 @@ func TestEnvFlagsNamedInDocsExistInConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sources := []string{
-		readRepoFile(t, "cmd/server/main.go"),
-		readRepoFile(t, "deploy/env.example"),
-		readRepoFile(t, "docker-compose.yml"),
-		readRepoFile(t, "deploy/compose.prod.yml"),
-	}
-	joined := strings.Join(sources, "\n")
-	for _, name := range flags {
-		if !strings.Contains(joined, name) {
-			t.Fatalf("env flag %q named in PRIVACY/FAQ not found in cmd/server/main.go, deploy/env.example, or compose files", name)
-		}
+	if missing := publicdocs.MissingEnvFlags(flags, configSourcesBlob(t)); len(missing) != 0 {
+		t.Fatalf("env flags named in PRIVACY/FAQ missing from config sources: %v", missing)
 	}
 }
 
@@ -180,30 +240,80 @@ func TestREADMELinksPublicPages(t *testing.T) {
 	}
 }
 
-func TestParseRetentionClaims_NegativeStaleDefault(t *testing.T) {
+func TestParseRetentionClaims_NegativeStaleValues(t *testing.T) {
 	t.Parallel()
-	// Fixture uses a stale facts default that must not match store constants.
 	stale := `<!-- docs-drift:retention -->
 | **Facts** | Default **99** days (valid **1..365**). | ` + "`DAD_JOKE_FACTS_RETENTION_DAYS`" + ` (default ` + "`99`" + `) |
 | **Events** | Fixed **30** days. Not configurable. | EventTTLSeconds |
-| **Password-reset tokens** | default lifetime **45m** | ` + "`DAD_JOKE_PASSWORD_RESET_TOKEN_TTL`" + ` |
+| **usage_daily** | Not TTL'd by facts retention | — |
+| **Password-reset tokens** | default lifetime **45m** (valid ` + "`5m`" + `..` + "`24h`" + `) | ` + "`DAD_JOKE_PASSWORD_RESET_TOKEN_TTL`" + ` |
+| **OAuth access tokens** | **1 hour** | code |
+| **OAuth refresh tokens** | **30 days** | code |
+| **User sessions** | **7 days** | SessionTTL |
+| **Completed jobs** | No Mongo TTL auto-delete in current indexes | — |
 <!-- /docs-drift:retention -->`
 	claims, err := publicdocs.ParseRetentionClaims(stale)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if claims.FactsRetentionDaysDefault == store.FactRetentionDaysDefault {
-		t.Fatal("negative fixture unexpectedly matched real default")
+		t.Fatal("negative fixture unexpectedly matched real facts default")
 	}
 	if claims.FactsRetentionDaysDefault != 99 {
-		t.Fatalf("parsed stale default=%d, want 99", claims.FactsRetentionDaysDefault)
+		t.Fatalf("parsed stale facts default=%d, want 99", claims.FactsRetentionDaysDefault)
+	}
+
+	staleSessions := strings.Replace(stale, "Default **99** days", "Default **30** days", 1)
+	staleSessions = strings.Replace(staleSessions, "**7 days**", "**99 days**", 1)
+	claims, err = publicdocs.ParseRetentionClaims(staleSessions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSessionDays := int(createuser.SessionTTL / (24 * time.Hour))
+	if claims.SessionTTLDays == wantSessionDays {
+		t.Fatal("negative fixture unexpectedly matched real session TTL")
+	}
+	if claims.SessionTTLDays != 99 {
+		t.Fatalf("parsed stale session days=%d, want 99", claims.SessionTTLDays)
+	}
+
+	staleOAuth := strings.Replace(stale, "Default **99** days", "Default **30** days", 1)
+	staleOAuth = strings.Replace(staleOAuth, "**1 hour**", "**9 hours**", 1)
+	claims, err = publicdocs.ParseRetentionClaims(staleOAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claims.OAuthAccess == oauth.AccessTokenTTL {
+		t.Fatal("negative fixture unexpectedly matched real OAuth access TTL")
+	}
+	if claims.OAuthAccess != 9*time.Hour {
+		t.Fatalf("parsed stale OAuth access=%v, want 9h", claims.OAuthAccess)
+	}
+
+	staleRefresh := strings.Replace(stale, "Default **99** days", "Default **30** days", 1)
+	staleRefresh = strings.Replace(staleRefresh, "**30 days**", "**99 days**", 1)
+	claims, err = publicdocs.ParseRetentionClaims(staleRefresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRefreshDays := int(oauth.RefreshTokenTTL / (24 * time.Hour))
+	if claims.OAuthRefreshDays == wantRefreshDays {
+		t.Fatal("negative fixture unexpectedly matched real OAuth refresh days")
+	}
+
+	stalePWRange := strings.Replace(stale, "Default **99** days", "Default **30** days", 1)
+	stalePWRange = strings.Replace(stalePWRange, "`5m`..`24h`", "`1m`..`24h`", 1)
+	claims, err = publicdocs.ParseRetentionClaims(stalePWRange)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claims.PasswordResetTTLMin == publicdocs.CompactDuration(pwreset.MinTokenTTL) {
+		t.Fatal("negative fixture unexpectedly matched real password-reset min TTL")
 	}
 }
 
 func TestParseMCPToolClaims_NegativeMissingTool(t *testing.T) {
 	t.Parallel()
-	// Only one tool — must fail equality against ToolSpecs in the positive test;
-	// here we assert the parser returns a set that cannot cover all 12.
 	body := `<!-- docs-drift:mcp-tools -->
 | Tool | Title | readOnlyHint | destructiveHint | openWorldHint | What |
 | --- | --- | --- | --- | --- | --- |
@@ -220,7 +330,6 @@ func TestParseMCPToolClaims_NegativeMissingTool(t *testing.T) {
 
 func TestParseMCPToolClaims_NegativeWrongAnnotation(t *testing.T) {
 	t.Parallel()
-	// run_script marked read-only — must disagree with ToolSpecs.
 	var b strings.Builder
 	b.WriteString("<!-- docs-drift:mcp-tools -->\n")
 	b.WriteString("| Tool | Title | readOnlyHint | destructiveHint | openWorldHint | What |\n")
@@ -228,7 +337,7 @@ func TestParseMCPToolClaims_NegativeWrongAnnotation(t *testing.T) {
 	for _, s := range djmcp.ToolSpecs() {
 		ro, dest, ow := s.ReadOnlyHint, s.DestructiveHint, s.OpenWorldHint
 		if s.Name == "run_script" {
-			ro, dest, ow = true, false, false // stale wrong annotations
+			ro, dest, ow = true, false, false
 		}
 		b.WriteString("| `" + s.Name + "` | " + s.Title + " | ")
 		b.WriteString(boolStr(ro) + " | " + boolStr(dest) + " | " + boolStr(ow) + " | x |\n")
@@ -262,7 +371,7 @@ func boolStr(v bool) string {
 	return "false"
 }
 
-func TestEnvFlags_NegativeUnknownVarWouldFailLookup(t *testing.T) {
+func TestEnvFlags_NegativeUnknownVarFailsExistenceCheck(t *testing.T) {
 	t.Parallel()
 	body := `<!-- docs-drift:env-flags -->
 - ` + "`DAD_JOKE_NOT_A_REAL_FLAG_XYZ`" + `
@@ -274,8 +383,45 @@ func TestEnvFlags_NegativeUnknownVarWouldFailLookup(t *testing.T) {
 	if len(flags) != 1 || flags[0] != "DAD_JOKE_NOT_A_REAL_FLAG_XYZ" {
 		t.Fatalf("flags=%v", flags)
 	}
-	mainGo := readRepoFile(t, "cmd/server/main.go")
-	if strings.Contains(mainGo, flags[0]) {
-		t.Fatal("sentinel env var unexpectedly present in main.go")
+	missing := publicdocs.MissingEnvFlags(flags, configSourcesBlob(t))
+	if len(missing) != 1 || missing[0] != flags[0] {
+		t.Fatalf("existence check should fail for sentinel env var; missing=%v", missing)
+	}
+}
+
+func TestIndexBlockHasExpireAfterSeconds_NegativeJobs(t *testing.T) {
+	t.Parallel()
+	// Synthetic indexes snippet: jobs with a TTL must be detected.
+	src := `
+		{
+			coll: collJobs,
+			models: []mongo.IndexModel{
+				{
+					Keys: bson.D{{Key: "expires_at", Value: 1}},
+					Options: options.Index().SetExpireAfterSeconds(0).SetName("ttl_jobs"),
+				},
+			},
+		},
+		{
+			coll: collUsageDaily,
+			models: []mongo.IndexModel{{
+				Keys: bson.D{{Key: "date", Value: 1}},
+				Options: options.Index().SetName("idx_usage"),
+			}},
+		},
+`
+	has, err := publicdocs.IndexBlockHasExpireAfterSeconds(src, "collJobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !has {
+		t.Fatal("expected collJobs TTL detection on synthetic fixture")
+	}
+	hasUsage, err := publicdocs.IndexBlockHasExpireAfterSeconds(src, "collUsageDaily")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasUsage {
+		t.Fatal("collUsageDaily fixture should not report TTL")
 	}
 }
