@@ -22,6 +22,10 @@ SCAN_PATHS=(
   README.md
   SECURITY.md
   AGENTS.md
+  PRIVACY.md
+  SAFETY.md
+  FAQ.md
+  PRICING.md
   docker-compose.yml
   Dockerfile
 )

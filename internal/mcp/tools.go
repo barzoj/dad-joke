@@ -13,134 +13,151 @@ import (
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
+// ToolSpec is one registered MCP tool's name and annotation hints.
+// Used by registerTools and by docs-drift tests against SAFETY.md.
+type ToolSpec struct {
+	Name            string
+	Title           string
+	ReadOnlyHint    bool
+	DestructiveHint bool
+	IdempotentHint  bool
+	OpenWorldHint   bool
+}
+
+// ToolSpecs returns the exact tool catalog exposed by this server (length 12).
+func ToolSpecs() []ToolSpec {
+	return []ToolSpec{
+		{Name: "list_machines", Title: "List machines", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
+		{Name: "get_machine", Title: "Get machine", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
+		{Name: "assign_policy", Title: "Assign policy", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false},
+		{Name: "run_script", Title: "Run script", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: true},
+		{Name: "get_job", Title: "Get or cancel job", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false},
+		{Name: "list_events", Title: "List events", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
+		{Name: "list_facts", Title: "List facts", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
+		{Name: "get_usage", Title: "Get usage", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
+		{Name: "manage_agent_tokens", Title: "Manage agent tokens", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false},
+		{Name: "search_policy_catalog", Title: "Search policy catalog", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
+		{Name: "manage_profile", Title: "List or get profiles", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
+		{Name: "get_policy_status", Title: "Get policy status", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
+	}
+}
+
 // ToolNames returns the exact tool names exposed by this server.
 func ToolNames() []string {
-	return []string{
-		"list_machines",
-		"get_machine",
-		"assign_policy",
-		"run_script",
-		"get_job",
-		"list_events",
-		"list_facts",
-		"get_usage",
-		"manage_agent_tokens",
-		"search_policy_catalog",
-		"manage_profile",
-		"get_policy_status",
+	specs := ToolSpecs()
+	names := make([]string, len(specs))
+	for i, s := range specs {
+		names[i] = s.Name
 	}
+	return names
 }
 
 func boolPtr(v bool) *bool { return &v }
 
-// readToolAnnotations marks a tool that only reads tenant/catalog state.
-// ChatGPT/Claude directory reviews require explicit booleans for all three hints.
-func readToolAnnotations() *mcpsdk.ToolAnnotations {
+func annotationsFor(spec ToolSpec) *mcpsdk.ToolAnnotations {
 	return &mcpsdk.ToolAnnotations{
-		ReadOnlyHint:    true,
-		DestructiveHint: boolPtr(false),
-		IdempotentHint:  false,
-		OpenWorldHint:   boolPtr(false),
-	}
-}
-
-// writeToolAnnotations marks a tool that can change tenant or child-machine state.
-// destructive=true when the tool can overwrite policy, revoke access, cancel work,
-// or otherwise affect the child's session. openWorld=true when the tool can reach
-// open-ended external entities (e.g. arbitrary script payloads), not only the
-// bounded tenant workspace.
-func writeToolAnnotations(destructive, openWorld bool) *mcpsdk.ToolAnnotations {
-	return &mcpsdk.ToolAnnotations{
-		ReadOnlyHint:    false,
-		DestructiveHint: boolPtr(destructive),
-		IdempotentHint:  false,
-		OpenWorldHint:   boolPtr(openWorld),
+		ReadOnlyHint:    spec.ReadOnlyHint,
+		DestructiveHint: boolPtr(spec.DestructiveHint),
+		IdempotentHint:  spec.IdempotentHint,
+		OpenWorldHint:   boolPtr(spec.OpenWorldHint),
 	}
 }
 
 func (s *Server) registerTools(srv *mcpsdk.Server) {
+	byName := map[string]ToolSpec{}
+	for _, spec := range ToolSpecs() {
+		byName[spec.Name] = spec
+	}
+	must := func(name string) ToolSpec {
+		spec, ok := byName[name]
+		if !ok {
+			panic("mcp: missing ToolSpec for " + name)
+		}
+		return spec
+	}
+
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "list_machines",
-		Title:       "List machines",
+		Title:       must("list_machines").Title,
 		Description: "List enrolled machines for the authenticated tenant",
-		Annotations: readToolAnnotations(),
+		Annotations: annotationsFor(must("list_machines")),
 	}, s.listMachines)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "get_machine",
-		Title:       "Get machine",
+		Title:       must("get_machine").Title,
 		Description: "Get one enrolled machine by machine_id",
-		Annotations: readToolAnnotations(),
+		Annotations: annotationsFor(must("get_machine")),
 	}, s.getMachine)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "assign_policy",
-		Title:       "Assign policy",
+		Title:       must("assign_policy").Title,
 		Description: "Assign blueprint profiles (+ overrides) to a machine; preview=true writes nothing",
-		Annotations: writeToolAnnotations(true, false),
+		Annotations: annotationsFor(must("assign_policy")),
 	}, s.assignPolicy)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "run_script",
-		Title:       "Run script",
+		Title:       must("run_script").Title,
 		Description: "Enqueue a one-shot script/job for a machine",
-		Annotations: writeToolAnnotations(true, true),
+		Annotations: annotationsFor(must("run_script")),
 	}, s.runScript)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "get_job",
-		Title:       "Get or cancel job",
+		Title:       must("get_job").Title,
 		Description: "Get job status/output, or cancel a pending job (action=cancel)",
-		Annotations: writeToolAnnotations(true, false),
+		Annotations: annotationsFor(must("get_job")),
 	}, s.getJob)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "list_events",
-		Title:       "List events",
+		Title:       must("list_events").Title,
 		Description: "List telemetry events for a machine",
-		Annotations: readToolAnnotations(),
+		Annotations: annotationsFor(must("list_events")),
 	}, s.listEvents)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "list_facts",
-		Title:       "List facts",
+		Title:       must("list_facts").Title,
 		Description: "List raw facts for a machine over a required from/to time range (e.g. fg.sample titles)",
-		Annotations: readToolAnnotations(),
+		Annotations: annotationsFor(must("list_facts")),
 	}, s.listFacts)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "get_usage",
-		Title:       "Get usage",
+		Title:       must("get_usage").Title,
 		Description: "Get per-app usage for a machine-local calendar day (date YYYY-MM-DD)",
-		Annotations: readToolAnnotations(),
+		Annotations: annotationsFor(must("get_usage")),
 	}, s.getUsage)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "manage_agent_tokens",
-		Title:       "Manage agent tokens",
+		Title:       must("manage_agent_tokens").Title,
 		Description: "Create, list, or revoke agent tokens (action=create|list|revoke)",
-		Annotations: writeToolAnnotations(true, false),
+		Annotations: annotationsFor(must("manage_agent_tokens")),
 	}, s.manageAgentTokens)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "search_policy_catalog",
-		Title:       "Search policy catalog",
+		Title:       must("search_policy_catalog").Title,
 		Description: "Search or list the product-global builtin policy definition catalog",
-		Annotations: readToolAnnotations(),
+		Annotations: annotationsFor(must("search_policy_catalog")),
 	}, s.searchPolicyCatalog)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "manage_profile",
-		Title:       "List or get profiles",
+		Title:       must("manage_profile").Title,
 		Description: "List or get product-global builtin policy profiles/blueprints (action=list|get)",
-		Annotations: readToolAnnotations(),
+		Annotations: annotationsFor(must("manage_profile")),
 	}, s.manageProfile)
 
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "get_policy_status",
-		Title:       "Get policy status",
+		Title:       must("get_policy_status").Title,
 		Description: "Get desired vs applied policy status for a machine, including scheduled app-block active/next-transition when assigned",
-		Annotations: readToolAnnotations(),
+		Annotations: annotationsFor(must("get_policy_status")),
 	}, s.getPolicyStatus)
 }
 

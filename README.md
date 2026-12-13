@@ -21,6 +21,7 @@ Dad Joke is open-source parental control for **Windows Home** (Pro/Enterprise co
 - [Install the Windows agent](#install-the-windows-agent)
 - [Troubleshooting](#troubleshooting)
 - [Security notes](#security-notes)
+- [Public pages](#public-pages)
 - [Development](#development)
 - [License](#license)
 
@@ -354,6 +355,17 @@ Stops the service and session agents, then removes the `DadJoke` service, firewa
 - Treat `dj_pat_…` / `dj_agt_…` / `dj_ses_…` as secrets; raw values appear only at creation time.
 - See [`SECURITY.md`](SECURITY.md) for reporting vulnerabilities and [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) for the threat model.
 
+## Public pages
+
+Stable repo paths for directory forms (privacy policy URL, safety, FAQ, pricing):
+
+| Page | Path |
+| --- | --- |
+| Privacy | [`PRIVACY.md`](PRIVACY.md) |
+| Safety | [`SAFETY.md`](SAFETY.md) |
+| FAQ | [`FAQ.md`](FAQ.md) |
+| Pricing | [`PRICING.md`](PRICING.md) |
+
 ## Development
 
 ```bash
@@ -378,3 +390,5 @@ Windows VERSIONINFO, Pro interactive E2E, docs gates, and contribution rules: [`
 ## License
 
 [AGPL-3.0](LICENSE) — see [`LICENSE`](LICENSE).
+
+Assistant plugins and connector packages (when packaged separately for assistant directories) use a **permissive** license; this repository’s server and agent remain AGPL-3.0.

@@ -48,11 +48,14 @@ go test -v -count=1 -tags=e2e -timeout 30m ./e2e -run 'TestScheduledBlockPro_'
 
 Any change that affects user-visible behaviour, install/upgrade steps, config keys, env vars, CLI flags, release artifacts, or an HTTP/MCP API **must** update [`README.md`](../README.md) (and `docs/` when design changes) in the same PR.
 
+Stable public pages for directory forms: [`PRIVACY.md`](../PRIVACY.md), [`SAFETY.md`](../SAFETY.md), [`FAQ.md`](../FAQ.md), [`PRICING.md`](../PRICING.md). Retention / MCP-tool / env-flag claims are also gated by `go test ./internal/publicdocs/...`.
+
 ```bash
 ./scripts/docs-check.sh
 ./scripts/docs-check_test.sh
 ./scripts/no-leak-check.sh
 ./scripts/release-promote_test.sh
+go test ./internal/publicdocs/...
 ```
 
 Coverage reporting: a free [shields.io endpoint](https://shields.io/badges/endpoint-badge) reads `coverage.json` from the orphan `badges` branch (updated on each push to `main` by the Coverage job; no third-party coverage SaaS or secrets).
