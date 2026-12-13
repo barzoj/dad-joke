@@ -179,14 +179,15 @@ curl -fsS -X POST https://api.your-server.example/v1/auth/login \
 ```bash
 SESSION='dj_ses_<64 hex>'   # from access_token above
 
-# Optional but recommended for MCP / automation: issue a PAT (CreateApiKeyRequest: name)
+# Preferred: open /account/tokens in a browser (sign in at /account/login) to create a PAT.
+# Advanced alternative (CreateApiKeyRequest: name):
 curl -fsS -X POST https://api.your-server.example/v1/api-keys \
   -H "Authorization: Bearer ${SESSION}" \
   -H 'Content-Type: application/json' \
   -d '{"name":"ops"}'
 # 201 CreatedApiKey: id, name, prefix, token (dj_pat_… once), created_at, last_used_at, expires_at
 
-PAT='dj_pat_<64 hex>'       # from token above; or keep using SESSION
+PAT='dj_pat_<64 hex>'       # from /account/tokens or token above; or keep using SESSION
 
 # Agent token for the Windows install (CreateAgentTokenRequest: name)
 curl -fsS -X POST https://api.your-server.example/v1/agent-tokens \

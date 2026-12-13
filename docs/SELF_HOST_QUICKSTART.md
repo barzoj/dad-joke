@@ -49,6 +49,10 @@ Expect **201** with `access_token` (`dj_ses_…`). When signup is closed, skip t
 
 ### 3. Issue a PAT
 
+Open **`/account/tokens`** in a browser (after register/login). Sign in at `/account/login` if prompted; create a token with a label. Copy the raw `dj_pat_…` value once — reloads show only the prefix. Revoke from the same page when finished.
+
+Advanced (HTTP API, optional):
+
 ```bash
 SESSION='dj_ses_<64 hex>'   # access_token from register (or login)
 
@@ -163,7 +167,7 @@ docker compose exec server /server create-user \
   --email you@example.com --password 'choose-a-strong-password' --tenant-name family
 ```
 
-Then login and issue tokens (replace the base URL for prod):
+Then sign in and open **`/account/tokens`** to create a PAT (or use the advanced curl below). Issue an agent token with that PAT (replace the base URL for prod):
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:8080/v1/auth/login \
@@ -172,6 +176,7 @@ curl -fsS -X POST http://127.0.0.1:8080/v1/auth/login \
 
 SESSION='dj_ses_<64 hex>'
 
+# Advanced alternative to /account/tokens:
 curl -fsS -X POST http://127.0.0.1:8080/v1/api-keys \
   -H "Authorization: Bearer ${SESSION}" \
   -H 'Content-Type: application/json' \

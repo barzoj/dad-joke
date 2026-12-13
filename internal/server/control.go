@@ -87,8 +87,13 @@ func (c *ControlAPI) CreateApiKey(ctx context.Context, req controlapi.CreateApiK
 	if errResp != nil {
 		return controlapi.CreateApiKey401JSONResponse{Code: errResp.Code, Message: errResp.Message, RequestId: errResp.RequestId}, nil
 	}
-	if req.Body == nil || strings.TrimSpace(req.Body.Name) == "" {
-		return controlapi.CreateApiKey400JSONResponse{Code: "bad_request", Message: "name is required", RequestId: uuid.NewString()}, nil
+	name := ""
+	if req.Body != nil {
+		name = req.Body.Name
+	}
+	trimmed, nameErr := validateApiKeyName(name)
+	if nameErr != "" {
+		return controlapi.CreateApiKey400JSONResponse{Code: "bad_request", Message: nameErr, RequestId: uuid.NewString()}, nil
 	}
 	raw, prefix, hash, err := tokenhash.Generate(store.TokenKindPAT)
 	if err != nil {
@@ -98,7 +103,7 @@ func (c *ControlAPI) CreateApiKey(ctx context.Context, req controlapi.CreateApiK
 	tok := &store.Token{
 		TenantID:  tenantID,
 		Kind:      store.TokenKindPAT,
-		Name:      strings.TrimSpace(req.Body.Name),
+		Name:      trimmed,
 		Prefix:    prefix,
 		Hash:      hash,
 		CreatedAt: now,
