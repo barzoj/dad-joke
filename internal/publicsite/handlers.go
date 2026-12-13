@@ -79,7 +79,11 @@ func (p *Pages) handleDoc(path string) http.HandlerFunc {
 
 func redirectCanonical(target string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, target, http.StatusMovedPermanently)
+		loc := target
+		if q := r.URL.RawQuery; q != "" {
+			loc = target + "?" + q
+		}
+		http.Redirect(w, r, loc, http.StatusMovedPermanently)
 	}
 }
 
@@ -96,8 +100,8 @@ func Mount(mux *http.ServeMux, cfg Config) error {
 	mux.HandleFunc("GET /{$}", p.handleLanding)
 	for _, r := range DocRoutes() {
 		mux.HandleFunc("GET "+r.Path, p.handleDoc(r.Path))
-		// Trailing slash → canonical path (no content at …/).
-		mux.HandleFunc("GET "+r.Path+"/", redirectCanonical(r.Path))
+		// Exact trailing slash only (/privacy/{$}); subpaths stay 404.
+		mux.HandleFunc("GET "+r.Path+"/{$}", redirectCanonical(r.Path))
 	}
 	return nil
 }

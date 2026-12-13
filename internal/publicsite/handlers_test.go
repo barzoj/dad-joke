@@ -106,12 +106,19 @@ func TestMount_TrailingSlashRedirect(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/privacy/", nil))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/privacy/?ref=directory", nil))
 	if rec.Code != http.StatusMovedPermanently {
 		t.Fatalf("status=%d want 301", rec.Code)
 	}
-	if loc := rec.Header().Get("Location"); loc != "/privacy" {
+	if loc := rec.Header().Get("Location"); loc != "/privacy?ref=directory" {
 		t.Fatalf("Location=%q", loc)
+	}
+
+	// Subpaths under /privacy/ must stay 404 (exact /{$} match only).
+	miss := httptest.NewRecorder()
+	mux.ServeHTTP(miss, httptest.NewRequest(http.MethodGet, "/privacy/missing", nil))
+	if miss.Code != http.StatusNotFound {
+		t.Fatalf("GET /privacy/missing status=%d want 404", miss.Code)
 	}
 }
 

@@ -2,7 +2,6 @@ package publicsite
 
 import (
 	"bytes"
-	"fmt"
 	"html/template"
 	"regexp"
 	"strings"
@@ -83,7 +82,7 @@ func MarkdownToHTML(md string) template.HTML {
 	rewritten := RewriteMarkdownLinks(md)
 	ext := blackfriday.CommonExtensions | blackfriday.AutoHeadingIDs
 	out := blackfriday.Run([]byte(rewritten), blackfriday.WithExtensions(ext))
-	return template.HTML(out) //nolint:gosec // trusted repo markdown + blackfriday output
+	return template.HTML(out) // #nosec G203 -- embedded repo markdown, not request input
 }
 
 type pageView struct {
@@ -146,7 +145,7 @@ func navHTML(allowSignupCTA bool) template.HTML {
 		b.WriteString(`<a href="/oauth/signup">Sign up</a>`)
 	}
 	b.WriteString(`<a href="/account/tokens">Account tokens</a>`)
-	return template.HTML(b.String())
+	return template.HTML(b.String()) // #nosec G203 -- fixed navigation markup, not request input
 }
 
 func renderDocHTML(title string, md []byte, allowSignupCTA bool) ([]byte, error) {
@@ -170,12 +169,4 @@ func titleFromMarkdown(md []byte) string {
 		}
 	}
 	return "Dad Joke"
-}
-
-func mustRenderDoc(title string, md []byte, allowSignupCTA bool) []byte {
-	out, err := renderDocHTML(title, md, allowSignupCTA)
-	if err != nil {
-		panic(fmt.Sprintf("publicsite: render %s: %v", title, err))
-	}
-	return out
 }
