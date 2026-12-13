@@ -69,6 +69,7 @@ assert_eq "committed template version is 0.0.0" "${TEMPLATE_VER}" "0.0.0"
 assert_eq "tag_to_version v1.2.3" "$(tag_to_version v1.2.3)" "1.2.3"
 assert_eq "tag_to_version 2.0.1" "$(tag_to_version 2.0.1)" "2.0.1"
 assert_eq "tag_to_version v0.0.1-rc.1" "$(tag_to_version v0.0.1-rc.1)" "0.0.1-rc.1"
+assert_eq "tag_to_version v1.0.0+build.1" "$(tag_to_version v1.0.0+build.1)" "1.0.0+build.1"
 
 assert_fails "empty tag" tag_to_version ""
 assert_fails "missing v-only" tag_to_version "v"
@@ -79,6 +80,11 @@ assert_fails "wildcard 1.x" tag_to_version "1.x"
 assert_fails "wildcard 1.*" tag_to_version "1.*"
 assert_fails "garbage" tag_to_version "not-a-version"
 assert_fails "two-segment" tag_to_version "v1.2"
+assert_fails "four-segment non-semver" tag_to_version "v1.2.3.4"
+assert_fails "leading zero major" tag_to_version "v01.2.3"
+assert_fails "leading zero minor" tag_to_version "v1.02.3"
+assert_fails "leading zero patch" tag_to_version "v1.2.03"
+assert_fails "dot as prerelease separator" tag_to_version "v1.2.3.beta"
 
 # Happy path: rewrite copy and assert version field.
 assert_passes "rewrite v1.4.0" \

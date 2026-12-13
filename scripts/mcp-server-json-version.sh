@@ -43,13 +43,11 @@ tag_to_version() {
       return 1
       ;;
   esac
-  # Semver-ish: digits.digits.digits with optional -pre / +build (no spaces).
-  # Reject wildcards like 1.x / 1.2.x (letter x as a whole version segment).
-  if ! [[ "${v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-    echo "mcp-server-json-version: malformed version from tag '${raw}' → '${v}'" >&2
-    return 1
-  fi
-  if [[ "${v}" =~ (^|[.])[xX]([.+]|$) ]]; then
+  # Strict SemVer 2.0.0 core (no leading zeros) + optional -prerelease / +build.
+  # A fourth numeric segment (1.2.3.4) or leading zeros (01.2.3) must fail — the
+  # MCP Registry sorts with semver and treats unparseable versions as latest.
+  # See https://semver.org/#is-v123-a-semantic-version
+  if ! [[ "${v}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$ ]]; then
     echo "mcp-server-json-version: malformed version from tag '${raw}' → '${v}'" >&2
     return 1
   fi
