@@ -89,6 +89,38 @@ func TestAccountTokens_UnauthenticatedRedirectsToLogin(t *testing.T) {
 	}
 }
 
+func TestAccountLogin_NextPathTraversalIgnored(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	secure := false
+	base := startTestServer(t, st, server.Config{CookieSecure: &secure})
+	email := "next-" + uuid.NewString()[:8] + "@example.com"
+	pass := "password123"
+	registerAccountParent(t, base, email, pass)
+
+	c := accountCookieClient()
+	g, err := c.Get(base + "/account/login?next=" + url.QueryEscape("/account/../v1/auth/me"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := readAccountBody(t, g)
+	csrf := accountHTMLFormValue(html, "csrf")
+	nextField := accountHTMLFormValue(html, "next")
+	if nextField != "/account/tokens" {
+		t.Fatalf("form next=%q want /account/tokens", nextField)
+	}
+	post, err := c.PostForm(base+"/account/login", url.Values{
+		"csrf": {csrf}, "next": {"/account/../v1/auth/me"}, "email": {email}, "password": {pass},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = readAccountBody(t, post)
+	if post.StatusCode != http.StatusFound || post.Header.Get("Location") != "/account/tokens" {
+		t.Fatalf("login Location=%q status=%d", post.Header.Get("Location"), post.StatusCode)
+	}
+}
+
 func TestAccountTokens_LoginReturnsToTokensThenCreateListRevoke(t *testing.T) {
 	t.Parallel()
 	st := memory.New()

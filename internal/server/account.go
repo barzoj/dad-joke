@@ -51,42 +51,25 @@ func validateApiKeyName(name string) (string, string) {
 	return trimmed, ""
 }
 
+// safeAccountNext returns the only allowed post-login destination. User-supplied
+// next values are compared for an exact match to /account/tokens; anything else
+// (including path traversal) falls back to that constant so redirects stay
+// closed and gosec G710 is not taint-fed.
 func safeAccountNext(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if strings.TrimSpace(raw) == accountTokensPath {
 		return accountTokensPath
 	}
-	if !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
-		return accountTokensPath
-	}
-	if strings.Contains(raw, "://") || strings.ContainsAny(raw, " \t\r\n\\") {
-		return accountTokensPath
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host != "" || u.User != nil || u.Scheme != "" {
-		return accountTokensPath
-	}
-	path := u.EscapedPath()
-	if path != accountTokensPath && path != accountLoginPath {
-		// Allow only known account paths (plus query is dropped).
-		if !strings.HasPrefix(path, "/account/") {
-			return accountTokensPath
-		}
-	}
-	if path == accountLoginPath {
-		return accountTokensPath
-	}
-	return path
+	return accountTokensPath
+}
+
+func accountLoginRedirectURL() string {
+	return accountLoginPath + "?next=" + url.QueryEscape(accountTokensPath)
 }
 
 func (c *ControlAPI) requireAccountSession(w http.ResponseWriter, r *http.Request) (*store.Session, *store.User, bool) {
 	ses, user, err := c.loadAccountSession(r)
 	if err != nil || ses == nil || user == nil {
-		next := r.URL.RequestURI()
-		if r.Method != http.MethodGet {
-			next = accountTokensPath
-		}
-		http.Redirect(w, r, accountLoginPath+"?next="+url.QueryEscape(safeAccountNext(next)), http.StatusFound)
+		http.Redirect(w, r, accountLoginRedirectURL(), http.StatusFound)
 		return nil, nil, false
 	}
 	return ses, user, true

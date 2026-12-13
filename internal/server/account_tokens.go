@@ -7,7 +7,6 @@ import (
 
 	"github.com/barzoj/dad-joke/gen/go/controlapi"
 	"github.com/google/uuid"
-	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
 type accountTokenRow struct {
@@ -162,7 +161,7 @@ func (c *ControlAPI) handleAccountTokensCreate(w http.ResponseWriter, r *http.Re
 	case controlapi.CreateApiKey400JSONResponse:
 		c.renderAccountTokens(w, r, v.Message, "", "", "")
 	case controlapi.CreateApiKey401JSONResponse:
-		http.Redirect(w, r, accountLoginPath+"?next="+accountTokensPath, http.StatusFound)
+		http.Redirect(w, r, accountLoginRedirectURL(), http.StatusFound)
 	default:
 		http.Error(w, "create failed", http.StatusInternalServerError)
 	}
@@ -190,9 +189,7 @@ func (c *ControlAPI) handleAccountTokensRevoke(w http.ResponseWriter, r *http.Re
 		http.Redirect(w, r, accountTokensPath, http.StatusSeeOther)
 		return
 	}
-	resp, err := c.DeleteApiKey(r.Context(), controlapi.DeleteApiKeyRequestObject{
-		Id: openapi_types.UUID(id),
-	})
+	resp, err := c.DeleteApiKey(r.Context(), controlapi.DeleteApiKeyRequestObject{Id: id})
 	if err != nil {
 		http.Error(w, "revoke failed", http.StatusInternalServerError)
 		return
@@ -202,44 +199,54 @@ func (c *ControlAPI) handleAccountTokensRevoke(w http.ResponseWriter, r *http.Re
 		// Success and not-found / cross-tenant look the same to the parent.
 		http.Redirect(w, r, accountTokensPath, http.StatusSeeOther)
 	case controlapi.DeleteApiKey401JSONResponse:
-		http.Redirect(w, r, accountLoginPath+"?next="+accountTokensPath, http.StatusFound)
+		http.Redirect(w, r, accountLoginRedirectURL(), http.StatusFound)
 	default:
 		http.Error(w, "revoke failed", http.StatusInternalServerError)
 	}
 }
 
 func (c *ControlAPI) renderAccountTokens(w http.ResponseWriter, r *http.Request, errMsg, createdRaw, createdName, createdPref string) {
+	// After a successful create, never drop the one-time secret on a secondary
+	// failure (CSRF mint / list). Fall back to an empty list + empty CSRF so the
+	// parent can still copy the raw value once.
+	mustShowSecret := createdRaw != ""
+
 	csrf, err := newAccountCSRF()
 	if err != nil {
-		http.Error(w, "csrf failed", http.StatusInternalServerError)
-		return
+		if !mustShowSecret {
+			http.Error(w, "csrf failed", http.StatusInternalServerError)
+			return
+		}
+		csrf = ""
+	} else {
+		http.SetCookie(w, c.accountCSRFCookie(csrf, c.now().Add(accountCSRFTTL)))
 	}
-	http.SetCookie(w, c.accountCSRFCookie(csrf, c.now().Add(accountCSRFTTL)))
 
+	rows := []accountTokenRow{}
 	listResp, err := c.ListApiKeys(r.Context(), controlapi.ListApiKeysRequestObject{})
-	if err != nil {
+	if err == nil {
+		if listed, ok := listResp.(controlapi.ListApiKeys200JSONResponse); ok {
+			rows = make([]accountTokenRow, 0, len(listed))
+			for _, tok := range listed {
+				row := accountTokenRow{
+					ID:        tok.Id.String(),
+					Name:      tok.Name,
+					Prefix:    tok.Prefix,
+					CreatedAt: tok.CreatedAt.UTC().Format(time.RFC3339),
+					Revoked:   tok.RevokedAt != nil,
+				}
+				if tok.LastUsedAt != nil {
+					row.LastUsedAt = tok.LastUsedAt.UTC().Format(time.RFC3339)
+				}
+				rows = append(rows, row)
+			}
+		} else if !mustShowSecret {
+			http.Error(w, "list failed", http.StatusInternalServerError)
+			return
+		}
+	} else if !mustShowSecret {
 		http.Error(w, "list failed", http.StatusInternalServerError)
 		return
-	}
-	listed, ok := listResp.(controlapi.ListApiKeys200JSONResponse)
-	if !ok {
-		http.Error(w, "list failed", http.StatusInternalServerError)
-		return
-	}
-
-	rows := make([]accountTokenRow, 0, len(listed))
-	for _, tok := range listed {
-		row := accountTokenRow{
-			ID:        tok.Id.String(),
-			Name:      tok.Name,
-			Prefix:    tok.Prefix,
-			CreatedAt: tok.CreatedAt.UTC().Format(time.RFC3339),
-			Revoked:   tok.RevokedAt != nil,
-		}
-		if tok.LastUsedAt != nil {
-			row.LastUsedAt = tok.LastUsedAt.UTC().Format(time.RFC3339)
-		}
-		rows = append(rows, row)
 	}
 
 	v := accountTokensView{
