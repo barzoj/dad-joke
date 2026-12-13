@@ -17,6 +17,7 @@ import (
 	"github.com/barzoj/dad-joke/internal/mailer"
 	djmcp "github.com/barzoj/dad-joke/internal/mcp"
 	"github.com/barzoj/dad-joke/internal/oauth"
+	"github.com/barzoj/dad-joke/internal/publicsite"
 	"github.com/barzoj/dad-joke/internal/pwreset"
 	"github.com/barzoj/dad-joke/internal/ratelimit"
 	"github.com/barzoj/dad-joke/internal/store"
@@ -203,6 +204,13 @@ func New(cfg Config) (*Server, error) {
 	}
 	oauthSrv.SetPasswordReset(pwResetSvc)
 	oauthSrv.Mount(root)
+
+	if err := publicsite.Mount(root, publicsite.Config{
+		AllowSignup:  allowSignup,
+		OAuthEnabled: oauthSrv.Enabled(),
+	}); err != nil {
+		return nil, fmt.Errorf("server: public site: %w", err)
+	}
 
 	auditLogger := audit.Logger{Store: cfg.Store.Audits(), Clock: clock}
 	control := &ControlAPI{

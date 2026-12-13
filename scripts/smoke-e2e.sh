@@ -179,6 +179,50 @@ echo "==> waiting for ${BASE_URL}/healthz"
 wait_healthz "${BASE_URL}"
 echo "healthz ok"
 
+echo "==> public landing GET / + doc pages (crawl same-origin hrefs)"
+LANDING_CODE=$(curl -sS -o /tmp/dj-smoke-landing.html -w '%{http_code}' "${BASE_URL}/")
+if [[ "${LANDING_CODE}" != "200" ]]; then
+  echo "GET / failed: ${LANDING_CODE}" >&2
+  cat /tmp/dj-smoke-landing.html >&2 || true
+  exit 1
+fi
+BASE_URL="${BASE_URL}" python3 - <<'PY'
+import os, pathlib, re, urllib.error, urllib.request
+origin = os.environ["BASE_URL"].rstrip("/")
+base = pathlib.Path("/tmp/dj-smoke-landing.html").read_text(encoding="utf-8")
+for n in ("<h1>Dad Joke</h1>", "/privacy", "/safety", "/faq", "/pricing"):
+  if n not in base:
+    raise SystemExit(f"landing missing {n!r}")
+hrefs = sorted(set(re.findall(r'href="(/[^"#]*)', base)))
+marks = {
+  "/privacy": "Who operates the data",
+  "/safety": "Child session and agent privileges",
+  "/faq": "What is Dad Joke?",
+  "/pricing": "No published price list",
+}
+for path in hrefs:
+  with urllib.request.urlopen(origin + path) as r:
+    if r.status != 200:
+      raise SystemExit(f"crawl {path} → {r.status}")
+    body = r.read().decode("utf-8", errors="replace")
+  if path in marks and marks[path] not in body:
+    raise SystemExit(f"{path} missing markdown content marker")
+try:
+  urllib.request.urlopen(origin + "/no-such-smoke-landing-path")
+  raise SystemExit("unknown path expected 404")
+except urllib.error.HTTPError as e:
+  if e.code != 404:
+    raise SystemExit(f"unknown path → {e.code}")
+req = urllib.request.Request(origin + "/", method="HEAD")
+with urllib.request.urlopen(req) as r:
+  if r.status != 200:
+    raise SystemExit(f"HEAD / → {r.status}")
+  ctype = r.headers.get("Content-Type", "")
+  if "text/html" not in ctype.lower():
+    raise SystemExit(f"HEAD Content-Type={ctype!r}")
+print(f"landing ok ({len(hrefs)} same-origin hrefs)")
+PY
+
 SUFFIX="$(python3 -c 'import uuid; print(uuid.uuid4().hex[:10])')"
 EMAIL="smoke-${SUFFIX}@example.com"
 PASSWORD="Smoke!${SUFFIX}Aa1"
@@ -371,6 +415,16 @@ print("oauth signup", sys.argv[2], "HTML 403 ok")
   OAUTH_AS_CODE=$(curl -sS -o /tmp/dj-smoke-oauth-as.json -w '%{http_code}' \
     "${CLOSED_BASE}/.well-known/oauth-authorization-server" || true)
   if [[ "${OAUTH_AS_CODE}" == "200" ]]; then
+    echo "==> landing must hide /oauth/signup when ALLOW_SIGNUP=false"
+    CLOSED_LANDING=$(curl -sS "${CLOSED_BASE}/")
+    if printf '%s' "${CLOSED_LANDING}" | grep -Fq '/oauth/signup'; then
+      echo "signup-closed landing still links /oauth/signup" >&2
+      exit 1
+    fi
+    if ! printf '%s' "${CLOSED_LANDING}" | grep -Fq '/account/login'; then
+      echo "signup-closed landing missing sign-in link" >&2
+      exit 1
+    fi
     echo "==> GET|POST /oauth/signup must 403 HTML when ALLOW_SIGNUP=false (OAuth on)"
     assert_oauth_signup_disabled_html GET "${CLOSED_BASE}/oauth/signup"
     assert_oauth_signup_disabled_html POST "${CLOSED_BASE}/oauth/signup"
