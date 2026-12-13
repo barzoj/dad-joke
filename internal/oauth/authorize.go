@@ -57,6 +57,19 @@ func (s *Server) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Deny consent: trusted redirect with access_denied (RFC 6749) + iss (RFC 9207).
+	if strings.EqualFold(strings.TrimSpace(r.FormValue("decision")), "deny") {
+		http.SetCookie(w, s.clearCSRFCookie())
+		s.writeAuthorizeError(w, r, &authorizeError{
+			status:      http.StatusFound,
+			code:        "access_denied",
+			desc:        "the resource owner denied the request",
+			redirectURI: p.RedirectURI,
+			state:       p.State,
+		})
+		return
+	}
+
 	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
 	pass := r.FormValue("password")
 	ip := clientIP(r)
@@ -183,18 +196,18 @@ func (s *Server) issueAuthCodeAndRedirect(w http.ResponseWriter, r *http.Request
 		return
 	}
 	http.SetCookie(w, s.clearCSRFCookie())
-	redirectWithQuery(w, r, trusted, map[string]string{
+	s.redirectWithQuery(w, r, trusted, map[string]string{
 		"code":  rawCode,
 		"state": p.State,
 	})
 }
 
 type authorizeError struct {
-	status     int
-	code       string
-	desc       string
+	status      int
+	code        string
+	desc        string
 	redirectURI string // when set and trusted, redirect with error=
-	state      string
+	state       string
 }
 
 func (s *Server) writeAuthorizeError(w http.ResponseWriter, r *http.Request, e *authorizeError) {
@@ -206,7 +219,7 @@ func (s *Server) writeAuthorizeError(w http.ResponseWriter, r *http.Request, e *
 		if e.state != "" {
 			q["state"] = e.state
 		}
-		if redirectWithQuery(w, r, e.redirectURI, q) {
+		if s.redirectWithQuery(w, r, e.redirectURI, q) {
 			return
 		}
 	}
@@ -214,9 +227,10 @@ func (s *Server) writeAuthorizeError(w http.ResponseWriter, r *http.Request, e *
 }
 
 // redirectWithQuery sends a 302 to baseURI (must already be an exact registered
-// client redirect_uri) with the given query parameters. Returns false if baseURI
-// is not a valid absolute URL.
-func redirectWithQuery(w http.ResponseWriter, r *http.Request, baseURI string, params map[string]string) bool {
+// client redirect_uri) with the given query parameters plus RFC 9207 iss set to
+// the configured issuer (overwriting any pre-existing iss on the redirect_uri).
+// Returns false if baseURI is not a valid absolute URL.
+func (s *Server) redirectWithQuery(w http.ResponseWriter, r *http.Request, baseURI string, params map[string]string) bool {
 	ru, err := url.Parse(baseURI)
 	if err != nil || ru.Scheme == "" || ru.Host == "" {
 		return false
@@ -228,6 +242,8 @@ func redirectWithQuery(w http.ResponseWriter, r *http.Request, baseURI string, p
 		}
 		q.Set(k, v)
 	}
+	// Always last so authorization responses cannot omit or spoof iss.
+	q.Set("iss", s.Issuer())
 	ru.RawQuery = q.Encode()
 	// Location is derived from an exact-matched registered redirect_uri.
 	http.Redirect(w, r, ru.String(), http.StatusFound) // #nosec G710 -- allowlisted redirect_uri

@@ -144,6 +144,10 @@ func TestOAuth_MetadataAndDisabledWithoutBaseURL(t *testing.T) {
 	if len(methods) != 1 || methods[0] != "S256" {
 		t.Fatalf("pkce methods=%v", methods)
 	}
+	issFlag, ok := meta["authorization_response_iss_parameter_supported"].(bool)
+	if !ok || !issFlag {
+		t.Fatalf("authorization_response_iss_parameter_supported=%v want true", meta["authorization_response_iss_parameter_supported"])
+	}
 
 	prm, err := http.Get(base2 + "/.well-known/oauth-protected-resource")
 	if err != nil {
@@ -232,6 +236,12 @@ func TestOAuth_HappyPathAndMCPWithPATStillWorks(t *testing.T) {
 	code := u.Query().Get("code")
 	if code == "" || u.Query().Get("state") != "xyz" {
 		t.Fatalf("redirect loc=%s", loc)
+	}
+	if u.Query().Get("iss") != public {
+		t.Fatalf("success iss=%q want %q loc=%s", u.Query().Get("iss"), public, loc)
+	}
+	if len(u.Query()["iss"]) != 1 {
+		t.Fatalf("duplicate iss on success Location: %s", loc)
 	}
 
 	tokResp, err := http.PostForm(base+"/oauth/token", url.Values{
@@ -712,6 +722,9 @@ func TestOAuth_PKCEPlainAndMissingChallengeRejected(t *testing.T) {
 	if loc := plain.Header.Get("Location"); !strings.Contains(loc, "error=") {
 		t.Fatalf("plain PKCE redirect missing error: %s", loc)
 	}
+	if pu, err := url.Parse(plain.Header.Get("Location")); err != nil || pu.Query().Get("iss") != public {
+		t.Fatalf("plain PKCE iss missing: %s", plain.Header.Get("Location"))
+	}
 
 	missing, err := c.Get(base + "/oauth/authorize?" + url.Values{
 		"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {redir},
@@ -726,6 +739,80 @@ func TestOAuth_PKCEPlainAndMissingChallengeRejected(t *testing.T) {
 	}
 	if loc := missing.Header.Get("Location"); !strings.Contains(loc, "error=") {
 		t.Fatalf("missing challenge redirect missing error: %s", loc)
+	}
+	if mu, err := url.Parse(missing.Header.Get("Location")); err != nil || mu.Query().Get("iss") != public {
+		t.Fatalf("missing challenge iss missing: %s", missing.Header.Get("Location"))
+	}
+}
+
+func TestOAuth_DenyAndInvalidScopeCarryIss(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	seedUser(t, st, "parent@example.com", "password123")
+	public := "http://oauth.test.invalid"
+	base, _ := startOAuthServer(t, st, public)
+	redir := "http://127.0.0.1:39989/cb-iss"
+	clientID := registerClient(t, base, redir)
+	_, challenge := pkcePair(t)
+	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	scope, err := c.Get(base + "/oauth/authorize?" + url.Values{
+		"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {redir},
+		"code_challenge": {challenge}, "code_challenge_method": {"S256"},
+		"resource": {public + "/mcp"}, "scope": {"mcp other"}, "state": {"scope-st"},
+	}.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = scope.Body.Close() }()
+	if scope.StatusCode != http.StatusFound {
+		t.Fatalf("invalid_scope status=%d", scope.StatusCode)
+	}
+	su, err := url.Parse(scope.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if su.Query().Get("error") != "invalid_scope" || su.Query().Get("iss") != public || su.Query().Get("state") != "scope-st" {
+		t.Fatalf("invalid_scope Location=%s", scope.Header.Get("Location"))
+	}
+
+	jar, _ := cookiejar.New(nil)
+	hc := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	login, err := hc.Get(base + "/oauth/authorize?" + url.Values{
+		"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {redir},
+		"code_challenge": {challenge}, "code_challenge_method": {"S256"},
+		"resource": {public + "/mcp"}, "state": {"deny-st"},
+	}.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lb, _ := io.ReadAll(login.Body)
+	_ = login.Body.Close()
+	csrf := formValue(string(lb), "csrf")
+	if csrf == "" || !strings.Contains(string(lb), `value="deny"`) {
+		t.Fatalf("login missing csrf/deny: %s", lb)
+	}
+	deny, err := hc.PostForm(base+"/oauth/authorize", url.Values{
+		"csrf": {csrf}, "client_id": {clientID}, "redirect_uri": {redir},
+		"code_challenge": {challenge}, "code_challenge_method": {"S256"},
+		"resource": {public + "/mcp"}, "state": {"deny-st"}, "decision": {"deny"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = deny.Body.Close() }()
+	if deny.StatusCode != http.StatusFound {
+		t.Fatalf("deny status=%d", deny.StatusCode)
+	}
+	du, err := url.Parse(deny.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if du.Query().Get("error") != "access_denied" || du.Query().Get("iss") != public || du.Query().Get("state") != "deny-st" {
+		t.Fatalf("deny Location=%s", deny.Header.Get("Location"))
+	}
+	if du.Query().Get("code") != "" {
+		t.Fatalf("deny must not issue code: %s", deny.Header.Get("Location"))
 	}
 }
 
@@ -849,6 +936,9 @@ func completeAuthCode(t *testing.T, base, public, clientID, redir, challenge, em
 	code := u.Query().Get("code")
 	if code == "" {
 		t.Fatal("missing code")
+	}
+	if u.Query().Get("iss") != public {
+		t.Fatalf("code redirect iss=%q want %q loc=%s", u.Query().Get("iss"), public, r2.Header.Get("Location"))
 	}
 	return code
 }
