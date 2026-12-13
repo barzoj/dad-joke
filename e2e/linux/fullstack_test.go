@@ -39,36 +39,32 @@ func mongoURI(t *testing.T) string {
 func openStore(t *testing.T) *mongostore.Store {
 	t.Helper()
 	uri := mongoURI(t)
+	if err := mongostore.WaitReady(uri, 30*time.Second); err != nil {
+		t.Fatalf("mongo ready: %v", err)
+	}
 	dbName := "dadjoke_e2e_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	t.Cleanup(cancel)
-
-	var st *mongostore.Store
-	var lastErr error
-	backoff := 250 * time.Millisecond
-	for attempt := 1; attempt <= 5; attempt++ {
-		st, lastErr = mongostore.Open(ctx, mongostore.Config{URI: uri, Database: dbName})
-		if lastErr == nil {
-			break
-		}
-		if attempt == 5 {
-			t.Fatalf("mongo Open: %v", lastErr)
-		}
-		time.Sleep(backoff)
-		backoff *= 2
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	st, err := mongostore.Open(ctx, mongostore.Config{URI: uri, Database: dbName})
+	if err != nil {
+		t.Fatalf("mongo Open: %v", err)
 	}
 	t.Cleanup(func() {
 		dropCtx, dropCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer dropCancel()
 		_ = st.Close(dropCtx)
 	})
-	if err := st.EnsureIndexes(ctx); err != nil {
+	if err := mongostore.WithCatalogLock(uri, func(idxCtx context.Context) error {
+		return st.EnsureIndexes(idxCtx)
+	}); err != nil {
 		t.Fatalf("EnsureIndexes: %v", err)
 	}
-	if err := policycatalog.Seed(ctx, st); err != nil {
+	seedCtx, seedCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer seedCancel()
+	if err := policycatalog.Seed(seedCtx, st); err != nil {
 		t.Fatalf("Seed policy catalog: %v", err)
 	}
-	if _, err := policyprofile.Seed(ctx, st); err != nil {
+	if _, err := policyprofile.Seed(seedCtx, st); err != nil {
 		t.Fatalf("Seed policy profiles: %v", err)
 	}
 	return st
@@ -842,6 +838,62 @@ func TestTC16_FullStackAccountTokenAgentMCPScript(t *testing.T) {
 	if mcpRes.StatusCode != http.StatusUnauthorized {
 		body, _ := io.ReadAll(mcpRes.Body)
 		t.Fatalf("revoked PAT mcp status=%d body=%s", mcpRes.StatusCode, body)
+	}
+}
+
+// TestTC16_FailClosedMongoHung covers a Mongo that accepts TCP and never
+// speaks. Startup must exit inside the open budget instead of listening.
+func TestTC16_FailClosedMongoHung(t *testing.T) {
+	mongoURI(t)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = c.Close() }()
+				time.Sleep(time.Minute)
+			}()
+		}
+	}()
+
+	serverBin := buildServer(t)
+	// runServe bounds Open+indexes+seed at 15s. 25s leaves room for process
+	// start and fails the test if that budget is ignored.
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, serverBin)
+	cmd.Env = append(os.Environ(),
+		"DAD_JOKE_MONGODB_URI=mongodb://"+ln.Addr().String(),
+		"DAD_JOKE_HTTP_ADDR=127.0.0.1:0",
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	_ = ln.Close()
+	<-acceptDone
+	out := stdout.String() + stderr.String()
+	if ctx.Err() != nil {
+		t.Fatalf("server did not fail closed within the open budget: %v\n%s", ctx.Err(), out)
+	}
+	if err == nil {
+		t.Fatal("server started against a hung mongo; want non-zero exit")
+	}
+	if strings.Contains(out, "listening on") {
+		t.Fatalf("server listened: %s", out)
+	}
+	if !strings.Contains(out, "open store") && !strings.Contains(out, "mongo") {
+		t.Fatalf("unexpected output: %s", out)
 	}
 }
 
