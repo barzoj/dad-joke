@@ -86,30 +86,10 @@ func looksLikeClientIDURL(clientID string) bool {
 	return u.Scheme == "http" || u.Scheme == "https"
 }
 
-// isValidRedirectURL reports whether raw is an acceptable CIMD Client
-// Identifier URL. The name matches CodeQL's RedirectCheckBarrierGuard pattern
-// (isValidRedirectURL) so a successful check is treated as an SSRF barrier.
-func isValidRedirectURL(raw string) bool {
-	return validateClientIDURL(raw) == nil
-}
-
-// validatedCIMDFetchURL returns a https URL string rebuilt from validated CIMD
-// Client Identifier URL components, or ok=false when invalid. Modeled as a
-// go/request-forgery barrier (see .github/codeql/models/request-forgery.model.yml).
-func validatedCIMDFetchURL(raw string) (string, bool) {
-	if !isValidRedirectURL(raw) {
-		return "", false
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return "", false
-	}
-	return (&url.URL{Scheme: "https", Host: u.Host, Path: u.Path, RawPath: u.RawPath}).String(), true
-}
-
 // validateClientIDURL enforces draft-ietf-oauth-client-id-metadata-document §3
 // Client Identifier URL shape (https, path other than /, no userinfo/fragment/
 // dot-segments; query rejected for stable string identity).
+// Shape checks alone are NOT an SSRF barrier — dial-time IP allowlisting is.
 func validateClientIDURL(clientID string) error {
 	u, err := url.Parse(clientID)
 	if err != nil {

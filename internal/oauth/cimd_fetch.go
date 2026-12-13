@@ -17,31 +17,31 @@ import (
 // (RFC 6890 / SSRF-relevant). Checked after IsLoopback/IsPrivate/link-local.
 var cimdForbiddenPrefixes = mustParsePrefixes(
 	// IPv4
-	"0.0.0.0/8",        // "this" network
-	"100.64.0.0/10",    // CGNAT / shared address space (RFC 6598)
-	"169.254.0.0/16",   // link-local (also IsLinkLocalUnicast)
-	"192.0.0.0/24",     // IETF protocol assignments
-	"192.0.2.0/24",     // TEST-NET-1
-	"198.18.0.0/15",    // benchmarking (RFC 2544)
-	"198.51.100.0/24",  // TEST-NET-2
-	"203.0.113.0/24",   // TEST-NET-3
-	"224.0.0.0/4",      // multicast
-	"240.0.0.0/4",      // reserved
+	"0.0.0.0/8",       // "this" network
+	"100.64.0.0/10",   // CGNAT / shared address space (RFC 6598)
+	"169.254.0.0/16",  // link-local (also IsLinkLocalUnicast)
+	"192.0.0.0/24",    // IETF protocol assignments
+	"192.0.2.0/24",    // TEST-NET-1
+	"198.18.0.0/15",   // benchmarking (RFC 2544)
+	"198.51.100.0/24", // TEST-NET-2
+	"203.0.113.0/24",  // TEST-NET-3
+	"224.0.0.0/4",     // multicast
+	"240.0.0.0/4",     // reserved
 	"255.255.255.255/32",
 	// IPv6
-	"::/128",           // unspecified
-	"::1/128",          // loopback
-	"::ffff:0:0/96",    // IPv4-mapped (Unmap handles most; keep belt)
-	"64:ff9b::/96",     // NAT64 well-known prefix
-	"64:ff9b:1::/48",   // NAT64 local-use
-	"100::/64",         // discard-only
-	"2001::/32",        // Teredo
-	"2001:2::/48",      // benchmarking
-	"2001:db8::/32",    // documentation
-	"2002::/16",        // 6to4
-	"fc00::/7",         // ULA (also IsPrivate)
-	"fe80::/10",        // link-local
-	"ff00::/8",         // multicast
+	"::/128",         // unspecified
+	"::1/128",        // loopback
+	"::ffff:0:0/96",  // IPv4-mapped (Unmap handles most; keep belt)
+	"64:ff9b::/96",   // NAT64 well-known prefix
+	"64:ff9b:1::/48", // NAT64 local-use
+	"100::/64",       // discard-only
+	"2001::/32",      // Teredo
+	"2001:2::/48",    // benchmarking
+	"2001:db8::/32",  // documentation
+	"2002::/16",      // 6to4
+	"fc00::/7",       // ULA (also IsPrivate)
+	"fe80::/10",      // link-local
+	"ff00::/8",       // multicast
 )
 
 func mustParsePrefixes(cidrs ...string) []netip.Prefix {
@@ -56,17 +56,56 @@ func mustParsePrefixes(cidrs ...string) []netip.Prefix {
 	return out
 }
 
+// cimdLookupIPAddr resolves a hostname for CIMD fetches. Overridable in tests
+// to simulate DNS answers (including rebinding / private-only replies).
+var cimdLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+// filterCIMDDialAddrs keeps only addresses allowed for outbound CIMD HTTP
+// (post-DNS SSRF allowlist). Empty means fail closed.
+func filterCIMDDialAddrs(addrs []netip.Addr, allowLoopback bool) []netip.Addr {
+	var safe []netip.Addr
+	for _, ip := range addrs {
+		if forbiddenCIMDIP(ip, allowLoopback) {
+			continue
+		}
+		safe = append(safe, ip)
+	}
+	return safe
+}
+
+// cimdPinnedFetchURL builds an https URL whose host is a dial-allowed IP from
+// addrs (already intended to be filterCIMDDialAddrs output; forbidden addresses
+// are skipped again). ok=false when no allowed address remains. This is the
+// SSRF barrier modeled for CodeQL (see .github/codeql/models/request-forgery.model.yml):
+// the returned host is never a user-supplied hostname and never a forbidden IP.
+func cimdPinnedFetchURL(addrs []netip.Addr, port, path, rawPath string, allowLoopback bool) (string, bool) {
+	for _, ip := range orderSafeAddrs(addrs) {
+		if forbiddenCIMDIP(ip, allowLoopback) {
+			continue
+		}
+		host := net.JoinHostPort(ip.String(), port)
+		return (&url.URL{Scheme: "https", Host: host, Path: path, RawPath: rawPath}).String(), true
+	}
+	return "", false
+}
+
 // cimdFetch downloads the Client ID Metadata Document at clientID (the URL).
 // It refuses non-https (already validated), follows no redirects, bounds size
 // and time (including DNS), and refuses connections whose resolved IP is
 // special-use unless AllowLoopback is set (test fixtures only — then only
 // loopback is allowed, not other private/special ranges).
+//
+// The outbound request URL host is a pinned allowlisted IP (not the Client
+// Identifier hostname). TLS ServerName and the HTTP Host header keep the
+// original hostname so name-based virtual hosts and cert verify still work.
+// DialContext dials only the same filtered IP list (no hostname re-resolve).
 func (s *Server) cimdFetch(ctx context.Context, clientID string) ([]byte, error) {
-	fetchURL, ok := validatedCIMDFetchURL(clientID)
-	if !ok {
-		return nil, cimdErrorf("client_id metadata URL must use https")
+	if err := validateClientIDURL(clientID); err != nil {
+		return nil, err
 	}
-	u, err := url.Parse(fetchURL)
+	u, err := url.Parse(clientID)
 	if err != nil {
 		return nil, cimdErrorf("client_id is not a valid URL")
 	}
@@ -96,14 +135,12 @@ func (s *Server) cimdFetch(ctx context.Context, clientID string) ([]byte, error)
 		}
 		return nil, cimdErrorf("client metadata document unreachable")
 	}
-	var safe []netip.Addr
-	for _, ip := range ips {
-		if forbiddenCIMDIP(ip, s.cimd.AllowLoopback) {
-			continue
-		}
-		safe = append(safe, ip)
-	}
+	safe := filterCIMDDialAddrs(ips, s.cimd.AllowLoopback)
 	if len(safe) == 0 {
+		return nil, cimdErrorf("client metadata document resolves to a disallowed network")
+	}
+	fetchURL, ok := cimdPinnedFetchURL(safe, port, u.Path, u.RawPath, s.cimd.AllowLoopback)
+	if !ok {
 		return nil, cimdErrorf("client metadata document resolves to a disallowed network")
 	}
 
@@ -119,6 +156,7 @@ func (s *Server) cimdFetch(ctx context.Context, clientID string) ([]byte, error)
 		ResponseHeaderTimeout: timeout,
 		TLSHandshakeTimeout:   timeout,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// Ignore addr from the request URL / resolver: dial only pre-filtered IPs.
 			var last error
 			for _, ip := range ordered {
 				c, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
@@ -151,16 +189,15 @@ func (s *Server) cimdFetch(ctx context.Context, clientID string) ([]byte, error)
 		},
 	}
 
-	// Intentional outbound fetch of a Client Identifier URL (CIMD). Guards:
-	// isValidRedirectURL barrier, https rebuild, no redirects, FetchTimeout
-	// including DNS, DialContext pins to IPs that passed forbiddenCIMDIP.
-	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, fetchURL, nil) // #nosec G704 -- CIMD SSRF guards above
+	// Request URL host is a pinned allowlisted IP from cimdPinnedFetchURL.
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, fetchURL, nil) // #nosec G704 -- dial-pinned allowlisted IP host
 	if err != nil {
 		return nil, cimdErrorf("client metadata document unreachable")
 	}
+	req.Host = u.Host // original Client Identifier host[:port] for virtual hosts
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := client.Do(req) // #nosec G704 -- dial pins vetted IPs only
+	resp, err := client.Do(req) // #nosec G704 -- DialContext pins vetted IPs only
 	if err != nil {
 		var cre *clientResolveError
 		if errors.As(err, &cre) {
@@ -192,7 +229,7 @@ func resolveHostIPs(ctx context.Context, host string) ([]netip.Addr, error) {
 		return []netip.Addr{ip}, nil
 	}
 	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	addrs, err := cimdLookupIPAddr(ctx, host)
 	if err != nil || len(addrs) == 0 {
 		return nil, fmt.Errorf("lookup: %w", err)
 	}

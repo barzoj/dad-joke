@@ -236,8 +236,8 @@ func TestE2E_OAuth_CIMD_Negatives(t *testing.T) {
 		if resp.Header.Get("Location") != "" {
 			t.Fatalf("unlisted redirect_uri must not Location-redirect: %s", resp.Header.Get("Location"))
 		}
-		if oauthErrorCode(t, body) != "invalid_request" && !strings.Contains(strings.ToLower(body), "redirect") {
-			t.Fatalf("redirect_uri not listed body=%s", body)
+		if got := oauthErrorCode(t, body); got != "invalid_request" {
+			t.Fatalf("redirect_uri not listed: want invalid_request, got %q body=%s", got, body)
 		}
 	})
 

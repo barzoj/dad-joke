@@ -3,6 +3,7 @@ package oauth
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -22,6 +23,8 @@ func TestValidateClientIDURL(t *testing.T) {
 	}{
 		{"https://example.com/client.json", ""},
 		{"https://example.com:8443/a/b", ""},
+		{"https://169.254.169.254/x", ""}, // shape OK; dial-time SSRF refuses
+		{"https://10.0.0.1/oauth/client-metadata.json", ""},
 		{"http://example.com/client.json", "https"},
 		{"https://user:pass@example.com/c", "userinfo"},
 		{"https://example.com/", "path"},
@@ -38,16 +41,10 @@ func TestValidateClientIDURL(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%q: unexpected err %v", tc.in, err)
 			}
-			if !isValidRedirectURL(tc.in) {
-				t.Fatalf("%q: isValidRedirectURL false", tc.in)
-			}
 			continue
 		}
 		if err == nil || !strings.Contains(strings.ToLower(err.Error()), tc.wantErr) {
 			t.Fatalf("%q: err=%v want substring %q", tc.in, err, tc.wantErr)
-		}
-		if isValidRedirectURL(tc.in) {
-			t.Fatalf("%q: isValidRedirectURL true", tc.in)
 		}
 	}
 }
@@ -94,8 +91,77 @@ func TestForbiddenCIMDIP(t *testing.T) {
 	if !forbiddenCIMDIP(must("2001::1"), false) {
 		t.Fatal("Teredo forbidden")
 	}
+	// IPv4-mapped forms must Unmap into the same denylist.
+	for _, s := range []string{
+		"::ffff:127.0.0.1",
+		"::ffff:10.0.0.1",
+		"::ffff:169.254.169.254",
+		"::ffff:100.64.0.1",
+		"::ffff:192.168.0.1",
+	} {
+		if !forbiddenCIMDIP(must(s), false) {
+			t.Fatalf("IPv4-mapped %s must be forbidden", s)
+		}
+	}
+	if forbiddenCIMDIP(must("::ffff:8.8.8.8"), false) {
+		t.Fatal("IPv4-mapped public should be allowed after Unmap")
+	}
 	if forbiddenCIMDIP(must("8.8.8.8"), false) {
 		t.Fatal("public IPv4 should be allowed")
+	}
+}
+
+func TestFilterCIMDDialAddrs_DropsForbiddenKeepsPublic(t *testing.T) {
+	t.Parallel()
+	must := func(s string) netip.Addr {
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	in := []netip.Addr{
+		must("127.0.0.1"),
+		must("10.0.0.1"),
+		must("169.254.169.254"),
+		must("100.64.1.2"),
+		must("8.8.8.8"),
+		must("::ffff:192.168.1.1"),
+	}
+	got := filterCIMDDialAddrs(in, false)
+	if len(got) != 1 || got[0].String() != "8.8.8.8" {
+		t.Fatalf("got=%v", got)
+	}
+	if len(filterCIMDDialAddrs(in[:4], false)) != 0 {
+		t.Fatal("all-forbidden must yield empty")
+	}
+	loop := filterCIMDDialAddrs([]netip.Addr{must("127.0.0.1"), must("10.0.0.1")}, true)
+	if len(loop) != 1 || !loop[0].IsLoopback() {
+		t.Fatalf("AllowLoopback must keep only loopback, got=%v", loop)
+	}
+}
+
+func TestCIMDPinnedFetchURL(t *testing.T) {
+	t.Parallel()
+	must := func(s string) netip.Addr {
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	if _, ok := cimdPinnedFetchURL([]netip.Addr{must("10.0.0.1"), must("169.254.1.1")}, "443", "/x", "", false); ok {
+		t.Fatal("forbidden-only must not pin a URL")
+	}
+	urlStr, ok := cimdPinnedFetchURL([]netip.Addr{must("10.0.0.1"), must("8.8.8.8")}, "443", "/oauth/client-metadata.json", "", false)
+	if !ok {
+		t.Fatal("expected pin")
+	}
+	if !strings.HasPrefix(urlStr, "https://8.8.8.8:443/") {
+		t.Fatalf("pinned URL must use allowlisted IP host, got %q", urlStr)
+	}
+	if strings.Contains(urlStr, "10.0.0.1") {
+		t.Fatalf("must not embed forbidden IP: %q", urlStr)
 	}
 }
 
@@ -236,8 +302,68 @@ func TestCIMDFetch_PrivateIPLiteral(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.cimdFetch(context.Background(), "https://10.1.2.3/oauth/client-metadata.json")
+	for _, id := range []string{
+		"https://10.1.2.3/oauth/client-metadata.json",
+		"https://169.254.169.254/latest/meta-data",
+		"https://100.64.0.1/oauth/client-metadata.json",
+		"https://127.0.0.1/oauth/client-metadata.json",
+	} {
+		_, err = s.cimdFetch(context.Background(), id)
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "disallowed") {
+			t.Fatalf("%s: err=%v", id, err)
+		}
+	}
+}
+
+func TestCIMDFetch_DNSRebindingDropsPrivateAnswers(t *testing.T) {
+	old := cimdLookupIPAddr
+	t.Cleanup(func() { cimdLookupIPAddr = old })
+
+	s, err := New(Config{
+		Store: memory.New(), PublicBaseURL: "http://127.0.0.1:9",
+		CIMD: CIMDConfig{AllowLoopback: false, FetchTimeout: time.Second},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Hostname shape is fine; resolver returns only special-use / private IPs.
+	cimdLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		if host != "evil.example" {
+			t.Fatalf("unexpected host %q", host)
+		}
+		return []net.IPAddr{
+			{IP: net.ParseIP("169.254.169.254")},
+			{IP: net.ParseIP("10.0.0.1")},
+			{IP: net.ParseIP("100.64.0.5")},
+			{IP: net.ParseIP("127.0.0.1")},
+			{IP: net.ParseIP("::ffff:192.168.0.9")},
+		}, nil
+	}
+	_, err = s.cimdFetch(context.Background(), "https://evil.example/oauth/client-metadata.json")
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "disallowed") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("private-only DNS must fail closed: err=%v", err)
+	}
+
+	// Mixed public + private: private must be filtered before dial / pin.
+	cimdLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return []net.IPAddr{
+			{IP: net.ParseIP("10.0.0.1")},
+			{IP: net.ParseIP("127.0.0.1")},
+			{IP: net.ParseIP("203.0.113.10")}, // TEST-NET-3 still forbidden by prefix list
+			{IP: net.ParseIP("1.1.1.1")},
+		}, nil
+	}
+	ips, err := resolveHostIPs(context.Background(), "mixed.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	safe := filterCIMDDialAddrs(ips, false)
+	if len(safe) != 1 || safe[0].String() != "1.1.1.1" {
+		t.Fatalf("rebinding filter got %v", safe)
+	}
+	pinned, ok := cimdPinnedFetchURL(safe, "443", "/oauth/client-metadata.json", "", false)
+	if !ok || !strings.HasPrefix(pinned, "https://1.1.1.1:443/") {
+		t.Fatalf("pinned=%q ok=%v", pinned, ok)
 	}
 }
