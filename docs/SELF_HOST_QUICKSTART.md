@@ -230,13 +230,12 @@ Enrollment **must** use an agent token (`dj_agt_…`) from `POST /v1/agent-token
 | `dj_agt_…` | Windows `install --token`, AgentAPI (`/v1/heartbeat`, `/v1/policy`, …) | ControlAPI, MCP `/mcp` |
 | `dj_pat_…` / `dj_ses_…` | ControlAPI, MCP `/mcp`, creating agent tokens | AgentAPI / `install --token` for a working enrollment |
 
-**Current failure mode if you install with a non-`dj_agt_` value (for example a PAT):**
+**Install / enroll fail closed on the wrong credential:**
 
-1. `install --token` accepts any non-empty string and stores it verbatim (`token=(set from --token)`). There is **no** prefix check at install time.
-2. The service starts; heartbeats to AgentAPI fail with HTTP **401** (`code: unauthorized`, `message: missing or invalid bearer token`).
-3. The heartbeat loop logs `heartbeat: beat failed (continuing): …` and keeps running — the machine never enrolls / never shows as online.
-
-Do not pass a PAT, session token, or local hex placeholder when you intend cloud enrollment. Create a real `dj_agt_…` first.
+1. `install --token` requires the `dj_agt_…` prefix. A PAT (`dj_pat_…`), session token, or any other non-agent value exits non-zero with a clear error and does **not** install or start the service.
+2. When `--backend-url` is set, install verifies the token with AgentAPI (`POST /v1/heartbeat`) before the service is left running. An unknown or revoked `dj_agt_…` token (HTTP **401**, message includes `agent token rejected by server`) fails enroll loudly, rolls back the install, and leaves no silently running service. Unreachable backends, timeouts, and other non-401 failures also fail closed with `enroll: heartbeat failed…` (do not treat that as a bad-token diagnosis).
+3. Create a real `dj_agt_…` from `POST /v1/agent-tokens` (or MCP `manage_agent_tokens` with `action=create`) before enrolling.
+4. Reinstall / upgrade **without** `--token` preserves the on-disk token. A legacy PAT left from an older agent therefore keeps the old silent-401 heartbeat loop until you re-run `install --token dj_agt_…` (and `--backend-url` if needed) to repair enrollment. A failed rotation to a bad `dj_agt_…` restores the previous config and restarts the service.
 
 ---
 

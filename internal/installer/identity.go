@@ -2,7 +2,9 @@ package installer
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/barzoj/dad-joke/internal/config"
@@ -136,51 +138,74 @@ func reconcileConfig(existing *config.Config, opts InstallOptions) (config.Confi
 // ensureConfig loads/creates config.json, applying identity rules. previous is
 // the prior file bytes when an existing file was modified (for rollback).
 // written is true when the file was created or overwritten.
-func (s *Service) ensureConfig(opts InstallOptions) (out InstallOutcome, previous []byte, written bool, err error) {
+func (s *Service) ensureConfig(opts InstallOptions) (out InstallOutcome, cfg config.Config, previous []byte, written bool, err error) {
 	exists, err := s.host.FileExists(s.paths.ConfigPath)
 	if err != nil {
-		return out, nil, false, fmt.Errorf("stat config: %w", err)
+		return out, cfg, nil, false, fmt.Errorf("stat config: %w", err)
 	}
 
 	var existing *config.Config
 	if exists {
 		previous, err = s.host.ReadFile(s.paths.ConfigPath)
 		if err != nil {
-			return out, nil, false, fmt.Errorf("read config: %w", err)
+			return out, cfg, nil, false, fmt.Errorf("read config: %w", err)
 		}
 		parsed, perr := config.Parse(bytes.NewReader(previous))
 		if perr != nil {
-			return out, nil, false, fmt.Errorf("parse existing config: %w", perr)
+			return out, cfg, nil, false, fmt.Errorf("parse existing config: %w", perr)
 		}
 		existing = &parsed
 	}
 
-	cfg, out, err := reconcileConfig(existing, opts)
+	cfg, out, err = reconcileConfig(existing, opts)
 	if err != nil {
-		return out, nil, false, err
+		return out, cfg, nil, false, err
 	}
 
 	raw, err := config.MarshalJSONBytes(cfg)
 	if err != nil {
-		return out, nil, false, err
+		return out, cfg, nil, false, err
 	}
 
 	if !exists {
 		if err := s.host.WriteFile(s.paths.ConfigPath, raw); err != nil {
-			return out, nil, false, fmt.Errorf("write config: %w", err)
+			return out, cfg, nil, false, fmt.Errorf("write config: %w", err)
 		}
 		s.host.Log("install: wrote config %s (token=%s)", s.paths.ConfigPath, out.TokenStatus)
-		return out, nil, true, nil
+		return out, cfg, nil, true, nil
 	}
 
 	if bytes.Equal(previous, raw) {
 		s.host.Log("install: preserving existing config %s (token=%s)", s.paths.ConfigPath, out.TokenStatus)
-		return out, previous, false, nil
+		return out, cfg, previous, false, nil
 	}
 
 	if err := s.host.WriteFile(s.paths.ConfigPath, raw); err != nil {
-		return out, previous, false, fmt.Errorf("update config: %w", err)
+		return out, cfg, previous, false, fmt.Errorf("update config: %w", err)
 	}
 	s.host.Log("install: updated config %s (token=%s)", s.paths.ConfigPath, out.TokenStatus)
-	return out, previous, true, nil
+	return out, cfg, previous, true, nil
+}
+
+// localAppliedPolicyVersion reads applied_version from the on-disk policy
+// manifest (ProgramData\DadJoke\policy\state.json). Missing, corrupt, or
+// negative → 0 (same as a running agent with no readable manifest). When the
+// file is present, reinstall/token-rotation enroll reports that version so the
+// server's applied_policy_version is not wiped by a probe heartbeat.
+func (s *Service) localAppliedPolicyVersion() int32 {
+	path := filepath.Join(s.paths.DataDir, "policy", "state.json")
+	raw, err := s.host.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		return 0
+	}
+	var m struct {
+		AppliedVersion int32 `json:"applied_version"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return 0
+	}
+	if m.AppliedVersion < 0 {
+		return 0
+	}
+	return m.AppliedVersion
 }

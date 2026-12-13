@@ -376,7 +376,7 @@ func TestTC20_FactsSampleToLocalAgentAPI(t *testing.T) {
 	t.Cleanup(func() { cleanupInstall(t, bin) })
 
 	mock := startMockFactsAPI(t)
-	token := "e2e-facts-token-" + randomSuffix(8)
+	token := agentToken("e2e-facts-token-" + randomSuffix(8))
 	pinNoSelfUpdate(t)
 	out, err := runAdmin(t, bin,
 		"install",
@@ -434,7 +434,7 @@ func TestTC20_FactsQueueACLDeniedForStandardUser(t *testing.T) {
 
 	mock := startMockFactsAPI(t)
 	pinNoSelfUpdate(t)
-	if _, err := runAdmin(t, bin, "install", "--token", "e2e-facts-acl-"+randomSuffix(6),
+	if _, err := runAdmin(t, bin, "install", "--token", agentToken("e2e-facts-acl-"+randomSuffix(6)),
 		"--backend-url", mock.URL(), "--sample-interval", "15"); err != nil {
 		t.Fatal(err)
 	}
@@ -475,7 +475,7 @@ func TestTC20_FactsRestartPreservesStream(t *testing.T) {
 
 	mock := startMockFactsAPI(t)
 	pinNoSelfUpdate(t)
-	token := "e2e-facts-restart-" + randomSuffix(6)
+	token := agentToken("e2e-facts-restart-" + randomSuffix(6))
 	if _, err := runAdmin(t, bin, "install", "--token", token, "--backend-url", mock.URL(), "--sample-interval", "15"); err != nil {
 		t.Fatal(err)
 	}
@@ -501,13 +501,15 @@ func TestTC20_FactsOfflineThenDeliver(t *testing.T) {
 	t.Cleanup(func() { cleanupInstall(t, bin) })
 
 	mock := startMockFactsAPI(t)
-	mock.setOffline(true)
 	pinNoSelfUpdate(t)
-	token := "e2e-facts-off-" + randomSuffix(6)
+	token := agentToken("e2e-facts-off-" + randomSuffix(6))
+	// Enroll requires a reachable backend; go offline only after install succeeds.
 	if _, err := runAdmin(t, bin, "install", "--token", token, "--backend-url", mock.URL(), "--sample-interval", "15"); err != nil {
 		t.Fatal(err)
 	}
 	waitServiceState(t, "Running", 60*time.Second)
+	mock.setOffline(true)
+	mock.clearHits()
 	stream, first, last := seedFactsBatches(t, 2, true)
 	if n := len(mock.Hits()); n != 0 {
 		t.Fatalf("expected no hits while offline, got %d", n)
@@ -555,7 +557,7 @@ func TestTC20_FactsStopProcessSCMRecovery(t *testing.T) {
 
 	mock := startMockFactsAPI(t)
 	pinNoSelfUpdate(t)
-	token := "e2e-facts-kill-" + randomSuffix(6)
+	token := agentToken("e2e-facts-kill-" + randomSuffix(6))
 	if _, err := runAdmin(t, bin, "install", "--token", token, "--backend-url", mock.URL(), "--sample-interval", "15"); err != nil {
 		t.Fatal(err)
 	}
@@ -595,7 +597,7 @@ func TestTC20_FactsLostAckResendDuplicate(t *testing.T) {
 
 	mock := startMockFactsAPI(t)
 	pinNoSelfUpdate(t)
-	token := "e2e-facts-lostack-" + randomSuffix(6)
+	token := agentToken("e2e-facts-lostack-" + randomSuffix(6))
 	if _, err := runAdmin(t, bin, "install", "--token", token, "--backend-url", mock.URL(), "--sample-interval", "15"); err != nil {
 		t.Fatal(err)
 	}

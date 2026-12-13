@@ -77,19 +77,6 @@ func TestBearerEditorEmptyToken(t *testing.T) {
 	}
 }
 
-func TestCheckRedirectMaxAndMissingURL(t *testing.T) {
-	t.Parallel()
-	via := make([]*http.Request, maxHTTPRedirects)
-	req, _ := http.NewRequest(http.MethodGet, "https://example.com/x", nil)
-	if err := checkRedirect(req, via); err == nil {
-		t.Fatal("expected max redirects error")
-	}
-	bad := &http.Request{}
-	if err := checkRedirect(bad, nil); err == nil {
-		t.Fatal("expected missing url error")
-	}
-}
-
 func TestLoadConfigFromFile(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "config.json")

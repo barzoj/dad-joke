@@ -7,9 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/barzoj/dad-joke/internal/config"
+	"github.com/barzoj/dad-joke/internal/enroll"
 )
 
 // Sentinel errors for the install/uninstall contract.
@@ -26,6 +28,11 @@ type Installer interface {
 	Uninstall(ctx context.Context) error
 }
 
+// EnrollFunc verifies an agent token against AgentAPI (POST /v1/heartbeat).
+// appliedPolicyVersion is the local manifest applied_version (0 if none).
+// Tests inject a stub; production uses enroll.Verify.
+type EnrollFunc func(ctx context.Context, cfg config.Config, appliedPolicyVersion int32) error
+
 // Options configures a Service installer.
 type Options struct {
 	Paths           Paths
@@ -33,6 +40,8 @@ type Options struct {
 	StartTimeout    time.Duration
 	StopTimeout     time.Duration
 	RequireElevated bool
+	// Enroll verifies TokenSet installs when backend_url is set. Nil → enroll.Verify.
+	Enroll EnrollFunc
 }
 
 // Service implements Installer by reconciling desired install state via Host.
@@ -42,6 +51,7 @@ type Service struct {
 	startTimeout    time.Duration
 	stopTimeout     time.Duration
 	requireElevated bool
+	enroll          EnrollFunc
 }
 
 // New returns the platform default Installer (Windows implementation or unsupported stub).
@@ -60,12 +70,17 @@ func NewService(opts Options) *Service {
 	if opts.StopTimeout == 0 {
 		opts.StopTimeout = 60 * time.Second
 	}
+	enrollFn := opts.Enroll
+	if enrollFn == nil {
+		enrollFn = enroll.Verify
+	}
 	return &Service{
 		paths:           opts.Paths,
 		host:            opts.Host,
 		startTimeout:    opts.StartTimeout,
 		stopTimeout:     opts.StopTimeout,
 		requireElevated: opts.RequireElevated,
+		enroll:          enrollFn,
 	}
 }
 
@@ -213,7 +228,7 @@ func (s *Service) Install(ctx context.Context, opts InstallOptions) (InstallOutc
 		return rollback(fmt.Errorf("ACL data dir: %w", err))
 	}
 
-	outcome, previousCfg, cfgWritten, err := s.ensureConfig(opts)
+	outcome, cfg, previousCfg, cfgWritten, err := s.ensureConfig(opts)
 	if err != nil {
 		return rollback(fmt.Errorf("ensure config: %w", err))
 	}
@@ -243,6 +258,16 @@ func (s *Service) Install(ctx context.Context, opts InstallOptions) (InstallOutc
 	}
 	if err := s.host.ApplyBinaryACL(s.paths.BinaryPath); err != nil {
 		return rollback(fmt.Errorf("ACL binary: %w", err))
+	}
+
+	// Enroll check before registering/starting the service so a rejected token
+	// never leaves DadJoke Running with silent 401 heartbeats.
+	if opts.TokenSet && strings.TrimSpace(cfg.BackendURL) != "" {
+		applied := s.localAppliedPolicyVersion()
+		s.host.Log("install: verifying agent token with backend (applied_policy_version=%d)", applied)
+		if err := s.enroll(ctx, cfg, applied); err != nil {
+			return rollback(err)
+		}
 	}
 
 	spec := DefaultServiceSpec(s.paths.BinaryPath)

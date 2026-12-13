@@ -27,7 +27,7 @@ func TestT23_ForegroundSampler(t *testing.T) {
 	})
 
 	mock := startMockFactsAPI(t)
-	token := "e2e-fg-token-" + randomSuffix(8)
+	token := agentToken("e2e-fg-token-" + randomSuffix(8))
 
 	pinNoSelfUpdate(t)
 	out, err := runAdmin(t, bin,

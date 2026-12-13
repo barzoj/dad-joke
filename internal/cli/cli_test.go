@@ -190,13 +190,13 @@ func TestInstallParsesTokenFlag(t *testing.T) {
 	t.Parallel()
 	fi := &fakeInstaller{}
 	var stdout bytes.Buffer
-	code := Run([]string{"install", "--token", "backend-secret"}, Dependencies{
+	code := Run([]string{"install", "--token", "dj_agt_backend-secret"}, Dependencies{
 		Stdout: &stdout, Installer: fi, Runner: &fakeRunner{},
 	})
 	if code != ExitOK {
 		t.Fatalf("exit = %d", code)
 	}
-	if !fi.lastOpts.TokenSet || fi.lastOpts.Token != "backend-secret" {
+	if !fi.lastOpts.TokenSet || fi.lastOpts.Token != "dj_agt_backend-secret" {
 		t.Fatalf("opts = %+v", fi.lastOpts)
 	}
 	if !strings.Contains(stdout.String(), "machine_id=") || !strings.Contains(stdout.String(), "token=(set from --token)") {
@@ -212,6 +212,24 @@ func TestInstallRejectsEmptyTokenFlag(t *testing.T) {
 	})
 	if code != ExitUsage {
 		t.Fatalf("exit = %d, want usage; stderr=%q", code, stderr.String())
+	}
+}
+
+func TestInstallRejectsPATTokenFlag(t *testing.T) {
+	t.Parallel()
+	fi := &fakeInstaller{}
+	var stderr bytes.Buffer
+	code := Run([]string{"install", "--token", "dj_pat_" + strings.Repeat("ab", 32)}, Dependencies{
+		Stderr: &stderr, Installer: fi, Runner: &fakeRunner{},
+	})
+	if code != ExitUsage {
+		t.Fatalf("exit = %d, want usage; stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "dj_agt_") {
+		t.Fatalf("stderr = %q, want dj_agt_ hint", stderr.String())
+	}
+	if fi.installed {
+		t.Fatal("installer must not run for rejected token")
 	}
 }
 

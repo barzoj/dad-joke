@@ -348,7 +348,7 @@ func TestTC14_ClaimExecuteResult(t *testing.T) {
 	cleanupInstall(t, bin)
 	t.Cleanup(func() { cleanupInstall(t, bin) })
 
-	token := "e2e-jobs-token-" + randomSuffix(8)
+	token := agentToken("e2e-jobs-token-" + randomSuffix(8))
 	mock := startMockJobsAPI(t, token)
 	jobID := "11111111-1111-4111-8111-111111111111"
 	mock.AddJob(jobID, mockJob{Type: "cmd", Payload: "echo hello-from-job"})
@@ -377,7 +377,7 @@ func TestTC14_TimeoutKillsChildProcess(t *testing.T) {
 	cleanupInstall(t, bin)
 	t.Cleanup(func() { cleanupInstall(t, bin) })
 
-	token := "e2e-jobs-timeout-" + randomSuffix(8)
+	token := agentToken("e2e-jobs-timeout-" + randomSuffix(8))
 	mock := startMockJobsAPI(t, token)
 	jobID := "22222222-2222-4222-8222-222222222222"
 	pidFile := filepath.Join(dataDir, "e2e-child.pid")
@@ -422,7 +422,7 @@ func TestTC14_HugeOutputTruncated(t *testing.T) {
 	cleanupInstall(t, bin)
 	t.Cleanup(func() { cleanupInstall(t, bin) })
 
-	token := "e2e-jobs-huge-" + randomSuffix(8)
+	token := agentToken("e2e-jobs-huge-" + randomSuffix(8))
 	mock := startMockJobsAPI(t, token)
 	jobID := "33333333-3333-4333-8333-333333333333"
 	// Write >64KiB of 'A' to stdout.
@@ -456,7 +456,7 @@ func TestTC14_HeartbeatAndUpdaterDuringJob(t *testing.T) {
 	cleanupInstall(t, bin)
 	t.Cleanup(func() { cleanupInstall(t, bin) })
 
-	token := "e2e-jobs-iso-" + randomSuffix(8)
+	token := agentToken("e2e-jobs-iso-" + randomSuffix(8))
 	mock := startMockJobsAPI(t, token)
 	release := startMockReleaseServer(t)
 	exeBytes, err := os.ReadFile(bin)
@@ -501,7 +501,7 @@ func TestTC14_ClaimConflictSkipsExecution(t *testing.T) {
 	cleanupInstall(t, bin)
 	t.Cleanup(func() { cleanupInstall(t, bin) })
 
-	token := "e2e-jobs-409-" + randomSuffix(8)
+	token := agentToken("e2e-jobs-409-" + randomSuffix(8))
 	mock := startMockJobsAPI(t, token)
 	jobID := "55555555-5555-4555-8555-555555555555"
 	mock.AddJob(jobID, mockJob{Type: "cmd", Payload: `echo should-not-run`})
@@ -536,7 +536,7 @@ func TestTC14_AuditFileStrictACL(t *testing.T) {
 	cleanupInstall(t, bin)
 	t.Cleanup(func() { cleanupInstall(t, bin) })
 
-	token := "e2e-jobs-audit-" + randomSuffix(8)
+	token := agentToken("e2e-jobs-audit-" + randomSuffix(8))
 	mock := startMockJobsAPI(t, token)
 	jobID := "66666666-6666-4666-8666-666666666666"
 	mock.AddJob(jobID, mockJob{Type: "cmd", Payload: "echo audit-me"})
@@ -572,7 +572,7 @@ func TestTC14_SequentialJobs(t *testing.T) {
 	cleanupInstall(t, bin)
 	t.Cleanup(func() { cleanupInstall(t, bin) })
 
-	token := "e2e-jobs-seq-" + randomSuffix(8)
+	token := agentToken("e2e-jobs-seq-" + randomSuffix(8))
 	mock := startMockJobsAPI(t, token)
 	id1 := "77777777-7777-4777-8777-777777777777"
 	id2 := "88888888-8888-4888-8888-888888888888"

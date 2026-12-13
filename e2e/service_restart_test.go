@@ -17,7 +17,7 @@ func TestTC16_ServiceRestartPersistsConfigAndToken(t *testing.T) {
 	t.Cleanup(func() { cleanupInstall(t, bin) })
 
 	mock := startMockAgentAPI(t)
-	token := "e2e-restart-token-" + randomSuffix(8)
+	token := agentToken("e2e-restart-token-" + randomSuffix(8))
 
 	pinNoSelfUpdate(t)
 	out, err := runAdmin(t, bin,

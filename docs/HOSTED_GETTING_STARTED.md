@@ -97,13 +97,12 @@ Windows enrollment **must** use an agent token (`dj_agt_…`) from `manage_agent
 | `dj_agt_…` | Windows `install --token`, talking to the server as the PC agent | Your assistant / MCP tools |
 | Parent session / OAuth access / `dj_pat_…` | Assistant / MCP tools, creating agent tokens | `install --token` for a working enrollment |
 
-**Current failure mode if you install with a non-`dj_agt_` value (for example a PAT):**
+**Install / enroll fail closed on the wrong credential:**
 
-1. `install --token` accepts any non-empty string and stores it verbatim (`token=(set from --token)`). There is **no** prefix check at install time.
-2. The service starts; heartbeats to the server fail with HTTP **401** (`code: unauthorized`, `message: missing or invalid bearer token`).
-3. The heartbeat loop logs `heartbeat: beat failed (continuing): …` and keeps running — the machine never enrolls / never shows as online.
-
-Do not pass a PAT, session token, or local hex placeholder when you intend cloud enrollment. Create a real `dj_agt_…` first. Same warning: [self-host quickstart §4](SELF_HOST_QUICKSTART.md#4-agent-token-warning-dj_agt_).
+1. `install --token` requires the `dj_agt_…` prefix. A PAT, session/OAuth token, or any other non-agent value exits non-zero with a clear error and does **not** install or start the service.
+2. Install verifies the token with the server (`POST /v1/heartbeat`) before the service is left running. An unknown or revoked `dj_agt_…` token (HTTP **401**, `agent token rejected by server`) fails enroll loudly, rolls back the install, and leaves no silently running service. Unreachable backends / timeouts / other non-401 errors also fail closed (`enroll: heartbeat failed…`) — that is not the same as a bad token.
+3. Create a real `dj_agt_…` with `manage_agent_tokens` (`action=create`) before enrolling. Same behaviour: [self-host quickstart §4](SELF_HOST_QUICKSTART.md#4-agent-token-warning-dj_agt_).
+4. Reinstall without `--token` keeps the on-disk token. If an older install left a PAT, re-run install with a live `dj_agt_…` to repair. A failed token rotation restores the previous config and keeps the service Running.
 
 ---
 
@@ -136,7 +135,7 @@ Ask your assistant to list machines, or call MCP **`list_machines`**.
 
 Within a few minutes of a successful heartbeat (status `online` when last seen within about three minutes), the PC should appear in the `machines` list.
 
-If the list stays empty: confirm `Get-Service DadJoke` is Running, the `--backend-url` is the HTTPS hosted origin, and the install token is a live `dj_agt_…` (not a PAT). Wrong-token heartbeats return **401** as described above.
+If the list stays empty: confirm `Get-Service DadJoke` is Running, the `--backend-url` is the HTTPS hosted origin, and install completed with a live `dj_agt_…` (a PAT or revoked agent token fails at install/enroll; offline/network enroll failures also abort — see above). If you upgraded without `--token` and still see offline, re-install with a fresh `dj_agt_…`.
 
 ---
 
