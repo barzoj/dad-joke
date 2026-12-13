@@ -70,8 +70,23 @@ func TestForbiddenCIMDIP(t *testing.T) {
 	if !forbiddenCIMDIP(must("169.254.1.1"), false) {
 		t.Fatal("link-local forbidden")
 	}
+	if !forbiddenCIMDIP(must("100.64.0.1"), false) {
+		t.Fatal("CGNAT forbidden")
+	}
+	if !forbiddenCIMDIP(must("198.18.0.1"), false) {
+		t.Fatal("benchmarking 198.18/15 forbidden")
+	}
 	if !forbiddenCIMDIP(must("::1"), false) {
 		t.Fatal("IPv6 loopback forbidden")
+	}
+	if !forbiddenCIMDIP(must("2002::1"), false) {
+		t.Fatal("6to4 forbidden")
+	}
+	if !forbiddenCIMDIP(must("64:ff9b::1"), false) {
+		t.Fatal("NAT64 prefix forbidden")
+	}
+	if !forbiddenCIMDIP(must("2001::1"), false) {
+		t.Fatal("Teredo forbidden")
 	}
 	if forbiddenCIMDIP(must("8.8.8.8"), false) {
 		t.Fatal("public IPv4 should be allowed")
@@ -194,6 +209,16 @@ func TestLooksLikeClientIDURL(t *testing.T) {
 	}
 	if looksLikeClientIDURL("550e8400-e29b-41d4-a716-446655440000") {
 		t.Fatal("uuid must not look like URL")
+	}
+}
+
+func TestOrderSafeAddrs(t *testing.T) {
+	t.Parallel()
+	a4, _ := netip.ParseAddr("1.2.3.4")
+	a6, _ := netip.ParseAddr("2001:4860:4860::8888")
+	got := orderSafeAddrs([]netip.Addr{a6, a4})
+	if len(got) != 2 || !got[0].Is4() || !got[1].Is6() {
+		t.Fatalf("got=%v", got)
 	}
 }
 

@@ -13,11 +13,54 @@ import (
 	"strings"
 )
 
+// Precomputed special-use prefixes beyond what netip.Addr.IsPrivate covers
+// (RFC 6890 / SSRF-relevant). Checked after IsLoopback/IsPrivate/link-local.
+var cimdForbiddenPrefixes = mustParsePrefixes(
+	// IPv4
+	"0.0.0.0/8",        // "this" network
+	"100.64.0.0/10",    // CGNAT / shared address space (RFC 6598)
+	"169.254.0.0/16",   // link-local (also IsLinkLocalUnicast)
+	"192.0.0.0/24",     // IETF protocol assignments
+	"192.0.2.0/24",     // TEST-NET-1
+	"198.18.0.0/15",    // benchmarking (RFC 2544)
+	"198.51.100.0/24",  // TEST-NET-2
+	"203.0.113.0/24",   // TEST-NET-3
+	"224.0.0.0/4",      // multicast
+	"240.0.0.0/4",      // reserved
+	"255.255.255.255/32",
+	// IPv6
+	"::/128",           // unspecified
+	"::1/128",          // loopback
+	"::ffff:0:0/96",    // IPv4-mapped (Unmap handles most; keep belt)
+	"64:ff9b::/96",     // NAT64 well-known prefix
+	"64:ff9b:1::/48",   // NAT64 local-use
+	"100::/64",         // discard-only
+	"2001::/32",        // Teredo
+	"2001:2::/48",      // benchmarking
+	"2001:db8::/32",    // documentation
+	"2002::/16",        // 6to4
+	"fc00::/7",         // ULA (also IsPrivate)
+	"fe80::/10",        // link-local
+	"ff00::/8",         // multicast
+)
+
+func mustParsePrefixes(cidrs ...string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, c := range cidrs {
+		p, err := netip.ParsePrefix(c)
+		if err != nil {
+			panic("oauth: bad CIMD prefix " + c + ": " + err.Error())
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 // cimdFetch downloads the Client ID Metadata Document at clientID (the URL).
 // It refuses non-https (already validated), follows no redirects, bounds size
-// and time, and refuses connections whose resolved IP is special-use
-// (loopback / private / link-local / etc.) unless AllowLoopback is set (test
-// fixtures only — then only loopback is allowed, not other private ranges).
+// and time (including DNS), and refuses connections whose resolved IP is
+// special-use unless AllowLoopback is set (test fixtures only — then only
+// loopback is allowed, not other private/special ranges).
 func (s *Server) cimdFetch(ctx context.Context, clientID string) ([]byte, error) {
 	u, err := url.Parse(clientID)
 	if err != nil {
@@ -29,8 +72,24 @@ func (s *Server) cimdFetch(ctx context.Context, clientID string) ([]byte, error)
 		port = "443"
 	}
 
-	ips, err := resolveHostIPs(ctx, host)
+	timeout := s.cimd.FetchTimeout
+	if timeout <= 0 {
+		timeout = defaultCIMDFetchTimeout
+	}
+	maxBytes := s.cimd.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultCIMDMaxBytes
+	}
+
+	// Bound the whole fetch (DNS + connect + TLS + body) to FetchTimeout.
+	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	ips, err := resolveHostIPs(fetchCtx, host)
 	if err != nil {
+		if fetchCtx.Err() != nil || isTimeoutErr(err) {
+			return nil, cimdErrorf("client metadata document fetch timed out")
+		}
 		return nil, cimdErrorf("client metadata document unreachable")
 	}
 	var safe []netip.Addr
@@ -43,18 +102,11 @@ func (s *Server) cimdFetch(ctx context.Context, clientID string) ([]byte, error)
 	if len(safe) == 0 {
 		return nil, cimdErrorf("client metadata document resolves to a disallowed network")
 	}
-	pinned := safe[0]
-
-	timeout := s.cimd.FetchTimeout
-	if timeout <= 0 {
-		timeout = defaultCIMDFetchTimeout
-	}
-	maxBytes := s.cimd.MaxBytes
-	if maxBytes <= 0 {
-		maxBytes = defaultCIMDMaxBytes
-	}
 
 	dialer := &net.Dialer{Timeout: timeout}
+	// Prefer IPv4 when both families are present so a blackholed AAAA does not
+	// fail the whole fetch when a working A exists (Happy Eyeballs-lite).
+	ordered := orderSafeAddrs(safe)
 	transport := &http.Transport{
 		Proxy:                 nil,
 		ForceAttemptHTTP2:     false,
@@ -63,37 +115,56 @@ func (s *Server) cimdFetch(ctx context.Context, clientID string) ([]byte, error)
 		ResponseHeaderTimeout: timeout,
 		TLSHandshakeTimeout:   timeout,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			// Pin to the vetted address so a second DNS lookup cannot rebind.
-			return dialer.DialContext(ctx, "tcp", net.JoinHostPort(pinned.String(), port))
+			var last error
+			for _, ip := range ordered {
+				c, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+				if err == nil {
+					return c, nil
+				}
+				last = err
+				if ctx.Err() != nil {
+					break
+				}
+			}
+			if last == nil {
+				last = fmt.Errorf("no addresses")
+			}
+			return nil, last
 		},
 		TLSClientConfig: &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			ServerName:         host,
-			InsecureSkipVerify: s.cimd.AllowLoopback && pinned.IsLoopback(), // #nosec G402 -- test-only loopback fixtures
+			MinVersion: tls.VersionTLS12,
+			ServerName: host,
+			// Test-only: skip verify when every safe candidate is loopback.
+			InsecureSkipVerify: s.cimd.AllowLoopback && allLoopback(ordered), // #nosec G402
 		},
 	}
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   timeout,
+		// Client.Timeout is wall-clock from Do(); context already has deadline.
+		Timeout: timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return cimdErrorf("client metadata document redirects are not followed")
 		},
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clientID, nil)
+	// Intentional outbound fetch of a Client Identifier URL (CIMD). Guards:
+	// https-only URL shape, no redirects, FetchTimeout including DNS, DialContext
+	// pins to resolved IPs that passed forbiddenCIMDIP (RFC 6890-style deny).
+	// codeql[go/ssrf]
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, clientID, nil) // #nosec G704 -- CIMD SSRF guards above
 	if err != nil {
 		return nil, cimdErrorf("client metadata document unreachable")
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := client.Do(req)
+	// codeql[go/ssrf]
+	resp, err := client.Do(req) // #nosec G704 -- dial pins vetted IPs only
 	if err != nil {
 		var cre *clientResolveError
 		if errors.As(err, &cre) {
 			return nil, cre
 		}
-		// Timeout / network errors share a generic unreachable description.
-		if ctx.Err() != nil || isTimeoutErr(err) {
+		if fetchCtx.Err() != nil || isTimeoutErr(err) {
 			return nil, cimdErrorf("client metadata document fetch timed out")
 		}
 		return nil, cimdErrorf("client metadata document unreachable")
@@ -118,7 +189,6 @@ func resolveHostIPs(ctx context.Context, host string) ([]netip.Addr, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return []netip.Addr{ip}, nil
 	}
-	// Strip IPv6 brackets if present (Hostname() already does).
 	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
 	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil || len(addrs) == 0 {
@@ -138,40 +208,47 @@ func resolveHostIPs(ctx context.Context, host string) ([]netip.Addr, error) {
 	return out, nil
 }
 
+// orderSafeAddrs puts IPv4 before IPv6 so dual-stack hosts with a broken AAAA
+// still succeed via A within the same fetch budget.
+func orderSafeAddrs(in []netip.Addr) []netip.Addr {
+	var v4, v6 []netip.Addr
+	for _, a := range in {
+		if a.Is4() {
+			v4 = append(v4, a)
+		} else {
+			v6 = append(v6, a)
+		}
+	}
+	return append(v4, v6...)
+}
+
+func allLoopback(addrs []netip.Addr) bool {
+	if len(addrs) == 0 {
+		return false
+	}
+	for _, a := range addrs {
+		if !a.IsLoopback() {
+			return false
+		}
+	}
+	return true
+}
+
 // forbiddenCIMDIP reports whether connecting to ip is disallowed for CIMD SSRF
 // protection (RFC 6890 special-use style). When allowLoopback is true, only
 // loopback is permitted among otherwise-forbidden ranges — private, link-local,
-// and other special-use addresses remain blocked.
+// CGNAT, documentation, transition, and other special-use addresses remain blocked.
 func forbiddenCIMDIP(ip netip.Addr, allowLoopback bool) bool {
 	ip = ip.Unmap()
 	if allowLoopback && ip.IsLoopback() {
 		return false
 	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() ||
-		!ip.IsValid() {
+	if !ip.IsValid() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return true
 	}
-	// IPv4 broadcast / documentation / benchmarking ranges not covered by IsPrivate.
-	if ip.Is4() {
-		a4 := ip.As4()
-		// 0.0.0.0/8 already IsUnspecified for 0.0.0.0; treat rest of 0/8 as special.
-		if a4[0] == 0 {
-			return true
-		}
-		// 192.0.0.0/24 (IETF protocol assignments), 192.0.2.0/24 (TEST-NET-1),
-		// 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4 multicast already caught,
-		// 240.0.0.0/4 reserved.
-		if a4[0] == 192 && a4[1] == 0 && (a4[2] == 0 || a4[2] == 2) {
-			return true
-		}
-		if a4[0] == 198 && a4[1] == 51 && a4[2] == 100 {
-			return true
-		}
-		if a4[0] == 203 && a4[1] == 0 && a4[2] == 113 {
-			return true
-		}
-		if a4[0] >= 240 {
+	for _, p := range cimdForbiddenPrefixes {
+		if p.Contains(ip) {
 			return true
 		}
 	}
@@ -183,6 +260,9 @@ func isTimeoutErr(err error) bool {
 		return false
 	}
 	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	return strings.Contains(strings.ToLower(err.Error()), "timeout") ||
