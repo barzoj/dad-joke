@@ -18,7 +18,7 @@ jobs:
       contents: read
       actions: read
       security-events: write
-      strategy:
+    strategy:
       fail-fast: false
       matrix:
         include:
