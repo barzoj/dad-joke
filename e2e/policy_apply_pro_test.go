@@ -3,11 +3,14 @@
 package e2e_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 // win11ProInteractive gates Windows 11 Pro interactive cases. Off by default
@@ -18,6 +21,12 @@ import (
 //	$env:DAD_JOKE_E2E_WIN11_PRO='1'
 //	$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
 //	go test -tags=e2e -timeout 30m ./e2e -run 'TestPolicyApplyPro_'
+//
+// TestPolicyApplyPro_LoggedOffThenLogonMaterializesHKU is unattended: the
+// harness temporarily enables Winlogon AutoLogon for a throwaway user, logs
+// off SESSIONNAME=console only (SSH/go test must not be on the console), waits
+// for HKU materialization, then scrubs AutoAdminLogon/DefaultPassword. The
+// product never AutoLogon / LogonUser-to-create-session / unlock.
 func win11ProInteractive(t *testing.T) {
 	t.Helper()
 	if os.Getenv("DAD_JOKE_E2E_WIN11_PRO") != "1" {
@@ -87,12 +96,13 @@ func TestPolicyApplyPro_LoggedOnDisableTaskMgrAndControlPanel(t *testing.T) {
 func TestPolicyApplyPro_LoggedOffThenLogonMaterializesHKU(t *testing.T) {
 	win11ProInteractive(t)
 	backupLocalGPO(t)
-	user, _ := createStandardUser(t, "djpro_")
+	user, pass := createStandardUser(t, "djpro_")
 	sid := userSID(t, user)
-	t.Cleanup(func() {
-		_ = os.RemoveAll(filepath.Join(`C:\Windows\System32\GroupPolicyUsers`, sid))
-	})
-	loaded, _ := regDWORD(t, `Registry::HKEY_USERS\`+sid+`\Software\Microsoft\Windows\CurrentVersion\Policies\System`, "DisableTaskMgr")
+	cleanupThrowawayLogonUser(t, user, sid)
+
+	hkuSystem := `Registry::HKEY_USERS\` + sid + `\Software\Microsoft\Windows\CurrentVersion\Policies\System`
+	hkuExplorer := `Registry::HKEY_USERS\` + sid + `\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer`
+	loaded, _ := regDWORD(t, hkuSystem, "DisableTaskMgr")
 	if loaded {
 		t.Fatal("test user hive must not be loaded at start")
 	}
@@ -111,17 +121,124 @@ func TestPolicyApplyPro_LoggedOffThenLogonMaterializesHKU(t *testing.T) {
 	if !polHas(t, pol, "DisableTaskMgr") {
 		t.Fatal(".pol missing while user is logged off")
 	}
-	t.Logf("log on %s at the console; waiting for HKU hive", user)
-	deadline := time.Now().Add(3 * time.Minute)
+
+	// Harness-only AutoLogon (never product code). Scrub is registered via
+	// t.Cleanup before logoff so a wait timeout still removes DefaultPassword.
+	enableTempAutoLogon(t, user, pass)
+	logoffConsoleSession(t)
+	sess := waitUserSessionActive(t, user, 3*time.Minute)
+	t.Logf("throwaway user %s Active in session %d; waiting for HKU policy materialization", user, sess)
+	waitRegDWORD(t, hkuSystem, "DisableTaskMgr", 1, 3*time.Minute)
+	waitRegDWORD(t, hkuExplorer, "NoControlPanel", 1, 120*time.Second)
+
+	// Scrub credentials as soon as logon succeeded (cleanup also verifies).
+	scrubAutoLogon(t)
+	assertAutoLogonScrubbed(t)
+
+	// Removal while still logged on must clear live HKU (agent refreshes user GP).
+	mock.SetDocument(2, e2eEmptyDoc())
+	mock.waitApplied(t, 2, 120*time.Second)
+	deadline := time.Now().Add(120 * time.Second)
 	for {
-		ok, v := regDWORD(t, `Registry::HKEY_USERS\`+sid+`\Software\Microsoft\Windows\CurrentVersion\Policies\System`, "DisableTaskMgr")
-		if ok && v == 1 {
-			return
+		okSys, _ := regDWORD(t, hkuSystem, "DisableTaskMgr")
+		okExp, _ := regDWORD(t, hkuExplorer, "NoControlPanel")
+		if !okSys && !okExp {
+			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("after logon, HKU\\%s Policies\\System\\DisableTaskMgr must be 1", sid)
+			t.Fatalf("after policy removal, HKU DisableTaskMgr/NoControlPanel must be absent (sys=%v exp=%v)", okSys, okExp)
 		}
 		time.Sleep(2 * time.Second)
+	}
+
+	// Leave the console at the login screen (no AutoLogon, throwaway logged off).
+	logoffUserSession(t, user)
+	if _, _, still := findUserSession(t, user); still {
+		t.Fatalf("throwaway user %s still has a WTS session after logoff", user)
+	}
+	assertAutoLogonScrubbed(t)
+	if _, _, consoleUp := consoleSessionID(t); consoleUp {
+		t.Fatal("console still has an Active session after cleanup; expected login screen")
+	}
+	t.Log("console at login screen; AutoLogon scrubbed; HKU apply+removal asserted")
+}
+
+// TestPolicyApplyPro_TempAutoLogonScrubVerified covers the harness scrub path
+// without taking the console: enable temporary AutoLogon for a throwaway user,
+// scrub immediately, and assert DefaultPassword / AutoAdminLogon are gone.
+// Simulates the cleanup guarantee when a later logon wait would time out.
+func TestPolicyApplyPro_TempAutoLogonScrubVerified(t *testing.T) {
+	win11ProInteractive(t)
+	user, pass := createStandardUser(t, "djalo_")
+	enableTempAutoLogon(t, user, pass)
+	assertTempAutoLogonArmed(t, user)
+	scrubAutoLogon(t)
+	assertAutoLogonScrubbed(t)
+}
+
+// TestPolicyApplyPro_AutoLogonFailureOmitsPassword forces a Winlogon write
+// failure and asserts the plaintext password never appears in the error text
+// (the path mustPowershell used to dump into the test log).
+func TestPolicyApplyPro_AutoLogonFailureOmitsPassword(t *testing.T) {
+	win11ProInteractive(t)
+	pass := "Dj!NeverLogMe99aA1"
+	err := setTempAutoLogon(`SOFTWARE\DadJokeE2E\NoSuchKey\Winlogon`, "djuser", pass)
+	if err == nil {
+		t.Fatal("expected OpenKey failure for missing Winlogon path")
+	}
+	if strings.Contains(err.Error(), pass) {
+		t.Fatalf("password leaked in setTempAutoLogon error: %v", err)
+	}
+	msg := fmt.Sprintf("enable TempAutoLogon for %s: %v", "djuser", err)
+	if strings.Contains(msg, pass) {
+		t.Fatalf("password would be logged by enableTempAutoLogon Fatalf: %s", msg)
+	}
+}
+
+// TestPolicyApplyPro_AutoLogonPartialWriteScrubs registers scrub Cleanup first,
+// forces a failure after DefaultPassword is written (before ForceAutoLogon),
+// and asserts no AutoLogon credentials remain.
+func TestPolicyApplyPro_AutoLogonPartialWriteScrubs(t *testing.T) {
+	win11ProInteractive(t)
+	t.Cleanup(func() {
+		scrubAutoLogon(t)
+		assertAutoLogonScrubbed(t)
+	})
+	pass := "Dj!PartialFail99aA1"
+	// 4 successful writes: AutoAdminLogon, DefaultUserName, DefaultDomainName,
+	// DefaultPassword — then injected failure (ForceAutoLogon not written).
+	err := setTempAutoLogonN(winlogonRegPath, "djpartial", pass, 4)
+	if err == nil {
+		t.Fatal("expected injected failure after DefaultPassword")
+	}
+	if strings.Contains(err.Error(), pass) {
+		t.Fatalf("password leaked in partial-write error: %v", err)
+	}
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, winlogonRegPath, registry.QUERY_VALUE)
+	if err != nil {
+		t.Fatalf("open Winlogon after partial write: %v", err)
+	}
+	if _, _, err := k.GetStringValue("DefaultPassword"); err != nil {
+		k.Close()
+		t.Fatalf("DefaultPassword should be present before scrub: %v", err)
+	}
+	k.Close()
+	scrubAutoLogon(t)
+	assertAutoLogonScrubbed(t)
+}
+
+// TestPolicyApplyPro_CreateUserFailureOmitsPassword forces net user /add to
+// fail and asserts the password (env-only) is absent from the captured output.
+func TestPolicyApplyPro_CreateUserFailureOmitsPassword(t *testing.T) {
+	win11ProInteractive(t)
+	pass := "Dj!NeverLogMe88aA1"
+	out, err := addLocalStandardUser("bad*user!", pass)
+	if err == nil {
+		t.Fatal("expected create user to fail for invalid username")
+	}
+	blob := err.Error() + "\n" + out
+	if strings.Contains(blob, pass) {
+		t.Fatalf("password leaked in create-user failure output: %q", blob)
 	}
 }
 
