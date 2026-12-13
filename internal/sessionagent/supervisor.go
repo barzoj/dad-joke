@@ -413,11 +413,22 @@ func (s *Supervisor) launchLocked(ctx context.Context, sessionID uint32, t *trac
 }
 
 func (s *Supervisor) finishLaunch(ctx context.Context, sessionID uint32, t *tracked, done chan struct{}) {
+	// Armed only after this attempt clears launching, under that same lock.
+	// Clock.After may already be readable (tests advance time immediately);
+	// scheduling before the clear lets the retry observe launching and drop
+	// the attempt until the next session event.
+	var (
+		retry      bool
+		retryDelay time.Duration
+	)
 	defer func() {
 		s.mu.Lock()
-		t.launching = false
 		if t.launchDone == done {
+			t.launching = false
 			t.launchDone = nil
+			if retry && !s.stopped {
+				s.scheduleRetryLocked(ctx, sessionID, retryDelay)
+			}
 		}
 		s.mu.Unlock()
 		close(done)
@@ -437,7 +448,8 @@ func (s *Supervisor) finishLaunch(ctx context.Context, sessionID uint32, t *trac
 		s.Log.Log("sessionagent: launch session %d: %v", sessionID, err)
 		delay, ok := t.backoff.allowRelaunch(s.Clock.Now())
 		if ok {
-			s.scheduleRetryLocked(ctx, sessionID, delay)
+			retry = true
+			retryDelay = delay
 		} else if t.backoff.capped && !t.backoff.capLogged {
 			s.Log.Log("sessionagent: session %d relaunch cap reached; waiting for next session event", sessionID)
 			t.backoff.capLogged = true
@@ -452,6 +464,14 @@ func (s *Supervisor) finishLaunch(ctx context.Context, sessionID uint32, t *trac
 	t.backoff.onLaunched(s.Clock.Now())
 	if t.ipcServer != nil {
 		t.ipcServer.SetExpectedPID(child.PID())
+	}
+	// This attempt is done. Clear before watchChild: an already-exited child
+	// runs onChildExit as soon as we drop the lock, and that relaunch must
+	// not observe launching and drop itself. Nil launchDone so the deferred
+	// clear cannot clobber the relaunch.
+	t.launching = false
+	if t.launchDone == done {
+		t.launchDone = nil
 	}
 	watchCtx, cancel := context.WithCancel(detach)
 	t.watchCancel = cancel

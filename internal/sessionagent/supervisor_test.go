@@ -592,14 +592,37 @@ func TestLauncherErrorRetriesWithoutDying(t *testing.T) {
 	events := make(chan service.Event, 2)
 	clock := newMemClock(time.Now())
 	launch := newFakeLauncher(1)
-	launch.err = fmt.Errorf("%w: ERROR_NO_TOKEN", ErrNoToken)
+	const want = 3
+	hit := make(chan struct{})
+	var n atomic.Int32
+	errNoToken := fmt.Errorf("%w: ERROR_NO_TOKEN", ErrNoToken)
+	// Launch is called without the supervisor lock. Closing hit there wakes
+	// the test on the third attempt; the injected clock fires retries
+	// immediately, so the pass path does not wait on the wall clock.
+	launch.launchFn = func(uint32) (Child, error) {
+		if n.Add(1) == want {
+			close(hit)
+		}
+		return nil, errNoToken
+	}
 	src := &fixedSessions{list: []Session{{ID: 1, UserName: "a"}}}
 	s := &Supervisor{
 		Events: events, Sessions: src, Launcher: launch, Sink: &recordingSink{},
 		Clock: clock, Log: NopLogger{}, StopBudget: time.Second,
 	}
 	cancel, errCh := startSup(t, s)
-	waitLaunch(t, launch, 3) // several retries
+	// Deadline only reports a stuck retry loop. Passing requires the third
+	// launch to close hit; it does not wait out this timer.
+	select {
+	case <-hit:
+	case err := <-errCh:
+		t.Fatalf("supervisor exited after %d launches: %v", n.Load(), err)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("want %d launches, got %d", want, n.Load())
+	}
+	if got := n.Load(); got < want {
+		t.Fatalf("want %d launches, got %d", want, got)
+	}
 	select {
 	case err := <-errCh:
 		t.Fatalf("supervisor exited: %v", err)
