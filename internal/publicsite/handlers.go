@@ -83,7 +83,8 @@ func redirectCanonical(target string) http.HandlerFunc {
 		if q := r.URL.RawQuery; q != "" {
 			loc = target + "?" + q
 		}
-		http.Redirect(w, r, loc, http.StatusMovedPermanently)
+		// Relative Location only; target is a fixed DocRoutes path.
+		http.Redirect(w, r, loc, http.StatusMovedPermanently) // #nosec G710 -- allowlisted relative path
 	}
 }
 
