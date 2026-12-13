@@ -96,7 +96,7 @@ The machine should appear via ControlAPI `GET /v1/machines` or MCP `list_machine
 
 ### 6. Connect an MCP client
 
-When OAuth is enabled (`DAD_JOKE_PUBLIC_BASE_URL` set), prefer pointing Claude / ChatGPT / Cursor remote MCP at `/mcp` and completing browser login. For local compose without OAuth, or clients that only accept a header, use a **PAT** bearer (not the agent token):
+When OAuth is enabled (`DAD_JOKE_PUBLIC_BASE_URL` set), prefer pointing Claude / ChatGPT / Cursor remote MCP at `/mcp` and completing browser login. (The hosted offer is also installable from the official MCP Registry as `io.github.barzoj/dad-joke` — see [Connect an MCP client](../README.md#connect-an-mcp-client).) For local compose without OAuth, or clients that only accept a header, use a **PAT** bearer from `/account/tokens` (not the agent token):
 
 ```json
 {

@@ -232,11 +232,12 @@ Release artifacts on each `v0.0.x` tag: Windows `dad-joke-windows-amd64.exe` (+ 
 
 ## Connect an MCP client
 
-- **Endpoint:** `https://mcp.your-server.example/mcp` (Streamable HTTP)
-- **Auth (OAuth):** When `DAD_JOKE_PUBLIC_BASE_URL` is set to the public origin clients use, the server is its own OAuth 2.1 authorization server with PKCE. MCP clients discover protected-resource metadata, register if needed, and complete authorize + token in the browser. No third-party IdP. When `ALLOW_SIGNUP=true`, login links to `/oauth/signup`. When email delivery is configured, login also links to forgot-password.
-- **Auth (PAT):** `Authorization: Bearer dj_pat_…` (or a user session `dj_ses_…`) always remains available, with OAuth on or off.
+- **Hosted offer (registry):** Dad Joke is published to the [official MCP Registry](https://registry.modelcontextprotocol.io) as `io.github.barzoj/dad-joke` (remote Streamable HTTP at `https://dj.barzoj.co/mcp`). Install from the registry in clients that support it, or paste that MCP URL. Metadata lives in repo-root [`server.json`](server.json); each `v*` release publishes the tag’s version via `mcp-publisher` (GitHub OIDC).
+- **Self-host endpoint:** `https://mcp.your-server.example/mcp` (Streamable HTTP)
+- **Auth (OAuth, preferred):** When `DAD_JOKE_PUBLIC_BASE_URL` is set to the public origin clients use, the server is its own OAuth 2.1 authorization server with PKCE. MCP clients discover protected-resource metadata (including from a `401` `WWW-Authenticate` challenge), register if needed, and complete authorize + token in the browser. No third-party IdP. When `ALLOW_SIGNUP=true`, login links to `/oauth/signup`. When email delivery is configured, login also links to forgot-password.
+- **Auth (PAT, Advanced):** `Authorization: Bearer dj_pat_…` (or a user session `dj_ses_…`) remains available when a client cannot do OAuth. Create, list, and revoke PATs on **`/account/tokens`** (sign in at `/account/login`).
 
-Example generic client config (PAT):
+Example generic client config (Advanced PAT header):
 
 ```json
 {
@@ -251,7 +252,7 @@ Example generic client config (PAT):
 }
 ```
 
-For Claude Connectors / ChatGPT-style OAuth clients, point the connector at the MCP URL and complete browser login/consent with a parent account. Set `DAD_JOKE_PUBLIC_BASE_URL` to that same public origin (scheme + host [+ port] only; no path).
+For Claude Connectors / ChatGPT-style OAuth clients, point the connector at the MCP URL (or install `io.github.barzoj/dad-joke` from the registry) and complete browser login/consent with a parent account. Set `DAD_JOKE_PUBLIC_BASE_URL` to that same public origin (scheme + host [+ port] only; no path).
 
 **Tools (12):** each has a human `title` and MCP annotations (`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`). Read-only: `list_machines`, `get_machine`, `list_events`, `list_facts`, `get_usage`, `search_policy_catalog`, `manage_profile`, `get_policy_status`. Not read-only (destructive): `assign_policy`, `run_script` (`openWorldHint=true`; arbitrary script payload), `get_job` (includes `action=cancel`), `manage_agent_tokens` (`create`/`list`/`revoke`). Full contract: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#remote-mcp-streamable-http).
 

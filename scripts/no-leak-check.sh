@@ -28,6 +28,7 @@ SCAN_PATHS=(
   PRICING.md
   docker-compose.yml
   Dockerfile
+  server.json
 )
 
 mapfile -t FILES < <(

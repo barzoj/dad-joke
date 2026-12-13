@@ -1,0 +1,27 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.barzoj/dad-joke",
+  "title": "Dad Joke",
+  "description": "Parental control for Windows: manage machines, policies, and usage via remote MCP tools.",
+  "version": "0.0.0",
+  "websiteUrl": "https://github.com/barzoj/dad-joke",
+  "repository": {
+    "url": "https://github.com/barzoj/dad-joke",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://dj.barzoj.co/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Optional Advanced path: Bearer dj_pat_… personal access token. Prefer OAuth when the client supports it.",
+          "isRequired": false,
+          "isSecret": true,
+          "format": "string"
+        }
+      ]
+    }
+  ]
+}
