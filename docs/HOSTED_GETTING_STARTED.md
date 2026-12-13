@@ -63,7 +63,7 @@ Install **`io.github.barzoj/dad-joke`** from the [official MCP Registry](https:/
 
 `https://dj.barzoj.co/mcp`
 
-Prefer **OAuth** (browser sign-in) for every client that supports remote-MCP OAuth. The hosted service is its own OAuth server for that MCP URL: clients can discover metadata (including from a `401` `WWW-Authenticate` challenge), register as a public client, and complete authorize + token in the browser. No third-party login provider is required.
+Prefer **OAuth** (browser sign-in) for every client that supports remote-MCP OAuth. The hosted service is its own OAuth server for that MCP URL: clients can discover metadata (including from a `401` `WWW-Authenticate` challenge), use a Client ID Metadata Document URL when the server advertises `client_id_metadata_document_supported`, or register as a public client via DCR, then complete authorize + token in the browser. No third-party login provider is required.
 
 | Client | How this guide treats it |
 | --- | --- |

@@ -24,6 +24,8 @@ type Server struct {
 	allowSignup   bool
 	pwreset       *pwreset.Service
 	log           *log.Logger
+	cimd          CIMDConfig
+	cimdCache     *cimdCache
 }
 
 // New builds an OAuth server. An empty PublicBaseURL disables OAuth (Enabled=false).
@@ -39,16 +41,20 @@ func New(cfg Config) (*Server, error) {
 	if logger == nil {
 		logger = log.Default()
 	}
+	cimd := cfg.CIMD.withDefaults()
+	clock := cfg.clock()
 	return &Server{
 		store:         cfg.Store,
 		baseURL:       base,
 		cookieSecure:  cfg.CookieSecure,
-		clock:         cfg.clock(),
+		clock:         clock,
 		loginFailures: cfg.LoginFailures,
 		registrations: cfg.Registrations,
 		pwresetLimit:  cfg.PasswordResetLimits,
 		allowSignup:   cfg.AllowSignup,
 		log:           logger,
+		cimd:          cimd,
+		cimdCache:     newCIMDCache(cimd.CacheTTL, clock),
 	}, nil
 }
 

@@ -207,6 +207,10 @@ func TestE2E_OAuth_Metadata(t *testing.T) {
 	if !ok || !issFlag {
 		t.Fatalf("authorization_response_iss_parameter_supported=%v want true", meta["authorization_response_iss_parameter_supported"])
 	}
+	cimdFlag, ok := meta["client_id_metadata_document_supported"].(bool)
+	if !ok || !cimdFlag {
+		t.Fatalf("client_id_metadata_document_supported=%v want true", meta["client_id_metadata_document_supported"])
+	}
 
 	for _, path := range []string{
 		"/.well-known/oauth-protected-resource",

@@ -268,10 +268,17 @@ func (s *Server) loadAuthorizeParams(r *http.Request, values interface {
 	if p.ClientID == "" {
 		return p, nil, &authorizeError{status: http.StatusBadRequest, code: "invalid_request", desc: "client_id required"}
 	}
-	client, err := s.store.OAuthClients().GetByID(r.Context(), p.ClientID)
+	client, err := s.resolveClient(r.Context(), p.ClientID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return p, nil, &authorizeError{status: http.StatusBadRequest, code: "invalid_client", desc: "unknown client_id"}
+		if isClientResolveError(err) {
+			desc := "unknown client_id"
+			var cre *clientResolveError
+			if errors.As(err, &cre) && cre.desc != "" {
+				desc = cre.desc
+			}
+			// Never redirect: redirect_uri is not trusted until the client
+			// (DCR or CIMD) is resolved and the URI exact-matches.
+			return p, nil, &authorizeError{status: http.StatusBadRequest, code: "invalid_client", desc: desc}
 		}
 		return p, nil, &authorizeError{status: http.StatusServiceUnavailable, code: "server_error", desc: "client lookup failed"}
 	}

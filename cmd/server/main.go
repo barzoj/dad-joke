@@ -21,6 +21,7 @@ import (
 	"github.com/barzoj/dad-joke/internal/bootstrap"
 	"github.com/barzoj/dad-joke/internal/createuser"
 	"github.com/barzoj/dad-joke/internal/mailer"
+	"github.com/barzoj/dad-joke/internal/oauth"
 	"github.com/barzoj/dad-joke/internal/policyassign"
 	"github.com/barzoj/dad-joke/internal/policycatalog"
 	"github.com/barzoj/dad-joke/internal/policyprofile"
@@ -137,6 +138,11 @@ func runServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "server: %v\n", err)
 		return 1
 	}
+	cimdCfg, err := cimdConfigFromEnv()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "server: %v\n", err)
+		return 1
+	}
 	srv, err := server.New(server.Config{
 		Addr:                  *addr,
 		Store:                 st,
@@ -145,6 +151,7 @@ func runServe(args []string) int {
 		CookieSecure:          &cookieSecure,
 		FactsRetentionDays:    mongoCfg.FactsRetentionDays,
 		PublicBaseURL:         publicBaseURL,
+		CIMD:                  cimdCfg,
 		Mailer:                mail,
 		PasswordResetTokenTTL: tokenTTL,
 	})
@@ -303,6 +310,37 @@ func envBool(key string, fallback bool) bool {
 	default:
 		return fallback
 	}
+}
+
+// cimdConfigFromEnv loads OAuth CIMD knobs. AllowLoopback is test-only and
+// defaults false. Optional timeout / size / cache TTL keep production defaults
+// when unset or invalid (invalid non-empty values fail startup).
+func cimdConfigFromEnv() (oauth.CIMDConfig, error) {
+	cfg := oauth.CIMDConfig{
+		AllowLoopback: envBool("DAD_JOKE_OAUTH_CIMD_ALLOW_LOOPBACK", false),
+	}
+	if raw := strings.TrimSpace(os.Getenv("DAD_JOKE_OAUTH_CIMD_FETCH_TIMEOUT")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < time.Second || d > time.Minute {
+			return oauth.CIMDConfig{}, fmt.Errorf("DAD_JOKE_OAUTH_CIMD_FETCH_TIMEOUT must be 1s..1m, got %q", raw)
+		}
+		cfg.FetchTimeout = d
+	}
+	if raw := strings.TrimSpace(os.Getenv("DAD_JOKE_OAUTH_CIMD_MAX_BYTES")); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 1024 || n > 1<<20 {
+			return oauth.CIMDConfig{}, fmt.Errorf("DAD_JOKE_OAUTH_CIMD_MAX_BYTES must be 1024..1048576, got %q", raw)
+		}
+		cfg.MaxBytes = n
+	}
+	if raw := strings.TrimSpace(os.Getenv("DAD_JOKE_OAUTH_CIMD_CACHE_TTL")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < time.Second || d > 24*time.Hour {
+			return oauth.CIMDConfig{}, fmt.Errorf("DAD_JOKE_OAUTH_CIMD_CACHE_TTL must be 1s..24h, got %q", raw)
+		}
+		cfg.CacheTTL = d
+	}
+	return cfg, nil
 }
 
 // mailerFromEnv builds SMTP or (explicit) log delivery. Nil when disabled.

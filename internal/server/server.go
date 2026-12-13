@@ -68,6 +68,10 @@ type Config struct {
 	// A non-empty path is rejected at startup.
 	PublicBaseURL string
 
+	// CIMD configures OAuth Client ID Metadata Document fetching. Zero value is
+	// production-safe. AllowLoopback is for local E2E fixtures only.
+	CIMD oauth.CIMDConfig
+
 	// Mailer delivers password-reset emails. Nil disables password reset
 	// (unless tests inject PasswordReset directly — prefer Mailer).
 	Mailer mailer.Mailer
@@ -180,6 +184,7 @@ func New(cfg Config) (*Server, error) {
 		PasswordResetLimits: pwResetLimit,
 		AllowSignup:         allowSignup,
 		Log:                 logger,
+		CIMD:                cfg.CIMD,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("server: oauth: %w", err)

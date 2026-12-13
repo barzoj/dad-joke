@@ -63,6 +63,35 @@ func TestEnvBool(t *testing.T) {
 	}
 }
 
+func TestCIMDConfigFromEnv(t *testing.T) {
+	t.Setenv("DAD_JOKE_OAUTH_CIMD_ALLOW_LOOPBACK", "")
+	t.Setenv("DAD_JOKE_OAUTH_CIMD_FETCH_TIMEOUT", "")
+	t.Setenv("DAD_JOKE_OAUTH_CIMD_MAX_BYTES", "")
+	t.Setenv("DAD_JOKE_OAUTH_CIMD_CACHE_TTL", "")
+	cfg, err := cimdConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AllowLoopback {
+		t.Fatal("AllowLoopback must default false")
+	}
+	t.Setenv("DAD_JOKE_OAUTH_CIMD_ALLOW_LOOPBACK", "true")
+	t.Setenv("DAD_JOKE_OAUTH_CIMD_FETCH_TIMEOUT", "3s")
+	t.Setenv("DAD_JOKE_OAUTH_CIMD_MAX_BYTES", "4096")
+	t.Setenv("DAD_JOKE_OAUTH_CIMD_CACHE_TTL", "2m")
+	cfg, err = cimdConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AllowLoopback || cfg.FetchTimeout != 3*time.Second || cfg.MaxBytes != 4096 || cfg.CacheTTL != 2*time.Minute {
+		t.Fatalf("cfg=%+v", cfg)
+	}
+	t.Setenv("DAD_JOKE_OAUTH_CIMD_FETCH_TIMEOUT", "2h")
+	if _, err := cimdConfigFromEnv(); err == nil {
+		t.Fatal("expected invalid timeout")
+	}
+}
+
 func TestFactsRetentionDaysFromEnv(t *testing.T) {
 	t.Setenv("DAD_JOKE_FACTS_RETENTION_DAYS", "")
 	n, err := factsRetentionDaysFromEnv()

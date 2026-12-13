@@ -37,6 +37,8 @@ func (s *Server) handleAuthorizationServerMetadata(w http.ResponseWriter, r *htt
 		"resource_indicator_parameter_supported": true,
 		// RFC 9207: every authorization response redirect includes iss.
 		"authorization_response_iss_parameter_supported": true,
+		// MCP / draft-ietf-oauth-client-id-metadata-document: HTTPS URL client_ids.
+		"client_id_metadata_document_supported": true,
 	}
 	writeJSON(w, http.StatusOK, body)
 }

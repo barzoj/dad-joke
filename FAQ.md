@@ -49,7 +49,7 @@ Ops can still create users with `server create-user` when signup is closed.
 ## MCP and assistants
 
 - MCP URL path is `/mcp` on your API/MCP host (hosted offer example: `https://dj.barzoj.co/mcp`).
-- When `DAD_JOKE_PUBLIC_BASE_URL` is set, clients can use OAuth 2.1 + PKCE (browser login). Bearer PAT/session auth always remains available.
+- When `DAD_JOKE_PUBLIC_BASE_URL` is set, clients can use OAuth 2.1 + PKCE (browser login), including HTTPS Client ID Metadata Document URLs when advertised (`client_id_metadata_document_supported`) or DCR. Bearer PAT/session auth always remains available.
 - Parents create, list, and revoke personal access tokens (`dj_pat_…`) on **`/account/tokens`** (sign in at `/account/login`). There is no MCP tool for minting PATs.
 - There are exactly **twelve** tools; see [`SAFETY.md`](SAFETY.md) for the full list, annotations, and `run_script` warnings.
 - Install the Windows agent with an **agent token** (`dj_agt_…`), not a PAT.
