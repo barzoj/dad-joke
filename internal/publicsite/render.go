@@ -49,8 +49,14 @@ func splitMDTarget(inner string) (target, title string) {
 }
 
 func rewriteTarget(target string) string {
-	if target == "" || strings.HasPrefix(target, "#") ||
-		strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") ||
+	if target == "" || strings.HasPrefix(target, "#") {
+		return target
+	}
+	if disallowedMarkdownScheme(target) {
+		// Defense in depth: never leave javascript:/data:/… for the renderer.
+		return "#"
+	}
+	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") ||
 		strings.HasPrefix(target, "mailto:") {
 		return target
 	}
@@ -77,12 +83,29 @@ func rewriteTarget(target string) string {
 	return target
 }
 
-// MarkdownToHTML renders markdown to an HTML fragment (trusted repo sources).
+// disallowedMarkdownScheme reports link targets that must not become hrefs
+// (javascript:, data:, vbscript:). Relative paths and http(s)/mailto are fine.
+func disallowedMarkdownScheme(target string) bool {
+	lower := strings.ToLower(strings.TrimSpace(target))
+	for _, p := range []string{"javascript:", "data:", "vbscript:"} {
+		if strings.HasPrefix(lower, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// MarkdownToHTML renders markdown to an HTML fragment.
+// Source is embedded repo markdown only; the renderer uses SkipHTML + Safelink
+// so raw tags and unsafe schemes cannot become executable markup.
 func MarkdownToHTML(md string) template.HTML {
 	rewritten := RewriteMarkdownLinks(md)
 	ext := blackfriday.CommonExtensions | blackfriday.AutoHeadingIDs
-	out := blackfriday.Run([]byte(rewritten), blackfriday.WithExtensions(ext))
-	return template.HTML(out) // #nosec G203 -- embedded repo markdown, not request input
+	flags := blackfriday.CommonHTMLFlags | blackfriday.SkipHTML | blackfriday.Safelink
+	renderer := blackfriday.NewHTMLRenderer(blackfriday.HTMLRendererParameters{Flags: flags})
+	out := blackfriday.Run([]byte(rewritten), blackfriday.WithExtensions(ext), blackfriday.WithRenderer(renderer))
+	// #nosec G203 -- embed-only markdown; SkipHTML+Safelink strip raw HTML and unsafe hrefs
+	return template.HTML(out)
 }
 
 type pageView struct {

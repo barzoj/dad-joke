@@ -168,6 +168,60 @@ func TestRewriteMarkdownLinks(t *testing.T) {
 	}
 }
 
+func TestMarkdownToHTML_NeutralizesXSS(t *testing.T) {
+	t.Parallel()
+	md := strings.Join([]string{
+		`Hello <script>alert(1)</script> world`,
+		`<img src=x onerror=alert(1)>`,
+		`<a href="javascript:alert(1)">click</a>`,
+		`[js](javascript:alert(1))`,
+		`[data](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==)`,
+		`[ok](https://example.com/safe)`,
+		`[rel](/privacy)`,
+		`[mail](mailto:ops@example.com)`,
+		`## Safe heading`,
+	}, "\n\n")
+	out := string(publicsite.MarkdownToHTML(md))
+	lower := strings.ToLower(out)
+
+	for _, bad := range []string{
+		"<script",
+		"</script",
+		"javascript:",
+		"data:text/html",
+		"onerror=",
+		"onclick=",
+	} {
+		if strings.Contains(lower, bad) {
+			t.Fatalf("output still contains %q:\n%s", bad, out)
+		}
+	}
+	// Safe links remain real anchors.
+	for _, want := range []string{
+		`href="https://example.com/safe"`,
+		`href="/privacy"`,
+		`href="mailto:ops@example.com"`,
+		`id="safe-heading"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("safe markup missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestRewriteMarkdownLinks_RejectsUnsafeSchemes(t *testing.T) {
+	t.Parallel()
+	out := publicsite.RewriteMarkdownLinks(`[x](javascript:alert(1)) [y](data:text/html,hi) [z](vbscript:msgbox(1))`)
+	for _, bad := range []string{"javascript:", "data:", "vbscript:"} {
+		if strings.Contains(strings.ToLower(out), bad) {
+			t.Fatalf("rewriter left %q in %q", bad, out)
+		}
+	}
+	if !strings.Contains(out, "](#)") {
+		t.Fatalf("expected unsafe targets rewritten to #, got %q", out)
+	}
+}
+
 func TestSameOriginHrefs(t *testing.T) {
 	t.Parallel()
 	html := `<a href="/privacy">p</a><a href="https://example.com/x">e</a><a href="/faq#top">f</a>`
