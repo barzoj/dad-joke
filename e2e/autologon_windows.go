@@ -31,19 +31,28 @@ const winlogonRegPath = `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon`
 // that owns the test process keeps running.
 func enableTempAutoLogon(t *testing.T, user, pass string) {
 	t.Helper()
-	if err := setTempAutoLogon(winlogonRegPath, user, pass); err != nil {
-		// Never include pass in the failure message.
-		t.Fatalf("enable TempAutoLogon for %s: %v", user, err)
-	}
+	// Register scrub before any write so a mid-write failure / Fatalf still
+	// removes DefaultPassword (t.Cleanup runs after FailNow/Fatalf).
 	t.Cleanup(func() {
 		scrubAutoLogon(t)
 		assertAutoLogonScrubbed(t)
 	})
+	if err := setTempAutoLogon(winlogonRegPath, user, pass); err != nil {
+		// Never include pass in the failure message.
+		t.Fatalf("enable TempAutoLogon for %s: %v", user, err)
+	}
 }
 
 // setTempAutoLogon writes Winlogon AutoLogon values under relPath
 // (relative to HKLM). Errors must not include pass.
 func setTempAutoLogon(relPath, user, pass string) error {
+	return setTempAutoLogonN(relPath, user, pass, 0)
+}
+
+// setTempAutoLogonN is setTempAutoLogon with an optional test hook: when
+// failAfter > 0, return an injected error after that many successful
+// SetStringValue calls (so partial credentials can be left for scrub tests).
+func setTempAutoLogonN(relPath, user, pass string, failAfter int) error {
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, relPath, registry.SET_VALUE)
 	if err != nil {
 		return fmt.Errorf("open Winlogon key: %w", err)
@@ -55,21 +64,32 @@ func setTempAutoLogon(relPath, user, pass string) error {
 	if host == "" {
 		return fmt.Errorf("COMPUTERNAME env is empty")
 	}
-	if err := k.SetStringValue("AutoAdminLogon", "1"); err != nil {
-		return fmt.Errorf("set AutoAdminLogon: %w", err)
+	writes := 0
+	set := func(name, val string) error {
+		if err := k.SetStringValue(name, val); err != nil {
+			return fmt.Errorf("set %s: %w", name, err)
+		}
+		writes++
+		if failAfter > 0 && writes >= failAfter {
+			return fmt.Errorf("set %s: injected failure", name)
+		}
+		return nil
 	}
-	if err := k.SetStringValue("DefaultUserName", user); err != nil {
-		return fmt.Errorf("set DefaultUserName: %w", err)
+	if err := set("AutoAdminLogon", "1"); err != nil {
+		return err
 	}
-	if err := k.SetStringValue("DefaultDomainName", host); err != nil {
-		return fmt.Errorf("set DefaultDomainName: %w", err)
+	if err := set("DefaultUserName", user); err != nil {
+		return err
 	}
-	if err := k.SetStringValue("DefaultPassword", pass); err != nil {
-		return fmt.Errorf("set DefaultPassword: %w", err)
+	if err := set("DefaultDomainName", host); err != nil {
+		return err
+	}
+	if err := set("DefaultPassword", pass); err != nil {
+		return err
 	}
 	// Re-logon after interactive logoff (not only at boot).
-	if err := k.SetStringValue("ForceAutoLogon", "1"); err != nil {
-		return fmt.Errorf("set ForceAutoLogon: %w", err)
+	if err := set("ForceAutoLogon", "1"); err != nil {
+		return err
 	}
 	return nil
 }

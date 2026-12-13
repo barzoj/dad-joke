@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 // win11ProInteractive gates Windows 11 Pro interactive cases. Off by default
@@ -191,6 +193,38 @@ func TestPolicyApplyPro_AutoLogonFailureOmitsPassword(t *testing.T) {
 	if strings.Contains(msg, pass) {
 		t.Fatalf("password would be logged by enableTempAutoLogon Fatalf: %s", msg)
 	}
+}
+
+// TestPolicyApplyPro_AutoLogonPartialWriteScrubs registers scrub Cleanup first,
+// forces a failure after DefaultPassword is written (before ForceAutoLogon),
+// and asserts no AutoLogon credentials remain.
+func TestPolicyApplyPro_AutoLogonPartialWriteScrubs(t *testing.T) {
+	win11ProInteractive(t)
+	t.Cleanup(func() {
+		scrubAutoLogon(t)
+		assertAutoLogonScrubbed(t)
+	})
+	pass := "Dj!PartialFail99aA1"
+	// 4 successful writes: AutoAdminLogon, DefaultUserName, DefaultDomainName,
+	// DefaultPassword — then injected failure (ForceAutoLogon not written).
+	err := setTempAutoLogonN(winlogonRegPath, "djpartial", pass, 4)
+	if err == nil {
+		t.Fatal("expected injected failure after DefaultPassword")
+	}
+	if strings.Contains(err.Error(), pass) {
+		t.Fatalf("password leaked in partial-write error: %v", err)
+	}
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, winlogonRegPath, registry.QUERY_VALUE)
+	if err != nil {
+		t.Fatalf("open Winlogon after partial write: %v", err)
+	}
+	if _, _, err := k.GetStringValue("DefaultPassword"); err != nil {
+		k.Close()
+		t.Fatalf("DefaultPassword should be present before scrub: %v", err)
+	}
+	k.Close()
+	scrubAutoLogon(t)
+	assertAutoLogonScrubbed(t)
 }
 
 // TestPolicyApplyPro_CreateUserFailureOmitsPassword forces net user /add to
