@@ -1,5 +1,7 @@
 name: dad-joke
 queries:
   - uses: security-extended
-packs:
-  - ./.github/codeql
+# Local MaD packs via `packs: ./.github/codeql` are rejected by codeql-action
+# ("Invalid CodeQL pack specification"). CIMD dial-time SSRF is modeled for
+# go/request-forgery via isValidRedirectURL (RedirectCheckBarrierGuard) after
+# forbiddenCIMDIP filtering — see internal/oauth/cimd_fetch.go.

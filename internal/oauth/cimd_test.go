@@ -163,6 +163,18 @@ func TestCIMDPinnedFetchURL(t *testing.T) {
 	if strings.Contains(urlStr, "10.0.0.1") {
 		t.Fatalf("must not embed forbidden IP: %q", urlStr)
 	}
+	if !isValidRedirectURL(urlStr, false) {
+		t.Fatal("pinned public IP URL must pass isValidRedirectURL")
+	}
+	if isValidRedirectURL("https://10.0.0.1:443/x", false) {
+		t.Fatal("private IP URL must fail isValidRedirectURL")
+	}
+	if isValidRedirectURL("https://evil.example/x", false) {
+		t.Fatal("hostname URL must fail isValidRedirectURL (pin required)")
+	}
+	if isValidRedirectURL("https://169.254.169.254/latest", false) {
+		t.Fatal("link-local must fail isValidRedirectURL")
+	}
 }
 
 func TestParseCIMDDocument(t *testing.T) {

@@ -77,9 +77,8 @@ func filterCIMDDialAddrs(addrs []netip.Addr, allowLoopback bool) []netip.Addr {
 
 // cimdPinnedFetchURL builds an https URL whose host is a dial-allowed IP from
 // addrs (already intended to be filterCIMDDialAddrs output; forbidden addresses
-// are skipped again). ok=false when no allowed address remains. This is the
-// SSRF barrier modeled for CodeQL (see .github/codeql/models/request-forgery.model.yml):
-// the returned host is never a user-supplied hostname and never a forbidden IP.
+// are skipped again). ok=false when no allowed address remains. The returned
+// host is never a user-supplied hostname and never a forbidden IP.
 func cimdPinnedFetchURL(addrs []netip.Addr, port, path, rawPath string, allowLoopback bool) (string, bool) {
 	for _, ip := range orderSafeAddrs(addrs) {
 		if forbiddenCIMDIP(ip, allowLoopback) {
@@ -89,6 +88,22 @@ func cimdPinnedFetchURL(addrs []netip.Addr, port, path, rawPath string, allowLoo
 		return (&url.URL{Scheme: "https", Host: host, Path: path, RawPath: rawPath}).String(), true
 	}
 	return "", false
+}
+
+// isValidRedirectURL reports whether raw is an https URL whose host is an IP
+// allowed by forbiddenCIMDIP. Named for CodeQL's RedirectCheckBarrierGuard
+// (isValidRedirectURL): a true result is the go/request-forgery barrier after
+// dial-time allowlisting — not Client Identifier URL shape validation.
+func isValidRedirectURL(raw string, allowLoopback bool) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return false
+	}
+	ip, err := netip.ParseAddr(u.Hostname())
+	if err != nil {
+		return false // hostnames are refused; only pinned IPs qualify
+	}
+	return !forbiddenCIMDIP(ip, allowLoopback)
 }
 
 // cimdFetch downloads the Client ID Metadata Document at clientID (the URL).
@@ -141,6 +156,11 @@ func (s *Server) cimdFetch(ctx context.Context, clientID string) ([]byte, error)
 	}
 	fetchURL, ok := cimdPinnedFetchURL(safe, port, u.Path, u.RawPath, s.cimd.AllowLoopback)
 	if !ok {
+		return nil, cimdErrorf("client metadata document resolves to a disallowed network")
+	}
+	// CodeQL RedirectCheckBarrierGuard: only proceed when the pinned URL host
+	// is an allowlisted IP (forbiddenCIMDIP). Shape-only checks are not barriers.
+	if !isValidRedirectURL(fetchURL, s.cimd.AllowLoopback) {
 		return nil, cimdErrorf("client metadata document resolves to a disallowed network")
 	}
 

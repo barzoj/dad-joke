@@ -49,7 +49,7 @@ jobs:
         if: matrix.language == 'go'
         run: make generate
 
-      # Go: security-extended + CIMD request-forgery MaD barriers (.github/codeql/).
+      # Go: security-extended (CIMD SSRF barrier is isValidRedirectURL in code, not MaD packs).
       - name: Initialize CodeQL (go)
         if: matrix.language == 'go'
         uses: github/codeql-action/init@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.39.5

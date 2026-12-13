@@ -1,11 +1,10 @@
-# Models-as-Data for go/request-forgery.
-# Only model dial-time IP allowlisting as a barrier — NOT Client Identifier URL
-# shape helpers (validateClientIDURL), which intentionally accept private hosts
-# and defer SSRF refusal to forbiddenCIMDIP / cimdPinnedFetchURL.
+# Intentionally unused by CI: codeql-action rejects local `packs: ./…` paths.
+# Kept as documentation of the intended MaD barrier (cimdPinnedFetchURL) if/when
+# a published model pack is adopted. Runtime SSRF enforcement and the live
+# CodeQL barrier are isValidRedirectURL after forbiddenCIMDIP — see cimd_fetch.go.
 extensions:
   - addsTo:
       pack: codeql/go-all
       extensible: barrierModel
     data:
-      # ReturnValue host is always an IP that passed forbiddenCIMDIP (or absent).
       - ["github.com/barzoj/dad-joke/internal/oauth", "", false, "cimdPinnedFetchURL", "", "", "ReturnValue", "request-forgery", "manual"]
