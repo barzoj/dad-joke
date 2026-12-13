@@ -44,6 +44,14 @@ $env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
 go test -v -count=1 -tags=e2e -timeout 30m ./e2e -run 'TestScheduledBlockPro_'
 ```
 
+T-23 foreground sampler (`TestT23_ForegroundSampler`) runs on hosted Windows CI (not skipped). It uses a test-owned window (`e2e/fgwin`, not Notepad) so the harness can set titles on Windows 11. Re-run on Windows 11 Pro:
+
+```powershell
+$env:DAD_JOKE_E2E_WIN11_PRO='1'
+$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
+go test -v -count=1 -tags=e2e -timeout 30m ./e2e -run 'TestT23_ForegroundSampler'
+```
+
 ## Docs & contribution gates
 
 Any change that affects user-visible behaviour, install/upgrade steps, config keys, env vars, CLI flags, release artifacts, or an HTTP/MCP API **must** update [`README.md`](../README.md) (and `docs/` when design changes) in the same PR.
