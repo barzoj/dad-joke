@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,6 +112,60 @@ func TestNewRequiresStore(t *testing.T) {
 	t.Parallel()
 	if _, err := server.New(server.Config{}); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestPublicLanding_Mounted(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	allow := true
+	srv, err := server.New(server.Config{
+		Addr:          "127.0.0.1:0",
+		Store:         st,
+		AllowSignup:   &allow,
+		PublicBaseURL: "http://127.0.0.1:9",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx, ln) }()
+	base := "http://" + ln.Addr().String()
+
+	res, err := http.Get(base + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = res.Body.Close() })
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status=%d", res.StatusCode)
+	}
+	if !strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "text/html") {
+		t.Fatalf("Content-Type=%q", res.Header.Get("Content-Type"))
+	}
+	if got := res.Header.Get("Cache-Control"); got != "public, max-age=300" {
+		t.Fatalf("Cache-Control=%q", got)
+	}
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "<h1>Dad Joke</h1>") {
+		t.Fatalf("landing body: %s", body)
+	}
+
+	unk, err := http.Get(base + "/definitely-not-a-route")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unk.Body.Close() })
+	if unk.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown status=%d", unk.StatusCode)
 	}
 }
 

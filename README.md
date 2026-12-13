@@ -375,14 +375,17 @@ Stops the service and session agents, then removes the `DadJoke` service, firewa
 
 ## Public pages
 
-Stable repo paths for directory forms (privacy policy URL, safety, FAQ, pricing):
+`cmd/server` serves a public HTML landing at `GET /` and renders the stable markdown pages as HTML (same prose; embedded at build time):
 
-| Page | Path |
-| --- | --- |
-| Privacy | [`PRIVACY.md`](PRIVACY.md) |
-| Safety | [`SAFETY.md`](SAFETY.md) |
-| FAQ | [`FAQ.md`](FAQ.md) |
-| Pricing | [`PRICING.md`](PRICING.md) |
+| Page | HTTP | Repo markdown (directory forms) |
+| --- | --- | --- |
+| Landing | `/` | — |
+| Privacy | `/privacy` | [`PRIVACY.md`](PRIVACY.md) |
+| Safety | `/safety` | [`SAFETY.md`](SAFETY.md) |
+| FAQ | `/faq` | [`FAQ.md`](FAQ.md) |
+| Pricing | `/pricing` | [`PRICING.md`](PRICING.md) |
+
+Signup CTA on the landing links to `/oauth/signup` only when `ALLOW_SIGNUP` is true and OAuth is enabled (`DAD_JOKE_PUBLIC_BASE_URL` set); otherwise the primary CTA is sign-in (`/account/login`). Trailing-slash doc URLs redirect to the canonical path. These routes do not shadow `/mcp`, `/oauth/*`, `/.well-known/*`, `/healthz`, `/account/*`, or the HTTP APIs.
 
 ## Development
 
