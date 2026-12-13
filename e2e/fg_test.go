@@ -17,7 +17,23 @@ import (
 	"github.com/barzoj/dad-joke/internal/store"
 )
 
-// TestT23_ForegroundSampler covers Issue #46 Windows E2E acceptance.
+const fgWinExe = "e2efgwin.exe"
+
+type fgWin struct {
+	pid       int
+	titleFile string
+	quitFile  string
+}
+
+// TestT23_ForegroundSampler covers Issue #46 Windows E2E acceptance
+// (foreground app + title sampling and session attribution) and Issue #133
+// (test-owned window instead of Notepad).
+//
+// Hosted CI runs this test. On Windows 11 Pro:
+//
+//	$env:DAD_JOKE_E2E_WIN11_PRO='1'
+//	$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
+//	go test -v -count=1 -tags=e2e -timeout 30m ./e2e -run 'TestT23_ForegroundSampler'
 func TestT23_ForegroundSampler(t *testing.T) {
 	bin := testBinary(t)
 	cleanupInstall(t, bin)
@@ -51,14 +67,11 @@ func TestT23_ForegroundSampler(t *testing.T) {
 	if utf8.RuneCountInString(longTitle) < 300 {
 		t.Fatalf("fixture title runes=%d", utf8.RuneCountInString(longTitle))
 	}
-	notePID := launchNotepadForeground(t, longTitle)
-	t.Cleanup(func() {
-		_ = exec.Command("taskkill", "/PID", fmt.Sprintf("%d", notePID), "/F").Run()
-	})
+	win := launchFgWindow(t, longTitle)
 
 	mock.clearHits()
 	sample := waitForFgSample(t, mock, func(f fgFact) bool {
-		return strings.EqualFold(f.Exe, "notepad.exe") && f.PID == notePID
+		return isFgWinFact(f, win.pid)
 	}, 45*time.Second)
 
 	if utf8.RuneCountInString(sample.Title) > store.FactTitleMaxLen {
@@ -67,6 +80,10 @@ func TestT23_ForegroundSampler(t *testing.T) {
 	if utf8.RuneCountInString(sample.Title) != store.FactTitleMaxLen {
 		// Title may be truncated; must be exactly 256 when source was ≥256.
 		t.Fatalf("title runes=%d want %d (%q)", utf8.RuneCountInString(sample.Title), store.FactTitleMaxLen, sample.Title)
+	}
+	wantPrefix := string([]rune(longTitle)[:32])
+	if !strings.HasPrefix(sample.Title, wantPrefix) {
+		t.Fatalf("title prefix=%q want prefix %q (%q)", sample.Title, wantPrefix, sample.Title)
 	}
 	if sample.IdleS < 0 {
 		t.Fatalf("idle_s=%d", sample.IdleS)
@@ -78,17 +95,42 @@ func TestT23_ForegroundSampler(t *testing.T) {
 		t.Fatal("missing user_sid")
 	}
 
-	// No-foreground: minimise notepad; never see a fresh notepad sample after
+	// Title change while sampling: next fg.sample for this window must land
+	// on the new title with the same session attribution.
+	changedTitle := "e2e-fg-title-changed"
+	setFgWindowTitle(t, win, changedTitle)
+	restoreFgWindow(t, win, changedTitle)
+	mock.clearHits()
+	changed := waitForFgSample(t, mock, func(f fgFact) bool {
+		return isFgWinFact(f, win.pid) && f.Title == changedTitle
+	}, 45*time.Second)
+	if changed.Title != changedTitle {
+		t.Fatalf("title after change=%q want %q", changed.Title, changedTitle)
+	}
+	if changed.SessionID == "" {
+		t.Fatal("missing session_id after title change")
+	}
+	if changed.UserSID == "" {
+		t.Fatal("missing user_sid after title change")
+	}
+	if changed.SessionID != sample.SessionID {
+		t.Fatalf("session_id after title change=%q want %q", changed.SessionID, sample.SessionID)
+	}
+	if changed.UserSID != sample.UserSID {
+		t.Fatalf("user_sid after title change=%q want %q", changed.UserSID, sample.UserSID)
+	}
+
+	// No-foreground: minimise the helper; never see a fresh helper sample after
 	// it is no longer foreground (empty or other exe is fine).
-	minimizePID(t, notePID)
+	minimizePID(t, win.pid)
 	time.Sleep(2 * time.Second)
 	mock.clearHits()
-	// Wait slightly more than one sample interval; notepad must not reappear.
+	// Wait slightly more than one sample interval; helper must not reappear.
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		for _, f := range collectFgFacts(mock) {
-			if strings.EqualFold(f.Exe, "notepad.exe") && f.PID == notePID {
-				t.Fatalf("stale notepad fg.sample after minimise: %+v", f)
+			if isFgWinFact(f, win.pid) {
+				t.Fatalf("stale helper fg.sample after minimise: %+v", f)
 			}
 		}
 		time.Sleep(500 * time.Millisecond)
@@ -126,16 +168,16 @@ func TestT23_ForegroundSampler(t *testing.T) {
 	// idle_s raw: wait ≥5s without input, then synthetic input.
 	// Next sample may land up to one interval (~15s) after SendInput, so
 	// "small" means strictly below the sample interval (not <5).
-	restoreNotepadForeground(t, notePID, "idle-check")
+	restoreFgWindow(t, win, "idle-check")
 	time.Sleep(6 * time.Second)
 	mock.clearHits()
 	idleSample := waitForFgSample(t, mock, func(f fgFact) bool {
-		return strings.EqualFold(f.Exe, "notepad.exe") && f.PID == notePID && f.IdleS >= 5
+		return isFgWinFact(f, win.pid) && f.IdleS >= 5
 	}, 45*time.Second)
 	if idleSample.IdleS < 5 {
 		t.Fatalf("idle_s=%d want ≥5", idleSample.IdleS)
 	}
-	restoreNotepadForeground(t, notePID, "idle-check")
+	restoreFgWindow(t, win, "idle-check")
 	sendSyntheticInput(t)
 	mock.clearHits()
 	// Hosted runners sometimes miss a single SendInput; re-nudge while waiting.
@@ -144,7 +186,7 @@ func TestT23_ForegroundSampler(t *testing.T) {
 	foundAfter := false
 	for time.Now().Before(afterDeadline) {
 		for _, f := range collectFgFacts(mock) {
-			if strings.EqualFold(f.Exe, "notepad.exe") && f.PID == notePID && f.IdleS < 15 {
+			if isFgWinFact(f, win.pid) && f.IdleS < 15 {
 				after = f
 				foundAfter = true
 				break
@@ -153,7 +195,7 @@ func TestT23_ForegroundSampler(t *testing.T) {
 		if foundAfter {
 			break
 		}
-		restoreNotepadForeground(t, notePID, "idle-check")
+		restoreFgWindow(t, win, "idle-check")
 		sendSyntheticInput(t)
 		time.Sleep(time.Second)
 	}
@@ -164,6 +206,43 @@ func TestT23_ForegroundSampler(t *testing.T) {
 	if after.IdleS >= idleSample.IdleS {
 		t.Fatalf("idle_s after input=%d; before=%d (want decrease)", after.IdleS, idleSample.IdleS)
 	}
+
+	// Window closed while sampling: next fg.sample must not attribute the
+	// closed helper (empty or another exe). Session attribution still lands.
+	closeFgWindow(t, win)
+	time.Sleep(2 * time.Second)
+	mock.clearHits()
+	landed := waitForFgSample(t, mock, func(f fgFact) bool {
+		return f.PID != win.pid
+	}, 45*time.Second)
+	if isFgWinFact(landed, win.pid) {
+		t.Fatalf("closed window still sampled: %+v", landed)
+	}
+	if landed.SessionID == "" {
+		t.Fatal("missing session_id after window close")
+	}
+	if landed.UserSID == "" {
+		t.Fatal("missing user_sid after window close")
+	}
+	if landed.SessionID != sample.SessionID {
+		t.Fatalf("session_id after close=%q want %q", landed.SessionID, sample.SessionID)
+	}
+	if landed.UserSID != sample.UserSID {
+		t.Fatalf("user_sid after close=%q want %q", landed.UserSID, sample.UserSID)
+	}
+	staleUntil := time.Now().Add(5 * time.Second)
+	for time.Now().Before(staleUntil) {
+		for _, f := range collectFgFacts(mock) {
+			if isFgWinFact(f, win.pid) {
+				t.Fatalf("stale helper fg.sample after close: %+v", f)
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+}
+
+func isFgWinFact(f fgFact, pid int) bool {
+	return strings.EqualFold(f.Exe, fgWinExe) && f.PID == pid
 }
 
 type fgFact struct {
@@ -229,75 +308,138 @@ func waitForFgSample(t *testing.T, mock *mockFactsAPI, match func(fgFact) bool, 
 	}
 }
 
-func launchNotepadForeground(t *testing.T, title string) int {
+func e2eRepoRoot(t *testing.T) string {
 	t.Helper()
-	// Escape for PowerShell single-quoted string.
-	esc := strings.ReplaceAll(title, "'", "''")
-	script := fmt.Sprintf(`
-$p = Start-Process -FilePath "$env:WINDIR\System32\notepad.exe" -PassThru
-Start-Sleep -Milliseconds 800
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-public class FgWin {
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SetWindowText(IntPtr hWnd, string text);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-}
-"@
-$h = $p.MainWindowHandle
-if ($h -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 800; $p.Refresh(); $h = $p.MainWindowHandle }
-[void][FgWin]::ShowWindow($h, 5)
-[void][FgWin]::SetForegroundWindow($h)
-$title = '%s'
-$ok = $false
-for ($i = 0; $i -lt 10; $i++) {
-  [void][FgWin]::SetWindowText($h, $title)
-  Start-Sleep -Milliseconds 200
-  $p.Refresh(); $h = $p.MainWindowHandle
-  $sb = New-Object System.Text.StringBuilder 1024
-  [void][FgWin]::GetWindowText($h, $sb, $sb.Capacity)
-  if ($sb.ToString() -eq $title) { $ok = $true; break }
-}
-if (-not $ok) { throw ("SetWindowText failed; got='" + $sb.ToString() + "'") }
-Write-Output $p.Id
-`, esc)
-	out := mustPowershell(t, script)
-	var pid int
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if _, err := fmt.Sscanf(line, "%d", &pid); err == nil && pid > 0 {
-			return pid
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(wd) == "e2e" {
+		root := filepath.Dir(wd)
+		if _, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
+			return root
 		}
 	}
-	t.Fatalf("notepad pid from: %q", out)
-	return 0
+	if _, err := os.Stat(filepath.Join(wd, "go.mod")); err == nil {
+		return wd
+	}
+	t.Fatalf("repo root from cwd %s", wd)
+	return ""
 }
 
-func restoreNotepadForeground(t *testing.T, pid int, title string) {
+func buildFgWin(t *testing.T) string {
 	t.Helper()
-	esc := strings.ReplaceAll(title, "'", "''")
+	out := filepath.Join(t.TempDir(), fgWinExe)
+	cmd := exec.Command("go", "build", "-ldflags", "-H=windowsgui", "-o", out, "./e2e/fgwin")
+	cmd.Dir = e2eRepoRoot(t)
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	raw, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go build e2e/fgwin: %v\n%s", err, raw)
+	}
+	return out
+}
+
+func launchFgWindow(t *testing.T, title string) fgWin {
+	t.Helper()
+	dir := t.TempDir()
+	win := fgWin{
+		titleFile: filepath.Join(dir, "title.txt"),
+		quitFile:  filepath.Join(dir, "quit"),
+	}
+	setFgWindowTitle(t, win, title)
+	exe := buildFgWin(t)
+	cmd := exec.Command(exe, win.titleFile, win.quitFile)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start e2efgwin: %v", err)
+	}
+	win.pid = cmd.Process.Pid
+	t.Cleanup(func() {
+		_ = os.WriteFile(win.quitFile, []byte("1"), 0o600)
+		time.Sleep(200 * time.Millisecond)
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	})
+	waitFgWinReady(t, win)
+	showFgWindow(t, win.pid)
+	return win
+}
+
+func waitFgWinReady(t *testing.T, win fgWin) {
+	t.Helper()
+	readyPath := win.titleFile + ".ready"
+	errPath := win.titleFile + ".err"
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(errPath); err == nil && len(b) > 0 {
+			t.Fatalf("e2efgwin failed: %s", b)
+		}
+		if _, err := os.Stat(readyPath); err == nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	extra := ""
+	if b, err := os.ReadFile(errPath); err == nil {
+		extra = string(b)
+	}
+	t.Fatalf("e2efgwin window not ready; err=%q", extra)
+}
+
+func setFgWindowTitle(t *testing.T, win fgWin, title string) {
+	t.Helper()
+	tmp := win.titleFile + ".tmp"
+	if err := os.WriteFile(tmp, []byte(title), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Windows Rename cannot replace an existing file. Remove first; the helper
+	// keeps lastTitle while the path is briefly missing.
+	_ = os.Remove(win.titleFile)
+	if err := os.Rename(tmp, win.titleFile); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func showFgWindow(t *testing.T, pid int) {
+	t.Helper()
 	mustPowershell(t, fmt.Sprintf(`
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
-public class FgWin2 {
+public class FgShow {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SetWindowText(IntPtr hWnd, string text);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 }
 "@
 $p = Get-Process -Id %d
 $h = $p.MainWindowHandle
-[void][FgWin2]::ShowWindow($h, 5)
-[void][FgWin2]::SetForegroundWindow($h)
-[void][FgWin2]::SetWindowText($h, '%s')
-`, pid, esc))
+if ($h -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 400; $p.Refresh(); $h = $p.MainWindowHandle }
+[void][FgShow]::ShowWindow($h, 5)
+[void][FgShow]::SetForegroundWindow($h)
+`, pid))
+}
+
+func restoreFgWindow(t *testing.T, win fgWin, title string) {
+	t.Helper()
+	setFgWindowTitle(t, win, title)
+	showFgWindow(t, win.pid)
+}
+
+func closeFgWindow(t *testing.T, win fgWin) {
+	t.Helper()
+	if err := os.WriteFile(win.quitFile, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		alive := mustPowershell(t, fmt.Sprintf(`if (Get-Process -Id %d -ErrorAction SilentlyContinue) { '1' } else { '0' }`, win.pid))
+		if strings.TrimSpace(alive) == "0" {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	_ = exec.Command("taskkill", "/PID", fmt.Sprintf("%d", win.pid), "/F").Run()
 }
 
 func minimizePID(t *testing.T, pid int) {
