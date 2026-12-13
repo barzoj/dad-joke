@@ -86,4 +86,41 @@ func TestReleaseArtifactsShape(t *testing.T) {
 	if m.URL == "" {
 		t.Fatal("manifest.url is empty")
 	}
+
+	// Winget multi-file manifests are generated from the same tag + SHA-256
+	// (no hand-maintained version drift; no secrets).
+	wingetDir := filepath.Join(dir, "winget")
+	for _, name := range []string{
+		"Barzoj.DadJoke.yaml",
+		"Barzoj.DadJoke.installer.yaml",
+		"Barzoj.DadJoke.locale.en-US.yaml",
+	} {
+		raw, err := os.ReadFile(filepath.Join(wingetDir, name))
+		if err != nil {
+			t.Fatalf("read winget %s: %v", name, err)
+		}
+		body := string(raw)
+		if !strings.Contains(body, "PackageIdentifier: Barzoj.DadJoke") {
+			t.Fatalf("%s missing PackageIdentifier", name)
+		}
+		if !strings.Contains(body, "PackageVersion: "+expectVersion) {
+			t.Fatalf("%s missing PackageVersion %s", name, expectVersion)
+		}
+		if strings.Contains(strings.ToLower(body), "dj_agt_") ||
+			strings.Contains(strings.ToLower(body), "dj_pat_") ||
+			strings.Contains(body, "ghp_") {
+			t.Fatalf("%s contains token-like string", name)
+		}
+	}
+	installerRaw, err := os.ReadFile(filepath.Join(wingetDir, "Barzoj.DadJoke.installer.yaml"))
+	if err != nil {
+		t.Fatalf("read installer yaml: %v", err)
+	}
+	installerBody := string(installerRaw)
+	if !strings.Contains(installerBody, "InstallerType: portable") {
+		t.Fatal("winget installer missing portable type")
+	}
+	if !strings.Contains(strings.ToUpper(installerBody), strings.ToUpper(wantHash)) {
+		t.Fatalf("winget installer sha256 missing %s", wantHash)
+	}
 }

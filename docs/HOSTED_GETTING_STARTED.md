@@ -108,14 +108,16 @@ Windows enrollment **must** use an agent token (`dj_agt_…`) from `manage_agent
 
 ## 5. Install the agent on the Windows PC
 
-Full download, checksum, flags, and uninstall steps: [Install the Windows agent](../README.md#install-the-windows-agent). Summary:
+Full download, checksum, winget, flags, and uninstall steps: [Install the Windows agent](../README.md#install-the-windows-agent). Summary:
 
-1. On the PC, open an **elevated** (Administrator) PowerShell.
-2. Download and verify `dad-joke-windows-amd64.exe` from the [latest GitHub Release](https://github.com/barzoj/dad-joke/releases/latest).
-3. Install with your **agent** token and the hosted service URL (same origin as the site, without `/mcp`):
+1. On the PC, obtain the agent binary — either `winget install --id Barzoj.DadJoke` (portable command only) or download and verify `dad-joke-windows-amd64.exe` from the [latest GitHub Release](https://github.com/barzoj/dad-joke/releases/latest).
+2. Open an **elevated** (Administrator) PowerShell. winget does **not** enroll; you still run `install` here.
+3. Enroll with your **agent** token and the hosted service URL (same origin as the site, without `/mcp`):
 
 ```powershell
-.\dad-joke-windows-amd64.exe install --token dj_agt_<64 hex> --backend-url https://dj.barzoj.co --heartbeat-interval 60 --sample-interval 60
+dad-joke install --token dj_agt_<64 hex> --backend-url https://dj.barzoj.co --heartbeat-interval 60 --sample-interval 60
+# Or, for a manual download in the current directory:
+# .\dad-joke-windows-amd64.exe install --token dj_agt_<64 hex> --backend-url https://dj.barzoj.co --heartbeat-interval 60 --sample-interval 60
 ```
 
 4. Confirm the Windows service:

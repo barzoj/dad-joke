@@ -3,6 +3,7 @@
 #   dad-joke-windows-amd64.exe
 #   dad-joke-windows-amd64.exe.sha256   (format: "<hex>  <filename>")
 #   manifest.json                         (version, filename, asset, sha256, url)
+#   winget/Barzoj.DadJoke*.yaml           (multi-file winget manifest for winget-pkgs)
 #
 # Usage:
 #   .\scripts\package-release.ps1 -Version 0.0.1 -DistDir dist [-Commit <sha>] [-Tag v0.0.1]
@@ -52,6 +53,17 @@ $manifest = [ordered]@{
 $manifestPath = Join-Path $DistDir "manifest.json"
 $manifest | ConvertTo-Json -Compress | Set-Content -Path $manifestPath -Encoding utf8
 
+$wingetDir = Join-Path $DistDir "winget"
+New-Item -ItemType Directory -Force -Path $wingetDir | Out-Null
+& go run ./cmd/winget-manifest `
+    -tag $Tag `
+    -sha256 $hash `
+    -out-dir $wingetDir
+if ($LASTEXITCODE -ne 0) {
+    exit $LASTEXITCODE
+}
+
 Write-Host "Packaged: $exePath"
 Write-Host "SHA256:   $shaPath ($hash)"
 Write-Host "Manifest: $manifestPath"
+Write-Host "Winget:   $wingetDir"
