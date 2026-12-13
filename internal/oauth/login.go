@@ -131,6 +131,7 @@ var loginTmpl = template.Must(template.New("oauth-login").Parse(`<!DOCTYPE html>
     <label for="password">Password</label>
     <input id="password" name="password" type="password" required autocomplete="current-password" minlength="8">
     <button type="submit">Allow access</button>
+    <button type="submit" name="decision" value="deny" formnovalidate style="margin-top:.6rem;background:transparent;color:var(--ink);border:1px solid var(--line);">Deny</button>
   </form>
   {{if .AllowPasswordReset}}<p class="forgot"><a href="{{.ForgotURL}}">Forgot password?</a></p>{{end}}
   {{if .AllowSignup}}<p class="signup"><a href="{{.SignupURL}}">No account? Sign up</a></p>{{end}}

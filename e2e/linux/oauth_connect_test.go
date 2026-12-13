@@ -83,8 +83,12 @@ func completeAuthCodeE2E(t *testing.T, base, clientID, redir, challenge, email, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(loc, redir) {
-		t.Fatalf("code Location must land on redirect_uri=%q got %q", redir, loc)
+	wantRedir, err := url.Parse(redir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lu.Scheme != wantRedir.Scheme || lu.Host != wantRedir.Host || lu.EscapedPath() != wantRedir.EscapedPath() {
+		t.Fatalf("code Location must land on redirect_uri=%q (scheme/host/path) got %q", redir, loc)
 	}
 	code = lu.Query().Get("code")
 	if code == "" {
@@ -95,6 +99,11 @@ func completeAuthCodeE2E(t *testing.T, base, clientID, redir, challenge, email, 
 	}
 	if state == "" && lu.Query().Get("state") != "" {
 		t.Fatalf("code redirect invented state: %s", loc)
+	}
+	// RFC 9207: every authorization response includes iss equal to the AS issuer.
+	issVals := lu.Query()["iss"]
+	if len(issVals) != 1 || issVals[0] != base {
+		t.Fatalf("code redirect iss=%v want exactly [%q] loc=%s", issVals, base, loc)
 	}
 	return code, loc
 }
@@ -193,6 +202,10 @@ func TestE2E_OAuth_Metadata(t *testing.T) {
 	methods, _ := meta["code_challenge_methods_supported"].([]any)
 	if len(methods) != 1 || methods[0] != "S256" {
 		t.Fatalf("code_challenge_methods_supported=%v", methods)
+	}
+	issFlag, ok := meta["authorization_response_iss_parameter_supported"].(bool)
+	if !ok || !issFlag {
+		t.Fatalf("authorization_response_iss_parameter_supported=%v want true", meta["authorization_response_iss_parameter_supported"])
 	}
 
 	for _, path := range []string{
@@ -342,7 +355,7 @@ func TestE2E_OAuth_AuthorizeNegatives(t *testing.T) {
 	// Redirect URI mismatch → JSON error (untrusted URI must not receive a redirect).
 	badRedir, err := c.Get(base + "/oauth/authorize?" + url.Values{
 		"response_type": {"code"}, "client_id": {clientID},
-		"redirect_uri": {"http://127.0.0.1:1/evil"},
+		"redirect_uri":   {"http://127.0.0.1:1/evil"},
 		"code_challenge": {challenge}, "code_challenge_method": {"S256"},
 		"resource": {resource},
 	}.Encode())
@@ -387,6 +400,9 @@ func TestE2E_OAuth_AuthorizeNegatives(t *testing.T) {
 	if pu.Query().Get("state") != "plain-state" {
 		t.Fatalf("plain PKCE dropped state: %s", plainLoc)
 	}
+	if pu.Query().Get("iss") != base {
+		t.Fatalf("plain PKCE missing iss=%q want %q loc=%s", pu.Query().Get("iss"), base, plainLoc)
+	}
 
 	// Missing PKCE challenge → error redirect.
 	missing, err := c.Get(base + "/oauth/authorize?" + url.Values{
@@ -410,6 +426,9 @@ func TestE2E_OAuth_AuthorizeNegatives(t *testing.T) {
 	}
 	if mu.Query().Get("state") != "miss-pkce" {
 		t.Fatalf("missing PKCE dropped state: %s", missLoc)
+	}
+	if mu.Query().Get("iss") != base {
+		t.Fatalf("missing PKCE iss=%q want %q loc=%s", mu.Query().Get("iss"), base, missLoc)
 	}
 
 	// Missing state: still lands on HTML login (state is client CSRF, not AS-required).
@@ -453,6 +472,9 @@ func TestE2E_OAuth_AuthorizeNegatives(t *testing.T) {
 	}
 	if bsu.Query().Get("state") != "" {
 		t.Fatalf("empty state must not appear on error Location: %s", bsLoc)
+	}
+	if bsu.Query().Get("iss") != base {
+		t.Fatalf("empty state+plain iss=%q want %q loc=%s", bsu.Query().Get("iss"), base, bsLoc)
 	}
 }
 
