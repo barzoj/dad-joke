@@ -42,7 +42,7 @@ func TestWingetManifest_ValidateInstallUninstall(t *testing.T) {
 	sum := sha256.Sum256(exeBytes)
 	wantHash := hex.EncodeToString(sum[:])
 
-	tag := "v" + expectVersion(t)
+	tag := "v" + expectVersion(t) // shared helper in heartbeat_test.go
 	if _, err := wingetmanifest.Generate(wingetmanifest.Input{Tag: "", SHA256: wantHash}); err == nil {
 		t.Fatal("expected generator to reject missing tag")
 	}
@@ -159,15 +159,6 @@ func TestWingetManifest_ValidateInstallUninstall(t *testing.T) {
 	if unErr != nil {
 		t.Fatalf("winget uninstall: %v\n%s", unErr, unOut)
 	}
-}
-
-func expectVersion(t *testing.T) string {
-	t.Helper()
-	v := os.Getenv("DAD_JOKE_EXPECT_VERSION")
-	if v == "" {
-		return "0.0.1-dev"
-	}
-	return v
 }
 
 func startLocalAssetServer(t *testing.T, name string, body []byte) (*http.Server, string) {

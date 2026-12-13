@@ -109,17 +109,17 @@ func Generate(in Input) (Files, error) {
 
 // WriteDir writes the three YAML files into dir (created if needed).
 func WriteDir(dir string, f Files) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	files := map[string]string{
-		PackageID + ".yaml":                 f.Version,
-		PackageID + ".installer.yaml":       f.Installer,
-		PackageID + ".locale.en-US.yaml":    f.DefaultLocale,
+		PackageID + ".yaml":              f.Version,
+		PackageID + ".installer.yaml":    f.Installer,
+		PackageID + ".locale.en-US.yaml": f.DefaultLocale,
 	}
 	for name, body := range files {
 		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			return err
 		}
 	}
