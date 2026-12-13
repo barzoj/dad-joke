@@ -389,14 +389,9 @@ func waitFgWinReady(t *testing.T, win fgWin) {
 
 func setFgWindowTitle(t *testing.T, win fgWin, title string) {
 	t.Helper()
-	tmp := win.titleFile + ".tmp"
-	if err := os.WriteFile(tmp, []byte(title), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// Windows Rename cannot replace an existing file. Remove first; the helper
-	// keeps lastTitle while the path is briefly missing.
-	_ = os.Remove(win.titleFile)
-	if err := os.Rename(tmp, win.titleFile); err != nil {
+	// Overwrite in place. Remove+Rename races the helper's ReadFile on Windows
+	// (delete fails while the path is open, then Rename cannot replace).
+	if err := os.WriteFile(win.titleFile, []byte(title), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -415,7 +410,7 @@ public class FgShow {
 $p = Get-Process -Id %d
 $h = $p.MainWindowHandle
 if ($h -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 400; $p.Refresh(); $h = $p.MainWindowHandle }
-[void][FgShow]::ShowWindow($h, 5)
+[void][FgShow]::ShowWindow($h, 9) # SW_RESTORE
 [void][FgShow]::SetForegroundWindow($h)
 `, pid))
 }
