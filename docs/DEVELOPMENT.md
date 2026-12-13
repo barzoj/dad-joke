@@ -14,6 +14,10 @@ make build-server
 make cover      # race + coverage floor (needs CGO; set DAD_JOKE_MONGODB_URI for DAL tests)
 ```
 
+## DAL integration tests
+
+`internal/server` and `internal/store/mongo` talk to Mongo when `DAD_JOKE_MONGODB_URI` is set; without it those tests skip. Each package waits until a ping succeeds (30s, then the package fails). It then uses one database for the process: indexes are created once, and each test deletes documents before it runs so unique keys and counts stay isolated. `createIndexes` and `dropDatabase` take a cross-process lock keyed by that URI, so `go test -p` does not build indexes for two packages on the same server at once. `TestIntegration_EnsureIndexesIdempotent` calls `EnsureIndexes` a second time on that shared database. The facts TTL test uses its own database so `collMod` does not change the shared TTL. Linux E2E (`e2e/linux`, `-tags=e2e`) still opens a database per test after the same ping, and holds the same lock around `EnsureIndexes`. `TestTC16_FailClosedMongoUnavailable` covers a refused connection. `TestTC16_FailClosedMongoHung` covers a listener that accepts TCP and never speaks; the server must exit inside its existing open budget and must not listen.
+
 ## Windows VERSIONINFO
 
 Windows agent builds (`scripts/build.ps1`, `make build-windows`, CI/release) embed a PE `VERSIONINFO` resource via pinned `go tool go-winres` so Explorer / Task Manager show `FileDescription` (`Dad Joke Parental Control Agent`), `ProductName` (`Dad Joke`), `CompanyName` / `LegalCopyright` (`Barzoj B.V.`), `OriginalFilename` (`dad-joke.exe`), and `FileVersion` / `ProductVersion` from the same build version as `-ldflags` (dev default `0.0.1-dev`; release tags strip a leading `v`). Generated `*.syso` files are gitignored and produced at build time; plain `go build` / `go test` without the generator still work (including non-Windows targets).

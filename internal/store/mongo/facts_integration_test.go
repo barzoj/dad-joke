@@ -63,7 +63,16 @@ func TestUsage_GuardedIncOutOfOrderAndStreams(t *testing.T) {
 
 func TestFacts_IndexTTLDefaultAndCollMod(t *testing.T) {
 	uri := mongoURI(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	// Own database: collMod must not change the shared package TTL.
+	// Hold the catalog lock for the whole test so createIndexes and
+	// dropDatabase do not overlap another package's index build.
+	release, err := acquireCatalogLock(uri)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(release)
+
+	ctx, cancel := context.WithTimeout(context.Background(), ensureIndexesBudget)
 	t.Cleanup(cancel)
 
 	dbName := "dadjoke_ttl_" + uuid.NewString()[:8]
@@ -72,7 +81,9 @@ func TestFacts_IndexTTLDefaultAndCollMod(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = st.db.Drop(context.Background())
+		dropCtx, dropCancel := context.WithTimeout(context.Background(), ensureIndexesBudget)
+		defer dropCancel()
+		_ = st.db.Drop(dropCtx)
 		_ = st.Close(context.Background())
 	})
 	if err := st.EnsureIndexes(ctx); err != nil {

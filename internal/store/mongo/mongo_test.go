@@ -56,29 +56,3 @@ func TestPingContext_AppliesDefaultWithoutDeadline(t *testing.T) {
 		t.Fatalf("default deadline remaining=%s, want ~10s", rem)
 	}
 }
-
-func TestIsTransientMongoOpenError(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		msg  string
-		want bool
-	}{
-		{"mongo: ping: server selection timeout", true},
-		{"connection refused", true},
-		{"authentication failed", false},
-		{"", false},
-	}
-	for _, tc := range cases {
-		err := error(nil)
-		if tc.msg != "" {
-			err = errString(tc.msg)
-		}
-		if got := isTransientMongoOpenError(err); got != tc.want {
-			t.Fatalf("%q: got %v want %v", tc.msg, got, tc.want)
-		}
-	}
-}
-
-type errString string
-
-func (e errString) Error() string { return string(e) }

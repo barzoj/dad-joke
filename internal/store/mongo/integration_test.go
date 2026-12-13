@@ -3,6 +3,7 @@ package mongo
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -15,6 +16,37 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
+func TestMain(m *testing.M) {
+	os.Exit(mongoIntegrationMain(m))
+}
+
+func mongoIntegrationMain(m *testing.M) int {
+	uri := strings.TrimSpace(os.Getenv("DAD_JOKE_MONGODB_URI"))
+	if uri == "" {
+		return m.Run()
+	}
+	if err := WaitReady(uri, 30*time.Second); err != nil {
+		fmt.Fprintf(os.Stderr, "store/mongo tests: %v\n", err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	db, err := OpenTestingDB(ctx, uri, "dadjoke_it_mongo")
+	cancel()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "store/mongo tests: %v\n", err)
+		return 1
+	}
+	testingDB = db
+	defer func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer ccancel()
+		_ = db.Close(cctx)
+	}()
+	return m.Run()
+}
+
+var testingDB *TestingDB
+
 func mongoURI(t *testing.T) string {
 	t.Helper()
 	uri := strings.TrimSpace(os.Getenv("DAD_JOKE_MONGODB_URI"))
@@ -26,84 +58,48 @@ func mongoURI(t *testing.T) string {
 
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
-	uri := mongoURI(t)
-	dbName := "dadjoke_test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	t.Cleanup(cancel)
-
-	st := openWithRetry(t, ctx, Config{URI: uri, Database: dbName})
-	t.Cleanup(func() {
-		dropCtx, dropCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer dropCancel()
-		_ = st.db.Drop(dropCtx)
-		_ = st.Close(context.Background())
-	})
-	if err := st.EnsureIndexes(ctx); err != nil {
-		t.Fatalf("EnsureIndexes: %v", err)
+	if strings.TrimSpace(os.Getenv("DAD_JOKE_MONGODB_URI")) == "" {
+		t.Skip("DAD_JOKE_MONGODB_URI not set")
+	}
+	if testingDB == nil {
+		t.Fatal("mongo testing db not open")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	st, err := testingDB.Checkout(ctx)
+	if err != nil {
+		t.Fatalf("checkout: %v", err)
 	}
 	return st
 }
 
-// openWithRetry retries Open on transient ping / server-selection errors while
-// Mongo is still becoming ready under parallel go test load.
-func openWithRetry(t *testing.T, ctx context.Context, cfg Config) *Store {
-	t.Helper()
-	const maxAttempts = 5
-	backoff := 250 * time.Millisecond
-	var lastErr error
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		st, err := Open(ctx, cfg)
-		if err == nil {
-			return st
-		}
-		lastErr = err
-		if !isTransientMongoOpenError(err) {
-			t.Fatalf("Open: %v", err)
-		}
-		if attempt == maxAttempts {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("Open: %v (last: %v)", ctx.Err(), lastErr)
-		case <-time.After(backoff):
-		}
-		if backoff < 4*time.Second {
-			backoff *= 2
-		}
-	}
-	t.Fatalf("Open after %d attempts: %v", maxAttempts, lastErr)
-	return nil
-}
-
-func isTransientMongoOpenError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	for _, needle := range []string{
-		"server selection",
-		"connection refused",
-		"i/o timeout",
-		"no reachable servers",
-		"context deadline exceeded",
-		"connection reset",
-		"broken pipe",
-		"temporarily unavailable",
-		"wait queue timeout",
-		"topology is closed",
-	} {
-		if strings.Contains(msg, needle) {
-			return true
-		}
-	}
-	return false
-}
-
 func TestIntegration_EnsureIndexesIdempotent(t *testing.T) {
 	st := openTestStore(t)
-	if err := st.EnsureIndexes(context.Background()); err != nil {
+	if err := WithCatalogLock(mongoURI(t), func(ctx context.Context) error {
+		return st.EnsureIndexes(ctx)
+	}); err != nil {
 		t.Fatalf("second EnsureIndexes: %v", err)
+	}
+}
+
+func TestIntegration_CheckoutStartsEmpty(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.Tenants().Create(context.Background(), &store.Tenant{Name: "left-behind"}); err != nil {
+		t.Fatal(err)
+	}
+	again := openTestStore(t)
+	_, err := again.Tenants().GetByName(context.Background(), "left-behind")
+	if !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("after checkout: %v", err)
+	}
+}
+
+func TestEnsureIndexes_CancelledContext(t *testing.T) {
+	st := openTestStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := st.EnsureIndexes(ctx); err == nil {
+		t.Fatal("EnsureIndexes with a cancelled context succeeded")
 	}
 }
 
