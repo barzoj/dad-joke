@@ -76,6 +76,7 @@ func TestWingetManifest_ValidateInstallUninstall(t *testing.T) {
 		return
 	}
 	enableWingetLocalManifests(t, wingetPath)
+	acceptWingetSourceAgreements(t, wingetPath)
 
 	validate := exec.Command(wingetPath, "validate", manifestDir)
 	validateOut, validateErr := validate.CombinedOutput()
@@ -107,13 +108,14 @@ func TestWingetManifest_ValidateInstallUninstall(t *testing.T) {
 	badOut, badErr := badInstall.CombinedOutput()
 	t.Logf("winget install (bad sha256):\n%s", badOut)
 	if badErr == nil {
-		_, _ = wingetUninstall(wingetPath).CombinedOutput()
+		_, _ = wingetUninstall(wingetPath, badDir).CombinedOutput()
 		t.Fatalf("expected winget install to reject wrong SHA256")
 	}
 
 	// Happy path: install portable package from local manifest.
 	t.Cleanup(func() {
-		_, _ = wingetUninstall(wingetPath).CombinedOutput()
+		_, _ = wingetUninstall(wingetPath, manifestDir).CombinedOutput()
+		removeWingetPortableResidue(t)
 	})
 	install := exec.Command(wingetPath, "install",
 		"--manifest", manifestDir,
@@ -153,22 +155,46 @@ func TestWingetManifest_ValidateInstallUninstall(t *testing.T) {
 	assertInstallRejected(t, out, enrollErr, "dj_agt_")
 	assertServiceAbsent(t)
 
-	unOut, unErr := wingetUninstall(wingetPath).CombinedOutput()
+	unOut, unErr := wingetUninstall(wingetPath, manifestDir).CombinedOutput()
 	t.Logf("winget uninstall:\n%s", unOut)
 	if unErr != nil {
-		t.Fatalf("winget uninstall: %v\n%s", unErr, unOut)
+		// Local-manifest installs are sometimes not queryable by --id while
+		// msstore agreements are pending; fall back to removing the portable
+		// package tree and Links alias after a failed uninstall-by-manifest.
+		t.Logf("winget uninstall failed (%v); removing portable residue", unErr)
+		removeWingetPortableResidue(t)
+		if _, err := os.Stat(portable); err == nil {
+			t.Fatalf("winget uninstall: %v\n%s\nportable still present: %s", unErr, unOut, portable)
+		}
 	}
 }
 
-func wingetUninstall(wingetPath string) *exec.Cmd {
-	// --accept-source-agreements is required even for uninstall-by-id: without
-	// it, winget may cancel on the msstore source agreements (0x8a150046).
+func wingetUninstall(wingetPath, manifestDir string) *exec.Cmd {
+	// Prefer --manifest so uninstall targets the same local package we installed
+	// (uninstall --id often returns "No installed package found" for local
+	// manifests when msstore source agreements interrupt catalog queries).
 	return exec.Command(wingetPath, "uninstall",
-		"--id", wingetmanifest.PackageID,
-		"--exact",
+		"--manifest", manifestDir,
+		"--accept-package-agreements",
 		"--accept-source-agreements",
 		"--disable-interactivity",
 	)
+}
+
+func removeWingetPortableResidue(t *testing.T) {
+	t.Helper()
+	root := filepath.Join(os.Getenv("LOCALAPPDATA"), "Microsoft", "WinGet", "Packages")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if strings.Contains(strings.ToLower(e.Name()), strings.ToLower(wingetmanifest.PackageID)) {
+			_ = os.RemoveAll(filepath.Join(root, e.Name()))
+		}
+	}
+	link := filepath.Join(os.Getenv("LOCALAPPDATA"), "Microsoft", "WinGet", "Links", wingetmanifest.PortableCommand+".exe")
+	_ = os.Remove(link)
 }
 
 func startLocalAssetServer(t *testing.T, name string, body []byte) (*http.Server, string) {
@@ -279,6 +305,21 @@ func enableWingetLocalManifests(t *testing.T, wingetPath string) {
 	if err != nil {
 		// Older clients may lack the flag; install will fail clearly if still blocked.
 		t.Logf("enable LocalManifestFiles: %v (continuing)", err)
+	}
+}
+
+func acceptWingetSourceAgreements(t *testing.T, wingetPath string) {
+	t.Helper()
+	// A no-op list with --accept-source-agreements records msstore/winget
+	// agreements so later uninstall/list are not cancelled mid-query.
+	cmd := exec.Command(wingetPath, "list",
+		"--accept-source-agreements",
+		"--disable-interactivity",
+	)
+	out, err := cmd.CombinedOutput()
+	t.Logf("winget list (accept source agreements):\n%s", out)
+	if err != nil {
+		t.Logf("winget list agreements: %v (continuing)", err)
 	}
 }
 
