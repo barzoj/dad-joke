@@ -257,7 +257,8 @@ net.exe user $user $pass /add 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw ('net user /add failed exit=' + $LASTEXITCODE) }
 $ErrorActionPreference = 'Continue'
 net.exe localgroup Administrators $user /delete 2>&1 | Out-Null
-$admins = net.exe localgroup Administrators | Out-String
+# Keep as a line array (no Out-String): -match with ^/$ filters each member line.
+$admins = net.exe localgroup Administrators
 if ($admins -match ('(?i)^\s*' + [regex]::Escape($user) + '\s*$')) {
   throw 'user unexpectedly in Administrators'
 }
