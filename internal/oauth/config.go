@@ -46,6 +46,9 @@ type Config struct {
 	// AllowSignup gates GET|POST /oauth/signup and the login-page signup link.
 	AllowSignup bool
 	Log         *log.Logger
+	// CIMD configures Client ID Metadata Document fetch/cache. Zero value is
+	// safe (https-only, no loopback). AllowLoopback is test-only.
+	CIMD CIMDConfig
 }
 
 // NormalizePublicBaseURL validates and canonicalizes a public origin URL.

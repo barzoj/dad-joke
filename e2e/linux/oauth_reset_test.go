@@ -90,6 +90,8 @@ func startLiveServerOAuthCfg(t *testing.T, st *mongostore.Store, rec *mailer.Rec
 		if override.CookieSecure != nil {
 			cfg.CookieSecure = override.CookieSecure
 		}
+		// CIMD zero value is fine; tests that need a local fixture set AllowLoopback.
+		cfg.CIMD = override.CIMD
 		// Callers may inject tighter limiters when explicitly testing limits
 		// (out of scope for #109); empty override keeps generous defaults.
 		if override.AuthFailureLimiter != nil {

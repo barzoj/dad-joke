@@ -46,7 +46,7 @@ func (s *Server) tokenAuthorizationCode(w http.ResponseWriter, r *http.Request) 
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "missing required parameters")
 		return
 	}
-	client, err := s.store.OAuthClients().GetByID(r.Context(), clientID)
+	client, err := s.resolveClient(r.Context(), clientID)
 	if err != nil {
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "unknown client")
 		return
@@ -143,7 +143,7 @@ func (s *Server) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "invalid refresh token")
 		return
 	}
-	if _, err := s.store.OAuthClients().GetByID(r.Context(), clientID); err != nil {
+	if _, err := s.resolveClient(r.Context(), clientID); err != nil {
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "unknown client")
 		return
 	}

@@ -1,0 +1,7 @@
+name: barzoj/dad-joke-codeql-extensions
+version: 0.0.0
+library: true
+extensionTargets:
+  codeql/go-all: "*"
+dataExtensions:
+  - models/*.model.yml
