@@ -299,6 +299,17 @@ shopt -s nullglob
 for f in docs/*.md; do
   scan_links_in_file "${f}"
 done
+# Stable public pages at repo root (directory forms / marketplace URLs).
+# Required when README links PRIVACY.md (real repo); skipped in docs-check fixtures.
+if [[ -f README.md ]] && grep -qF 'PRIVACY.md' README.md; then
+  for f in PRIVACY.md SAFETY.md FAQ.md PRICING.md; do
+    if [[ -f "${f}" ]]; then
+      scan_links_in_file "${f}"
+    else
+      fail "stable public page missing: ${f}"
+    fi
+  done
+fi
 shopt -u nullglob
 
 if [[ "${FAIL}" -ne 0 ]]; then

@@ -278,61 +278,18 @@ func TestMCP_ToolTitlesAndAnnotations(t *testing.T) {
 	t.Parallel()
 	boolPtr := func(v bool) *bool { return &v }
 
-	// Expected titles + annotations for every MCP tool. A new tool without a
-	// row here fails; a row whose wire values differ from tools/list fails.
-	type wantMeta struct {
-		Title           string
-		ReadOnlyHint    bool
-		DestructiveHint bool
-		IdempotentHint  bool
-		OpenWorldHint   bool
+	// ToolSpecs is the single source of truth; tools/list must match exactly.
+	wantByName := map[string]djmcp.ToolSpec{}
+	for _, spec := range djmcp.ToolSpecs() {
+		wantByName[spec.Name] = spec
 	}
-	wantByName := map[string]wantMeta{
-		"list_machines": {
-			Title: "List machines", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
-		},
-		"get_machine": {
-			Title: "Get machine", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
-		},
-		"assign_policy": {
-			Title: "Assign policy", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false,
-		},
-		"run_script": {
-			Title: "Run script", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: true,
-		},
-		"get_job": {
-			Title: "Get or cancel job", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false,
-		},
-		"list_events": {
-			Title: "List events", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
-		},
-		"list_facts": {
-			Title: "List facts", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
-		},
-		"get_usage": {
-			Title: "Get usage", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
-		},
-		"manage_agent_tokens": {
-			Title: "Manage agent tokens", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false,
-		},
-		"search_policy_catalog": {
-			Title: "Search policy catalog", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
-		},
-		"manage_profile": {
-			Title: "List or get profiles", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
-		},
-		"get_policy_status": {
-			Title: "Get policy status", ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false,
-		},
-	}
-
 	wantNames := djmcp.ToolNames()
 	if len(wantByName) != len(wantNames) {
-		t.Fatalf("want table has %d tools, ToolNames has %d", len(wantByName), len(wantNames))
+		t.Fatalf("ToolSpecs has %d tools, ToolNames has %d", len(wantByName), len(wantNames))
 	}
 	for _, name := range wantNames {
 		if _, ok := wantByName[name]; !ok {
-			t.Fatalf("ToolNames entry %q missing from annotation table", name)
+			t.Fatalf("ToolNames entry %q missing from ToolSpecs", name)
 		}
 	}
 
