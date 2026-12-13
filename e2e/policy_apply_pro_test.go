@@ -3,6 +3,7 @@
 package e2e_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,19 +169,43 @@ func TestPolicyApplyPro_TempAutoLogonScrubVerified(t *testing.T) {
 	win11ProInteractive(t)
 	user, pass := createStandardUser(t, "djalo_")
 	enableTempAutoLogon(t, user, pass)
-	out := mustPowershell(t, `
-$ErrorActionPreference='Stop'
-$p = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
-if ([string]$p.AutoAdminLogon -ne '1') { throw 'AutoAdminLogon not set' }
-$props = @(Get-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' | Select-Object -ExpandProperty Property)
-if ($props -notcontains 'DefaultPassword') { throw 'DefaultPassword missing after enable' }
-Write-Output 'armed'
-`)
-	if strings.TrimSpace(out) != "armed" {
-		t.Fatalf("enable check: %q", out)
-	}
+	assertTempAutoLogonArmed(t, user)
 	scrubAutoLogon(t)
 	assertAutoLogonScrubbed(t)
+}
+
+// TestPolicyApplyPro_AutoLogonFailureOmitsPassword forces a Winlogon write
+// failure and asserts the plaintext password never appears in the error text
+// (the path mustPowershell used to dump into the test log).
+func TestPolicyApplyPro_AutoLogonFailureOmitsPassword(t *testing.T) {
+	win11ProInteractive(t)
+	pass := "Dj!NeverLogMe99aA1"
+	err := setTempAutoLogon(`SOFTWARE\DadJokeE2E\NoSuchKey\Winlogon`, "djuser", pass)
+	if err == nil {
+		t.Fatal("expected OpenKey failure for missing Winlogon path")
+	}
+	if strings.Contains(err.Error(), pass) {
+		t.Fatalf("password leaked in setTempAutoLogon error: %v", err)
+	}
+	msg := fmt.Sprintf("enable TempAutoLogon for %s: %v", "djuser", err)
+	if strings.Contains(msg, pass) {
+		t.Fatalf("password would be logged by enableTempAutoLogon Fatalf: %s", msg)
+	}
+}
+
+// TestPolicyApplyPro_CreateUserFailureOmitsPassword forces net user /add to
+// fail and asserts the password (env-only) is absent from the captured output.
+func TestPolicyApplyPro_CreateUserFailureOmitsPassword(t *testing.T) {
+	win11ProInteractive(t)
+	pass := "Dj!NeverLogMe88aA1"
+	out, err := addLocalStandardUser("bad*user!", pass)
+	if err == nil {
+		t.Fatal("expected create user to fail for invalid username")
+	}
+	blob := err.Error() + "\n" + out
+	if strings.Contains(blob, pass) {
+		t.Fatalf("password leaked in create-user failure output: %q", blob)
+	}
 }
 
 func TestPolicyApplyPro_RemoveOursKeepsForeign(t *testing.T) {

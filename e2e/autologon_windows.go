@@ -4,75 +4,131 @@ package e2e_test
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 // Temporary Winlogon AutoLogon helpers for Pro-gated E2E only.
 // Never compiled into dad-joke.exe (e2e && windows build tag; package e2e_test).
 // The product must never set AutoAdminLogon / DefaultPassword / ForceAutoLogon.
 
-const winlogonKey = `HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon`
+const winlogonRegPath = `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon`
 
 // enableTempAutoLogon sets Winlogon AutoAdminLogon for a throwaway local user
 // so the next console session end triggers an interactive logon. Registers
 // t.Cleanup that always scrubs credentials and verifies they are gone (even
 // when the HKU wait times out or the test panics).
 //
+// Password is written via the Go registry API only — never embedded in a
+// PowerShell script that mustPowershell would dump on failure.
+//
 // Control flow: go test must run in a non-console session (e.g. OpenSSH).
 // logoffConsoleSession logs off only the console session; the SSH session
 // that owns the test process keeps running.
 func enableTempAutoLogon(t *testing.T, user, pass string) {
 	t.Helper()
-	mustPowershell(t, fmt.Sprintf(`
-$ErrorActionPreference='Stop'
-$path = %s
-Set-ItemProperty -LiteralPath $path -Name 'AutoAdminLogon' -Value '1' -Type String
-Set-ItemProperty -LiteralPath $path -Name 'DefaultUserName' -Value %s -Type String
-Set-ItemProperty -LiteralPath $path -Name 'DefaultDomainName' -Value $env:COMPUTERNAME -Type String
-Set-ItemProperty -LiteralPath $path -Name 'DefaultPassword' -Value %s -Type String
-# Re-logon after interactive logoff (not only at boot).
-Set-ItemProperty -LiteralPath $path -Name 'ForceAutoLogon' -Value '1' -Type String
-`, quotePS(winlogonKey), quotePS(user), quotePS(pass)))
+	if err := setTempAutoLogon(winlogonRegPath, user, pass); err != nil {
+		// Never include pass in the failure message.
+		t.Fatalf("enable TempAutoLogon for %s: %v", user, err)
+	}
 	t.Cleanup(func() {
 		scrubAutoLogon(t)
 		assertAutoLogonScrubbed(t)
 	})
 }
 
+// setTempAutoLogon writes Winlogon AutoLogon values under relPath
+// (relative to HKLM). Errors must not include pass.
+func setTempAutoLogon(relPath, user, pass string) error {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, relPath, registry.SET_VALUE)
+	if err != nil {
+		return fmt.Errorf("open Winlogon key: %w", err)
+	}
+	defer k.Close()
+	host, err := os.Hostname()
+	if err != nil {
+		return fmt.Errorf("hostname: %w", err)
+	}
+	if err := k.SetStringValue("AutoAdminLogon", "1"); err != nil {
+		return fmt.Errorf("set AutoAdminLogon: %w", err)
+	}
+	if err := k.SetStringValue("DefaultUserName", user); err != nil {
+		return fmt.Errorf("set DefaultUserName: %w", err)
+	}
+	if err := k.SetStringValue("DefaultDomainName", host); err != nil {
+		return fmt.Errorf("set DefaultDomainName: %w", err)
+	}
+	if err := k.SetStringValue("DefaultPassword", pass); err != nil {
+		return fmt.Errorf("set DefaultPassword: %w", err)
+	}
+	// Re-logon after interactive logoff (not only at boot).
+	if err := k.SetStringValue("ForceAutoLogon", "1"); err != nil {
+		return fmt.Errorf("set ForceAutoLogon: %w", err)
+	}
+	return nil
+}
+
 func scrubAutoLogon(t *testing.T) {
 	t.Helper()
-	_, _ = powershell(t, fmt.Sprintf(`
-$ErrorActionPreference='SilentlyContinue'
-$path = %s
-Set-ItemProperty -LiteralPath $path -Name 'AutoAdminLogon' -Value '0' -Type String
-Remove-ItemProperty -LiteralPath $path -Name 'DefaultPassword' -Force
-Remove-ItemProperty -LiteralPath $path -Name 'ForceAutoLogon' -Force
-# Leave DefaultUserName/DefaultDomainName empty so a leftover name cannot imply creds.
-Set-ItemProperty -LiteralPath $path -Name 'DefaultUserName' -Value '' -Type String
-Set-ItemProperty -LiteralPath $path -Name 'DefaultDomainName' -Value '' -Type String
-`, quotePS(winlogonKey)))
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, winlogonRegPath, registry.SET_VALUE)
+	if err != nil {
+		t.Logf("scrub AutoLogon: open Winlogon: %v", err)
+		return
+	}
+	defer k.Close()
+	_ = k.SetStringValue("AutoAdminLogon", "0")
+	_ = k.DeleteValue("DefaultPassword")
+	_ = k.DeleteValue("ForceAutoLogon")
+	_ = k.SetStringValue("DefaultUserName", "")
+	_ = k.SetStringValue("DefaultDomainName", "")
 }
 
 func assertAutoLogonScrubbed(t *testing.T) {
 	t.Helper()
-	out, err := powershell(t, fmt.Sprintf(`
-$ErrorActionPreference='Stop'
-$path = %s
-$p = Get-ItemProperty -LiteralPath $path
-$aa = [string]$p.AutoAdminLogon
-$props = @(Get-Item -LiteralPath $path | Select-Object -ExpandProperty Property)
-$hasPass = $props -contains 'DefaultPassword'
-$force = ''
-if ($props -contains 'ForceAutoLogon') { $force = [string]$p.ForceAutoLogon }
-if ($aa -eq '1') { throw ("AutoAdminLogon still 1") }
-if ($hasPass) { throw ("DefaultPassword still present") }
-if ($force -eq '1') { throw ("ForceAutoLogon still 1") }
-Write-Output ('ok|' + $aa + '|pass=' + $hasPass + '|force=' + $force)
-`, quotePS(winlogonKey)))
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, winlogonRegPath, registry.QUERY_VALUE)
 	if err != nil {
-		t.Fatalf("AutoLogon scrub verify failed: %v\n%s", err, out)
+		t.Fatalf("AutoLogon scrub verify: open Winlogon: %v", err)
+	}
+	defer k.Close()
+	aa, _, err := k.GetStringValue("AutoAdminLogon")
+	if err != nil && err != registry.ErrNotExist {
+		t.Fatalf("AutoLogon scrub verify: read AutoAdminLogon: %v", err)
+	}
+	if aa == "1" {
+		t.Fatal("AutoAdminLogon still 1")
+	}
+	if _, _, err := k.GetStringValue("DefaultPassword"); err == nil {
+		t.Fatal("DefaultPassword still present")
+	} else if err != registry.ErrNotExist {
+		t.Fatalf("AutoLogon scrub verify: read DefaultPassword: %v", err)
+	}
+	force, _, ferr := k.GetStringValue("ForceAutoLogon")
+	if ferr == nil && force == "1" {
+		t.Fatal("ForceAutoLogon still 1")
+	}
+}
+
+func assertTempAutoLogonArmed(t *testing.T, user string) {
+	t.Helper()
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, winlogonRegPath, registry.QUERY_VALUE)
+	if err != nil {
+		t.Fatalf("AutoLogon armed check: open Winlogon: %v", err)
+	}
+	defer k.Close()
+	aa, _, err := k.GetStringValue("AutoAdminLogon")
+	if err != nil || aa != "1" {
+		t.Fatalf("AutoAdminLogon not set (val=%q err=%v)", aa, err)
+	}
+	gotUser, _, err := k.GetStringValue("DefaultUserName")
+	if err != nil || !strings.EqualFold(gotUser, user) {
+		t.Fatalf("DefaultUserName=%q want %s err=%v", gotUser, user, err)
+	}
+	if _, _, err := k.GetStringValue("DefaultPassword"); err != nil {
+		t.Fatalf("DefaultPassword missing after enable: %v", err)
 	}
 }
 

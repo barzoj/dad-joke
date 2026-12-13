@@ -231,24 +231,42 @@ func createStandardUser(t *testing.T, namePrefix string) (user, pass string) {
 	user = namePrefix + randomSuffix(4)
 	// Dj! + 8 hex + aA1 = 14 chars — avoids net user Y/N prompt on long passwords.
 	pass = "Dj!" + randomSuffix(8) + "aA1"
-	createOut, err := powershell(t, fmt.Sprintf(`
-$ErrorActionPreference = 'Stop'
-net user %s %s /add | Out-Null
-$ErrorActionPreference = 'Continue'
-net localgroup Administrators %s /delete 2>&1 | Out-Null
-$admins = net localgroup Administrators
-if ($admins -match ('(?i)^\s*' + [regex]::Escape('%s') + '\s*$')) {
-  throw 'user unexpectedly in Administrators'
-}
-Write-Output 'ok'
-`, user, pass, user, user))
+	out, err := addLocalStandardUser(user, pass)
 	if err != nil {
-		t.Fatalf("create user: %v\n%s", err, createOut)
+		// out/err must never include pass (password is env-only, not in the script).
+		t.Fatalf("create user %s: %v\n%s", user, err, out)
 	}
 	t.Cleanup(func() {
 		_, _ = powershell(t, fmt.Sprintf(`$ErrorActionPreference='SilentlyContinue'; net user %s /delete`, user))
 	})
 	return user, pass
+}
+
+// addLocalStandardUser creates a local Standard User. The password is passed
+// only via process env (never interpolated into the PowerShell -Command
+// string), so failure paths that print the script cannot leak it.
+func addLocalStandardUser(user, pass string) (out string, err error) {
+	const script = `
+$ErrorActionPreference = 'Stop'
+$user = $env:DAD_JOKE_E2E_TEMP_USER
+$pass = $env:DAD_JOKE_E2E_TEMP_PASS
+if (-not $user -or -not $pass) { throw 'missing DAD_JOKE_E2E_TEMP_USER/PASS' }
+net user $user $pass /add | Out-Null
+$ErrorActionPreference = 'Continue'
+net localgroup Administrators $user /delete 2>&1 | Out-Null
+$admins = net localgroup Administrators
+if ($admins -match ('(?i)^\s*' + [regex]::Escape($user) + '\s*$')) {
+  throw 'user unexpectedly in Administrators'
+}
+Write-Output 'ok'
+`
+	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd.Env = append(os.Environ(),
+		"DAD_JOKE_E2E_TEMP_USER="+user,
+		"DAD_JOKE_E2E_TEMP_PASS="+pass,
+	)
+	raw, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(raw)), err
 }
 
 // TestTC02_StandardUserCannotTamper covers Issue #2 TC-02.
