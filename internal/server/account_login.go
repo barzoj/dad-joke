@@ -63,7 +63,7 @@ var accountLoginTmpl = template.Must(template.New("account-login").Parse(`<!DOCT
 func (c *ControlAPI) handleAccountLoginGet(w http.ResponseWriter, r *http.Request) {
 	next := safeAccountNext(r.URL.Query().Get("next"))
 	if ses, user, err := c.loadAccountSession(r); err == nil && ses != nil && user != nil {
-		http.Redirect(w, r, accountTokensPath, http.StatusFound)
+		http.Redirect(w, r, AccountTokensPath, http.StatusFound)
 		return
 	}
 	csrf, err := newAccountCSRF()
@@ -160,7 +160,7 @@ func (c *ControlAPI) handleAccountLoginPost(w http.ResponseWriter, r *http.Reque
 	http.SetCookie(w, c.clearAccountCSRFCookie())
 	// Destination is the allowlisted constant only (safeAccountNext never returns
 	// attacker-controlled paths); keeps gosec G710 closed.
-	http.Redirect(w, r, accountTokensPath, http.StatusFound)
+	http.Redirect(w, r, AccountTokensPath, http.StatusFound)
 }
 
 func (c *ControlAPI) renderAccountLogin(w http.ResponseWriter, status int, v accountLoginView) {

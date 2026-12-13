@@ -186,7 +186,7 @@ func (c *ControlAPI) handleAccountTokensRevoke(w http.ResponseWriter, r *http.Re
 	id, err := uuid.Parse(idStr)
 	if err != nil {
 		// Unknown / malformed id: safe no-op redirect (no existence leak).
-		http.Redirect(w, r, accountTokensPath, http.StatusSeeOther)
+		http.Redirect(w, r, AccountTokensPath, http.StatusSeeOther)
 		return
 	}
 	resp, err := c.DeleteApiKey(r.Context(), controlapi.DeleteApiKeyRequestObject{Id: id})
@@ -197,7 +197,7 @@ func (c *ControlAPI) handleAccountTokensRevoke(w http.ResponseWriter, r *http.Re
 	switch resp.(type) {
 	case controlapi.DeleteApiKey204Response, controlapi.DeleteApiKey404JSONResponse:
 		// Success and not-found / cross-tenant look the same to the parent.
-		http.Redirect(w, r, accountTokensPath, http.StatusSeeOther)
+		http.Redirect(w, r, AccountTokensPath, http.StatusSeeOther)
 	case controlapi.DeleteApiKey401JSONResponse:
 		http.Redirect(w, r, accountLoginRedirectURL(), http.StatusFound)
 	default:

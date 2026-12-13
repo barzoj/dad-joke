@@ -17,9 +17,12 @@ import (
 )
 
 const (
-	accountLoginPath  = "/account/login"
-	accountTokensPath = "/account/tokens"
-	accountRevokePath = "/account/tokens/revoke"
+	// AccountLoginPath is the parent HTML login route.
+	AccountLoginPath = "/account/login"
+	// AccountTokensPath is the parent PAT page and the only allowlisted post-login next.
+	AccountTokensPath = "/account/tokens"
+	// AccountRevokePath revokes one PAT from the account HTML page.
+	AccountRevokePath = "/account/tokens/revoke"
 
 	accountCSRFCookie = "dj_account_csrf"
 	accountCSRFTTL    = 30 * time.Minute
@@ -33,11 +36,11 @@ func (c *ControlAPI) MountAccountPages(mux *http.ServeMux) {
 	if c == nil || mux == nil {
 		return
 	}
-	mux.HandleFunc("GET "+accountLoginPath, c.handleAccountLoginGet)
-	mux.HandleFunc("POST "+accountLoginPath, c.handleAccountLoginPost)
-	mux.HandleFunc("GET "+accountTokensPath, c.handleAccountTokensGet)
-	mux.HandleFunc("POST "+accountTokensPath, c.handleAccountTokensCreate)
-	mux.HandleFunc("POST "+accountRevokePath, c.handleAccountTokensRevoke)
+	mux.HandleFunc("GET "+AccountLoginPath, c.handleAccountLoginGet)
+	mux.HandleFunc("POST "+AccountLoginPath, c.handleAccountLoginPost)
+	mux.HandleFunc("GET "+AccountTokensPath, c.handleAccountTokensGet)
+	mux.HandleFunc("POST "+AccountTokensPath, c.handleAccountTokensCreate)
+	mux.HandleFunc("POST "+AccountRevokePath, c.handleAccountTokensRevoke)
 }
 
 func validateApiKeyName(name string) (string, string) {
@@ -52,18 +55,18 @@ func validateApiKeyName(name string) (string, string) {
 }
 
 // safeAccountNext returns the only allowed post-login destination. User-supplied
-// next values are compared for an exact match to /account/tokens; anything else
+// next values are compared for an exact match to AccountTokensPath; anything else
 // (including path traversal) falls back to that constant so redirects stay
 // closed and gosec G710 is not taint-fed.
 func safeAccountNext(raw string) string {
-	if strings.TrimSpace(raw) == accountTokensPath {
-		return accountTokensPath
+	if strings.TrimSpace(raw) == AccountTokensPath {
+		return AccountTokensPath
 	}
-	return accountTokensPath
+	return AccountTokensPath
 }
 
 func accountLoginRedirectURL() string {
-	return accountLoginPath + "?next=" + url.QueryEscape(accountTokensPath)
+	return AccountLoginPath + "?next=" + url.QueryEscape(AccountTokensPath)
 }
 
 func (c *ControlAPI) requireAccountSession(w http.ResponseWriter, r *http.Request) (*store.Session, *store.User, bool) {
