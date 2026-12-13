@@ -251,10 +251,13 @@ $ErrorActionPreference = 'Stop'
 $user = $env:DAD_JOKE_E2E_TEMP_USER
 $pass = $env:DAD_JOKE_E2E_TEMP_PASS
 if (-not $user -or -not $pass) { throw 'missing DAD_JOKE_E2E_TEMP_USER/PASS' }
-net user $user $pass /add | Out-Null
+# Native net.exe does not become a terminating error under Stop; check LASTEXITCODE.
+# Do not embed $pass (or net argv) in the throw text.
+net.exe user $user $pass /add 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0) { throw ('net user /add failed exit=' + $LASTEXITCODE) }
 $ErrorActionPreference = 'Continue'
-net localgroup Administrators $user /delete 2>&1 | Out-Null
-$admins = net localgroup Administrators
+net.exe localgroup Administrators $user /delete 2>&1 | Out-Null
+$admins = net.exe localgroup Administrators | Out-String
 if ($admins -match ('(?i)^\s*' + [regex]::Escape($user) + '\s*$')) {
   throw 'user unexpectedly in Administrators'
 }

@@ -49,9 +49,11 @@ func setTempAutoLogon(relPath, user, pass string) error {
 		return fmt.Errorf("open Winlogon key: %w", err)
 	}
 	defer k.Close()
-	host, err := os.Hostname()
-	if err != nil {
-		return fmt.Errorf("hostname: %w", err)
+	// Local AutoLogon expects the NetBIOS COMPUTERNAME, not the DNS hostname
+	// from os.Hostname() (they differ when the DNS name is longer than 15 chars).
+	host := strings.TrimSpace(os.Getenv("COMPUTERNAME"))
+	if host == "" {
+		return fmt.Errorf("COMPUTERNAME env is empty")
 	}
 	if err := k.SetStringValue("AutoAdminLogon", "1"); err != nil {
 		return fmt.Errorf("set AutoAdminLogon: %w", err)
