@@ -113,11 +113,15 @@ func TestWingetManifest_ValidateInstallUninstall(t *testing.T) {
 	}
 
 	// Happy path: install portable package from local manifest.
-	var portable string
+	var (
+		installed bool
+		portable  string
+	)
 	t.Cleanup(func() {
-		if portable != "" {
-			_ = mustWingetUninstall(t, wingetPath, manifestDir, portable)
+		if !installed {
+			return
 		}
+		_ = mustWingetUninstall(t, wingetPath, manifestDir, portable)
 	})
 	install := exec.Command(wingetPath, "install",
 		"--manifest", manifestDir,
@@ -130,6 +134,7 @@ func TestWingetManifest_ValidateInstallUninstall(t *testing.T) {
 	if installErr != nil {
 		t.Fatalf("winget install --manifest: %v\n%s", installErr, installOut)
 	}
+	installed = true
 
 	portable = findWingetPortableExe(t, exeName)
 	verOut, err := exec.Command(portable, "version").CombinedOutput()
@@ -183,10 +188,15 @@ func mustWingetUninstall(t *testing.T, wingetPath, manifestDir, portable string)
 			continue
 		}
 		if portable != "" {
-			if _, statErr := os.Stat(portable); statErr == nil {
+			if pathStillPresent(portable) {
 				lastErr = fmt.Errorf("portable still present after %v: %s", args, portable)
 				continue
 			}
+		}
+		// Also require the portable command alias is gone from PATH when we can tell.
+		if _, lookErr := exec.LookPath(wingetmanifest.PortableCommand); lookErr == nil {
+			lastErr = fmt.Errorf("portable command %q still on PATH after %v", wingetmanifest.PortableCommand, args)
+			continue
 		}
 		return nil
 	}
@@ -194,6 +204,16 @@ func mustWingetUninstall(t *testing.T, wingetPath, manifestDir, portable string)
 		lastErr = fmt.Errorf("uninstall claimed success but portable remained")
 	}
 	return fmt.Errorf("winget uninstall failed: %v\n%s", lastErr, lastOut)
+}
+
+// pathStillPresent is true when path exists as a file or a dangling symlink
+// (Lstat succeeds). Only os.IsNotExist means removal succeeded.
+func pathStillPresent(path string) bool {
+	_, err := os.Lstat(path)
+	if err == nil {
+		return true
+	}
+	return !os.IsNotExist(err)
 }
 
 func startLocalAssetServer(t *testing.T, name string, body []byte) (*http.Server, string) {
@@ -215,11 +235,7 @@ func startLocalAssetServer(t *testing.T, name string, body []byte) (*http.Server
 
 func findWingetPortableExe(t *testing.T, exeName string) string {
 	t.Helper()
-	if p, err := exec.LookPath(wingetmanifest.PortableCommand); err == nil {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p
-		}
-	}
+	// Prefer the real package payload under WinGet\Packages (not Links aliases).
 	root := filepath.Join(os.Getenv("LOCALAPPDATA"), "Microsoft", "WinGet", "Packages")
 	var found string
 	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
@@ -239,10 +255,16 @@ func findWingetPortableExe(t *testing.T, exeName string) string {
 		}
 		return nil
 	})
-	if found == "" {
-		t.Fatalf("portable exe not found under %s after winget install", root)
+	if found != "" {
+		return found
 	}
-	return found
+	if p, err := exec.LookPath(wingetmanifest.PortableCommand); err == nil {
+		if st, err := os.Lstat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	t.Fatalf("portable exe not found under %s after winget install", root)
+	return ""
 }
 
 // Pinned microsoft/winget-cli DesktopAppInstaller msixbundle (v1.10.340).
