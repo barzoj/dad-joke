@@ -283,18 +283,26 @@ func ProseMentionsRetentionDefault(privacyBody string, days int) bool {
 
 // IndexBlockHasExpireAfterSeconds reports whether the named coll: constant's
 // EnsureIndexes block in indexes.go source sets ExpireAfterSeconds.
+// Line endings are normalized so Windows checkouts (CRLF) match Linux.
 func IndexBlockHasExpireAfterSeconds(indexesGoSrc, collConst string) (bool, error) {
+	src := strings.ReplaceAll(indexesGoSrc, "\r\n", "\n")
+	src = strings.ReplaceAll(src, "\r", "\n")
 	needle := "coll: " + collConst
-	i := strings.Index(indexesGoSrc, needle)
+	i := strings.Index(src, needle)
 	if i < 0 {
 		return false, fmt.Errorf("indexes.go missing %q", needle)
 	}
-	rest := indexesGoSrc[i:]
-	// End at the next top-level collection entry or end of EnsureIndexes slice.
-	next := strings.Index(rest[len(needle):], "\n\t\t{\n\t\t\tcoll:")
+	rest := src[i+len(needle):]
+	// End at the next collection entry ("coll: Foo"), not a brittle indent match.
+	next := strings.Index(rest, "\n\t\t\tcoll:")
+	if next < 0 {
+		// Fallback: any later "coll: " on its own assignment line.
+		next = strings.Index(rest, "\ncoll: ")
+	}
 	block := rest
 	if next >= 0 {
-		block = rest[:len(needle)+next]
+		block = rest[:next]
 	}
-	return strings.Contains(block, "SetExpireAfterSeconds") || strings.Contains(block, "ExpireAfterSeconds"), nil
+	return strings.Contains(block, "SetExpireAfterSeconds") ||
+		strings.Contains(block, "ExpireAfterSeconds:"), nil
 }

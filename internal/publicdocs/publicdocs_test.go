@@ -425,3 +425,43 @@ func TestIndexBlockHasExpireAfterSeconds_NegativeJobs(t *testing.T) {
 		t.Fatal("collUsageDaily fixture should not report TTL")
 	}
 }
+
+func TestIndexBlockHasExpireAfterSeconds_CRLFDoesNotBleedIntoNextColl(t *testing.T) {
+	t.Parallel()
+	// Mirrors indexes.go shape with Windows CRLF: jobs has expires_at key but
+	// no TTL; events has SetExpireAfterSeconds. Block parsing must not bleed.
+	src := strings.ReplaceAll(`
+		{
+			coll: collJobs,
+			models: []mongo.IndexModel{
+				{
+					Keys: bson.D{{Key: "expires_at", Value: 1}},
+					Options: options.Index().SetName("idx_jobs_pending"),
+				},
+			},
+		},
+		{
+			coll: collEvents,
+			models: []mongo.IndexModel{
+				{
+					Keys: bson.D{{Key: "ts", Value: 1}},
+					Options: options.Index().SetExpireAfterSeconds(30).SetName("ttl_events_ts"),
+				},
+			},
+		},
+`, "\n", "\r\n")
+	hasJobs, err := publicdocs.IndexBlockHasExpireAfterSeconds(src, "collJobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasJobs {
+		t.Fatal("collJobs must not inherit collEvents ExpireAfterSeconds under CRLF")
+	}
+	hasEvents, err := publicdocs.IndexBlockHasExpireAfterSeconds(src, "collEvents")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasEvents {
+		t.Fatal("collEvents should still report ExpireAfterSeconds under CRLF")
+	}
+}
