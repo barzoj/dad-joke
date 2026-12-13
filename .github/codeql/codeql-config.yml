@@ -1,0 +1,5 @@
+name: dad-joke
+queries:
+  - uses: security-extended
+packs:
+  - ./.github/codeql

@@ -1,0 +1,15 @@
+# Models-as-Data: teach go/request-forgery that CIMD URL validation is an SSRF
+# barrier. Inline // codeql[...] comments are not honored by GitHub code scanning.
+extensions:
+  - addsTo:
+      pack: codeql/go-all
+      extensible: barrierGuardModel
+    data:
+      # if isValidRedirectURL(x) { ... } / if !isValidRedirectURL(x) { return }
+      - ["github.com/barzoj/dad-joke/internal/oauth", "", false, "isValidRedirectURL", "", "", "Argument[0]", "true", "request-forgery", "manual"]
+  - addsTo:
+      pack: codeql/go-all
+      extensible: barrierModel
+    data:
+      # Return value of validatedCIMDFetchURL is safe for outbound HTTP.
+      - ["github.com/barzoj/dad-joke/internal/oauth", "", false, "validatedCIMDFetchURL", "", "", "ReturnValue", "request-forgery", "manual"]

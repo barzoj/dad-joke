@@ -38,10 +38,16 @@ func TestValidateClientIDURL(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%q: unexpected err %v", tc.in, err)
 			}
+			if !isValidRedirectURL(tc.in) {
+				t.Fatalf("%q: isValidRedirectURL false", tc.in)
+			}
 			continue
 		}
 		if err == nil || !strings.Contains(strings.ToLower(err.Error()), tc.wantErr) {
 			t.Fatalf("%q: err=%v want substring %q", tc.in, err, tc.wantErr)
+		}
+		if isValidRedirectURL(tc.in) {
+			t.Fatalf("%q: isValidRedirectURL true", tc.in)
 		}
 	}
 }

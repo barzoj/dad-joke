@@ -62,7 +62,11 @@ func mustParsePrefixes(cidrs ...string) []netip.Prefix {
 // special-use unless AllowLoopback is set (test fixtures only — then only
 // loopback is allowed, not other private/special ranges).
 func (s *Server) cimdFetch(ctx context.Context, clientID string) ([]byte, error) {
-	u, err := url.Parse(clientID)
+	fetchURL, ok := validatedCIMDFetchURL(clientID)
+	if !ok {
+		return nil, cimdErrorf("client_id metadata URL must use https")
+	}
+	u, err := url.Parse(fetchURL)
 	if err != nil {
 		return nil, cimdErrorf("client_id is not a valid URL")
 	}
@@ -148,16 +152,14 @@ func (s *Server) cimdFetch(ctx context.Context, clientID string) ([]byte, error)
 	}
 
 	// Intentional outbound fetch of a Client Identifier URL (CIMD). Guards:
-	// https-only URL shape, no redirects, FetchTimeout including DNS, DialContext
-	// pins to resolved IPs that passed forbiddenCIMDIP (RFC 6890-style deny).
-	// codeql[go/ssrf]
-	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, clientID, nil) // #nosec G704 -- CIMD SSRF guards above
+	// isValidRedirectURL barrier, https rebuild, no redirects, FetchTimeout
+	// including DNS, DialContext pins to IPs that passed forbiddenCIMDIP.
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, fetchURL, nil) // #nosec G704 -- CIMD SSRF guards above
 	if err != nil {
 		return nil, cimdErrorf("client metadata document unreachable")
 	}
 	req.Header.Set("Accept", "application/json")
 
-	// codeql[go/ssrf]
 	resp, err := client.Do(req) // #nosec G704 -- dial pins vetted IPs only
 	if err != nil {
 		var cre *clientResolveError
