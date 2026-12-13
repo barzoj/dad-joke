@@ -107,13 +107,13 @@ func TestWingetManifest_ValidateInstallUninstall(t *testing.T) {
 	badOut, badErr := badInstall.CombinedOutput()
 	t.Logf("winget install (bad sha256):\n%s", badOut)
 	if badErr == nil {
-		_, _ = exec.Command(wingetPath, "uninstall", "--id", wingetmanifest.PackageID, "--disable-interactivity").CombinedOutput()
+		_, _ = wingetUninstall(wingetPath).CombinedOutput()
 		t.Fatalf("expected winget install to reject wrong SHA256")
 	}
 
 	// Happy path: install portable package from local manifest.
 	t.Cleanup(func() {
-		_, _ = exec.Command(wingetPath, "uninstall", "--id", wingetmanifest.PackageID, "--disable-interactivity").CombinedOutput()
+		_, _ = wingetUninstall(wingetPath).CombinedOutput()
 	})
 	install := exec.Command(wingetPath, "install",
 		"--manifest", manifestDir,
@@ -153,12 +153,22 @@ func TestWingetManifest_ValidateInstallUninstall(t *testing.T) {
 	assertInstallRejected(t, out, enrollErr, "dj_agt_")
 	assertServiceAbsent(t)
 
-	un := exec.Command(wingetPath, "uninstall", "--id", wingetmanifest.PackageID, "--disable-interactivity")
-	unOut, unErr := un.CombinedOutput()
+	unOut, unErr := wingetUninstall(wingetPath).CombinedOutput()
 	t.Logf("winget uninstall:\n%s", unOut)
 	if unErr != nil {
 		t.Fatalf("winget uninstall: %v\n%s", unErr, unOut)
 	}
+}
+
+func wingetUninstall(wingetPath string) *exec.Cmd {
+	// --accept-source-agreements is required even for uninstall-by-id: without
+	// it, winget may cancel on the msstore source agreements (0x8a150046).
+	return exec.Command(wingetPath, "uninstall",
+		"--id", wingetmanifest.PackageID,
+		"--exact",
+		"--accept-source-agreements",
+		"--disable-interactivity",
+	)
 }
 
 func startLocalAssetServer(t *testing.T, name string, body []byte) (*http.Server, string) {
