@@ -228,7 +228,7 @@ docker compose -f deploy/compose.prod.yml --env-file deploy/.env pull
 docker compose -f deploy/compose.prod.yml --env-file deploy/.env up -d
 ```
 
-Release artifacts on each `v0.0.x` tag: Windows `dad-joke-windows-amd64.exe` (+ `.sha256`) and multi-arch (`linux/amd64`, `linux/arm64`) image `ghcr.io/barzoj/dad-joke-server` tagged `v0.0.x` and `latest`.
+Release artifacts on each `v0.0.x` tag: Windows `dad-joke-windows-amd64.exe` (+ `.sha256`), generated winget multi-file manifests (`Barzoj.DadJoke*.yaml`), and multi-arch (`linux/amd64`, `linux/arm64`) image `ghcr.io/barzoj/dad-joke-server` tagged `v0.0.x` and `latest`.
 
 ## Connect an MCP client
 
@@ -263,9 +263,21 @@ Sample prompt: *List my machines, then create an agent token named `laptop` and 
 ### Requirements
 
 - Windows 10/11 **Home** or higher (Pro/Enterprise compatible)
-- Elevated PowerShell (Administrator)
+- Elevated PowerShell (Administrator) for enrollment (`install`)
 
-### Download and verify
+### Install with winget (binary only)
+
+When the package is available in winget community sources:
+
+```powershell
+winget install --id Barzoj.DadJoke
+```
+
+`winget` installs the portable `dad-joke` command only — it does **not** register the Windows service, write `config.json`, or enroll with a backend. After winget finishes, open an **elevated** PowerShell and run enrollment (`install --token` / `--backend-url`) as in [Install](#install) below (same flags as a manual download).
+
+Each GitHub Release also attaches the generated multi-file winget manifests (`Barzoj.DadJoke*.yaml`) produced from that tag’s asset SHA-256 so they can be submitted to `microsoft/winget-pkgs` without hand-maintained version drift. Manifests contain no tokens or secrets.
+
+### Download and verify (manual)
 
 1. Download `dad-joke-windows-amd64.exe` and `dad-joke-windows-amd64.exe.sha256` from the [latest Release](https://github.com/barzoj/dad-joke/releases/latest).
 2. Verify the checksum:
@@ -278,7 +290,7 @@ Get-Content .\dad-joke-windows-amd64.exe.sha256
 
 ### Install
 
-Create an agent token on the server first (`dj_agt_…`). Then, from an elevated PowerShell in the download directory:
+Create an agent token on the server first (`dj_agt_…`). Then, from an elevated PowerShell (download directory, or any directory if `dad-joke` is already on `PATH` via winget):
 
 <!-- docs-check:install-flags -->
 

@@ -54,9 +54,13 @@ Ops can still create users with `server create-user` when signup is closed.
 - There are exactly **twelve** tools; see [`SAFETY.md`](SAFETY.md) for the full list, annotations, and `run_script` warnings.
 - Install the Windows agent with an **agent token** (`dj_agt_…`), not a PAT.
 
+## winget package
+
+Package id **`Barzoj.DadJoke`** (publisher `Barzoj`) is a **portable** installer for the Windows agent release exe. `winget install --id Barzoj.DadJoke` drops the binary / `dad-joke` command only — it does not enroll the machine. Enrollment still needs an elevated shell: `dad-joke install --token dj_agt_… --backend-url …` (see [Install the Windows agent](README.md#install-the-windows-agent)). Release tags attach the generated multi-file manifests (no tokens/secrets) for community-repository submission.
+
 ## What is not claimed here
 
-This FAQ does not promise winget packages, marketplace plugins, roadmaps, or open tickets. It describes only what exists in the repository today.
+This FAQ does not promise marketplace plugins, roadmaps, or open tickets. It describes only what exists in the repository today.
 
 ## License
 

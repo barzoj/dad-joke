@@ -96,6 +96,9 @@ jobs:
             dist/dad-joke-windows-amd64.exe
             dist/dad-joke-windows-amd64.exe.sha256
             dist/manifest.json
+            dist/winget/Barzoj.DadJoke.yaml
+            dist/winget/Barzoj.DadJoke.installer.yaml
+            dist/winget/Barzoj.DadJoke.locale.en-US.yaml
 
   release-ghcr:
     name: Multi-arch GHCR image

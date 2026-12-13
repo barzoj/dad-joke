@@ -15,4 +15,6 @@
 // that also produce live samples).
 // Issue #46 / T-23: TC-23 foreground sampler via IPC (notepad title cap,
 // minimise empty/no-stale, agent-kill gap, spoof refuse, raw idle_s).
+// Issue #98: winget multi-file manifest generate + validate + install/uninstall
+// (portable command smoke + invalid-token enroll negative) when DAD_JOKE_DIST set.
 package e2e_test

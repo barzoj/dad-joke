@@ -58,7 +58,10 @@ Stable public pages for directory forms: [`PRIVACY.md`](../PRIVACY.md), [`SAFETY
 ./scripts/mcp-server-json-version_test.sh
 MCP_REGISTRY_SKIP_PUBLISHER=1 ./scripts/mcp-registry-validate.sh
 go test ./internal/publicdocs/...
+go test ./internal/wingetmanifest/...
 ```
+
+Winget manifests for `Barzoj.DadJoke` are generated (not hand-edited) via `go run ./cmd/winget-manifest -tag v0.0.x -sha256 <hex> -out-dir dist/winget` (also invoked from `scripts/package-release.ps1`). Windows E2E covers `winget validate` / install / uninstall when `DAD_JOKE_DIST` is set.
 
 Coverage reporting: a free [shields.io endpoint](https://shields.io/badges/endpoint-badge) reads `coverage.json` from the orphan `badges` branch (updated on each push to `main` by the Coverage job; no third-party coverage SaaS or secrets).
 

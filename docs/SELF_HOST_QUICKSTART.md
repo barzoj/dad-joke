@@ -79,10 +79,11 @@ Expect **201** with `token` (`dj_agt_…`) once. **Only** this value is valid fo
 
 ### 5. Enroll a Windows agent
 
-On the Windows PC (elevated PowerShell), after downloading and verifying the release binary (see [Install the Windows agent](../README.md#install-the-windows-agent)):
+On the Windows PC (elevated PowerShell), after obtaining the agent binary via winget (`winget install --id Barzoj.DadJoke`, portable only) or downloading and verifying the release exe (see [Install the Windows agent](../README.md#install-the-windows-agent)):
 
 ```powershell
-.\dad-joke-windows-amd64.exe install --token dj_agt_<64 hex> --backend-url http://127.0.0.1:8080 --heartbeat-interval 60 --sample-interval 60
+dad-joke install --token dj_agt_<64 hex> --backend-url http://127.0.0.1:8080 --heartbeat-interval 60 --sample-interval 60
+# Or: .\dad-joke-windows-amd64.exe install --token dj_agt_<64 hex> --backend-url http://127.0.0.1:8080 --heartbeat-interval 60 --sample-interval 60
 ```
 
 For a remote server, use `https://api.your-server.example` (non-loopback `http://` is rejected). Confirm:
