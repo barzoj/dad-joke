@@ -88,7 +88,9 @@ $query = @(query session console 2>&1)
 foreach ($line in $query) {
   $line = ([string]$line).Trim()
   if ($line -eq '' -or $line -match 'SESSIONNAME') { continue }
-  if ($line -match '(?i)^\s*console\s+(\S+)\s+(\d+)\s+(\S+)') {
+  # query.exe prefixes the caller's own session with '>' (e.g. '>console').
+  if ($line.StartsWith('>')) { $line = $line.Substring(1).Trim() }
+  if ($line -match '(?i)^console\s+(\S+)\s+(\d+)\s+(\S+)') {
     $user = $Matches[1]
     $sid = [uint32]$Matches[2]
     $st = $Matches[3]
@@ -98,7 +100,7 @@ foreach ($line in $query) {
     }
   }
   # No username column when disconnected at login screen: "console  ID  Disc"
-  if ($line -match '(?i)^\s*console\s+(\d+)\s+(\S+)') {
+  if ($line -match '(?i)^console\s+(\d+)\s+(\S+)') {
     Write-Output ("NONE|" + $Matches[1] + "|" + $Matches[2])
     exit 0
   }
