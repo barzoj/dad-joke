@@ -18,6 +18,7 @@ type scheduledAppBlockJSON struct {
 type appLockerRuleJSON struct {
 	SHA256         string `json:"sha256"`
 	Publisher      string `json:"publisher"`
+	BinaryName     string `json:"binary_name"`
 	Path           string `json:"path"`
 	SourceFileName string `json:"source_file_name"`
 }
@@ -44,6 +45,7 @@ func parseScheduledAppBlockJSON(e scheduledAppBlockJSON, field string) (Schedule
 		out.Rules[i] = AppLockerRule{
 			SHA256:         strings.TrimSpace(r.SHA256),
 			Publisher:      strings.TrimSpace(r.Publisher),
+			BinaryName:     strings.TrimSpace(r.BinaryName),
 			Path:           strings.TrimSpace(r.Path),
 			SourceFileName: strings.TrimSpace(r.SourceFileName),
 		}

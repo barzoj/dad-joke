@@ -12,10 +12,14 @@ import (
 // sha256FileHashRE matches AppLocker FileHash Data: optional 0x + 64 hex.
 var sha256FileHashRE = regexp.MustCompile(`^(?i)(0x)?[0-9a-f]{64}$`)
 
+// binaryNameRE allows "*" or a clean executable filename (no path/whitespace).
+var binaryNameRE = regexp.MustCompile(`^(\*|[A-Za-z0-9][A-Za-z0-9._-]{0,259})$`)
+
 // AppLockerRule is one Exe condition set (hash and/or publisher and/or path).
 type AppLockerRule struct {
 	SHA256         string
 	Publisher      string
+	BinaryName     string // AppLocker BinaryName; "" or "*" = any binary from publisher
 	Path           string
 	SourceFileName string
 }
@@ -59,7 +63,44 @@ func CheckAppLockerRule(r AppLockerRule, field string) error {
 	if hasPath && IsUserWritablePath(r.Path) && !hasHash && !hasPub {
 		return fail(field+".path", "user-writable path as the only AppLocker condition is rejected")
 	}
+	if err := CheckBinaryName(r.BinaryName, hasPub, field+".binary_name"); err != nil {
+		return err
+	}
 	return nil
+}
+
+// CheckBinaryName validates optional AppLocker BinaryName.
+// Empty is allowed (treated as "*"). Non-empty requires publisher.
+func CheckBinaryName(binaryName string, hasPublisher bool, field string) error {
+	bn := strings.TrimSpace(binaryName)
+	if bn == "" {
+		return nil
+	}
+	if !hasPublisher {
+		return fail(field, "binary_name requires publisher")
+	}
+	if strings.ContainsAny(bn, `/\`) || strings.Contains(bn, "..") {
+		return fail(field, "binary_name must not contain path separators or ..")
+	}
+	if strings.ContainsAny(bn, " \t\r\n") {
+		return fail(field, "binary_name must not contain whitespace")
+	}
+	if strings.ContainsAny(bn, `<>&"'`) {
+		return fail(field, "binary_name contains invalid XML characters")
+	}
+	if !binaryNameRE.MatchString(bn) {
+		return fail(field, "binary_name must be \"*\" or a clean executable filename")
+	}
+	return nil
+}
+
+// NormalizeBinaryName returns "*" when binaryName is empty/whitespace.
+func NormalizeBinaryName(binaryName string) string {
+	bn := strings.TrimSpace(binaryName)
+	if bn == "" {
+		return "*"
+	}
+	return bn
 }
 
 // CheckScheduledAppBlock validates one extras entry.

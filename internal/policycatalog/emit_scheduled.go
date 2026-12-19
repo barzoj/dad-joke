@@ -71,6 +71,9 @@ func emitAppLockerBlockAppsScheduled(params map[string]any) (json.RawMessage, er
 		if r.Publisher != "" {
 			m["publisher"] = r.Publisher
 		}
+		if bn := strings.TrimSpace(r.BinaryName); bn != "" {
+			m["binary_name"] = bn
+		}
 		if r.Path != "" {
 			m["path"] = r.Path
 		}
@@ -146,7 +149,7 @@ func parseRulesParam(raw any) ([]policy.AppLockerRule, error) {
 		}
 		for k := range m {
 			switch k {
-			case "sha256", "publisher", "path", "source_file_name":
+			case "sha256", "publisher", "binary_name", "path", "source_file_name":
 			default:
 				return nil, emitFail(field+"."+k, "unknown param")
 			}
@@ -161,6 +164,11 @@ func parseRulesParam(raw any) ([]policy.AppLockerRule, error) {
 			return nil, err
 		} else if ok {
 			r.Publisher = v
+		}
+		if v, ok, err := optionalString(m, "binary_name"); err != nil {
+			return nil, err
+		} else if ok {
+			r.BinaryName = v
 		}
 		if v, ok, err := optionalString(m, "path"); err != nil {
 			return nil, err

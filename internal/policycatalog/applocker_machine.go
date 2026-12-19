@@ -53,10 +53,11 @@ func AppLockerEnforceMachineEntries(sid string, rules []policy.AppLockerRule) ([
 			})
 		}
 		if pub != "" {
-			id := ruleGUID("pub", sid, pub)
+			bn := policy.NormalizeBinaryName(r.BinaryName)
+			id := publisherRuleGUID(sid, pub, bn)
 			machine = append(machine, map[string]any{
 				"key": srpExeKey + `\` + id, "value": "Value", "type": "REG_SZ",
-				"data": publisherDenyXML(id, sid, pub), "op": "set",
+				"data": publisherDenyXML(id, sid, pub, bn), "op": "set",
 			})
 		}
 		if path != "" {

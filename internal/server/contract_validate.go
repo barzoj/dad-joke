@@ -144,6 +144,22 @@ func validateFactData(prefix string, data agentapi.FactData) error {
 			return fmt.Errorf("%s: path exceeds %d characters", prefix, factPathMaxLen)
 		}
 	}
+	if data.Publisher != nil {
+		if !utf8.ValidString(*data.Publisher) {
+			return fmt.Errorf("%s: publisher must be valid UTF-8", prefix)
+		}
+		if utf8.RuneCountInString(*data.Publisher) > 512 {
+			return fmt.Errorf("%s: publisher exceeds 512 characters", prefix)
+		}
+	}
+	if data.Sha256 != nil {
+		if !utf8.ValidString(*data.Sha256) {
+			return fmt.Errorf("%s: sha256 must be valid UTF-8", prefix)
+		}
+		if utf8.RuneCountInString(*data.Sha256) > 66 {
+			return fmt.Errorf("%s: sha256 exceeds 66 characters", prefix)
+		}
+	}
 	if data.Pid != nil && *data.Pid < 0 {
 		return fmt.Errorf("%s: pid must be >= 0", prefix)
 	}

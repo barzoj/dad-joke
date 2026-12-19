@@ -620,6 +620,33 @@ func TestRuleMatchesProcess_HashAndPath(t *testing.T) {
 	_ = filepath.Base(path)
 }
 
+func TestRuleMatchesProcess_PublisherBinaryName(t *testing.T) {
+	t.Parallel()
+	host := newFakeHost()
+	game := `C:\Program Files\Games\game.exe`
+	other := `C:\Program Files\Games\launcher.exe`
+	pub := "O=EXAMPLE CORPORATION, L=REDMOND, S=WASHINGTON, C=US"
+	host.filePubs = map[string]string{
+		strings.ToLower(game):  pub,
+		strings.ToLower(other): pub,
+	}
+	gameProc := HostProcess{Path: game, OwnerSID: testChildSID, SessionID: 1, PID: 1}
+	otherProc := HostProcess{Path: other, OwnerSID: testChildSID, SessionID: 1, PID: 2}
+
+	if !ruleMatchesProcess(host, gameProc, policy.AppLockerRule{Publisher: pub}) {
+		t.Fatal("publisher-only (*) should match any binary from publisher")
+	}
+	if !ruleMatchesProcess(host, otherProc, policy.AppLockerRule{Publisher: pub, BinaryName: "*"}) {
+		t.Fatal("explicit BinaryName=* should match")
+	}
+	if !ruleMatchesProcess(host, gameProc, policy.AppLockerRule{Publisher: pub, BinaryName: "GAME.EXE"}) {
+		t.Fatal("publisher+binary_name should match case-insensitively on basename")
+	}
+	if ruleMatchesProcess(host, otherProc, policy.AppLockerRule{Publisher: pub, BinaryName: "game.exe"}) {
+		t.Fatal("publisher+binary_name must not match a different binary from same publisher")
+	}
+}
+
 func TestRestartInsideWindow_ConvergesActive(t *testing.T) {
 	loc := time.FixedZone("test", 0)
 	now := time.Date(2026, time.March, 2, 22, 0, 0, 0, loc)

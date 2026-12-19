@@ -18,6 +18,7 @@ import (
 	"github.com/barzoj/dad-joke/gen/go/agentapi"
 	"github.com/barzoj/dad-joke/internal/config"
 	"github.com/barzoj/dad-joke/internal/factsq"
+	"github.com/barzoj/dad-joke/internal/fileident"
 	"github.com/barzoj/dad-joke/internal/installer"
 	"github.com/barzoj/dad-joke/internal/ipc"
 	sessionfg "github.com/barzoj/dad-joke/internal/sessionagent/fg"
@@ -85,14 +86,17 @@ type sessionState struct {
 
 // Handler implements ipc.Handler for msg_type=fg.sample.
 type Handler struct {
-	Queue    BuildEnqueuer
-	Config   *config.Config
+	Queue      BuildEnqueuer
+	Config     *config.Config
 	ConfigPath string
-	Identity IdentityFunc
-	Interval time.Duration // sample interval for rate limit + dur_s
-	Clock    Clock
-	Zone     func(now time.Time) (iana string, offsetMinutes int32)
-	Log      Logger
+	Identity   IdentityFunc
+	Interval   time.Duration // sample interval for rate limit + dur_s
+	Clock      Clock
+	Zone       func(now time.Time) (iana string, offsetMinutes int32)
+	Log        Logger
+	// Ident enriches path → AppLocker sha256 + Authenticode publisher.
+	// Nil skips enrichment (tests); production wires fileident.Cache.
+	Ident *fileident.Cache
 
 	mu       sync.Mutex
 	sessions map[uint32]*sessionState
@@ -115,6 +119,7 @@ func New(q BuildEnqueuer, identity IdentityFunc, intervalSec int) *Handler {
 		Clock:      RealClock{},
 		Zone:       tzmap.Resolve,
 		Log:        NopLogger{},
+		Ident:      &fileident.Cache{Lookup: fileident.Default()},
 		sessions:   make(map[uint32]*sessionState),
 	}
 }
@@ -124,6 +129,9 @@ func (h *Handler) Reset() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.sessions = make(map[uint32]*sessionState)
+	if h.Ident != nil {
+		h.Ident.Reset()
+	}
 }
 
 // OnMessage implements ipc.Handler.
@@ -375,6 +383,7 @@ func (h *Handler) enqueue(sessionID uint32, userSID string, a accepted, dur int3
 	sidStr := strconv.FormatUint(uint64(sessionID), 10)
 	exe, path, title := a.Exe, a.Path, a.Title
 	pid, idle := a.PID, a.IdleS
+	publisher, sha256 := h.enrich(path)
 	_, _, err = h.Queue.EnqueueBuild(func(streamID string, seq int64, dropped factsq.Dropped) ([]byte, error) {
 		var stream openapi_types.UUID
 		if err := stream.UnmarshalText([]byte(streamID)); err != nil {
@@ -395,6 +404,13 @@ func (h *Handler) enqueue(sessionID uint32, userSID string, a accepted, dur int3
 		}
 		if path != "" {
 			fact.Data.Path = &path
+		}
+		// Always set when enrichment ran for a path (may be empty for unsigned /
+		// unavailable). Omitted when path was empty so legacy basename-only shape stays.
+		if path != "" {
+			pub, hash := publisher, sha256
+			fact.Data.Publisher = &pub
+			fact.Data.Sha256 = &hash
 		}
 		if userSID != "" {
 			fact.UserSid = &userSID
@@ -450,4 +466,20 @@ func (h *Handler) loadConfig() (config.Config, error) {
 		path = installer.DefaultPaths().ConfigPath
 	}
 	return config.LoadFile(path)
+}
+
+// enrich looks up AppLocker FileHash Data and Authenticode publisher for path.
+// Missing/vanished files or lookup errors yield empty strings — never drop the sample.
+func (h *Handler) enrich(path string) (publisher, sha256 string) {
+	path = strings.TrimSpace(path)
+	if path == "" || h.Ident == nil {
+		return "", ""
+	}
+	if pub, err := h.Ident.Publisher(path); err == nil {
+		publisher = pub
+	}
+	if hash, err := h.Ident.SHA256(path); err == nil {
+		sha256 = hash
+	}
+	return publisher, sha256
 }

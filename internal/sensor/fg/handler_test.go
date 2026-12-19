@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/barzoj/dad-joke/gen/go/agentapi"
 	"github.com/barzoj/dad-joke/internal/config"
 	"github.com/barzoj/dad-joke/internal/factsq"
+	"github.com/barzoj/dad-joke/internal/fileident"
 	"github.com/barzoj/dad-joke/internal/ipc"
 	sensorfg "github.com/barzoj/dad-joke/internal/sensor/fg"
 	sessionfg "github.com/barzoj/dad-joke/internal/sessionagent/fg"
@@ -59,6 +61,7 @@ func newHandler(t *testing.T, q *factsq.Queue, clock *fakeClock, identity sensor
 	h.Clock = clock
 	h.Zone = func(time.Time) (string, int32) { return "UTC", 0 }
 	h.Interval = 15 * time.Second
+	h.Ident = nil // enrichment covered separately; keep baseline samples path-only
 	return h
 }
 
@@ -402,5 +405,107 @@ func TestHandler_ResetClearsState(t *testing.T) {
 	f := peekFact(t, q)
 	if f.Data.Exe == nil || *f.Data.Exe != "b.exe" {
 		t.Fatalf("%+v", f.Data)
+	}
+}
+
+type stubLookup struct {
+	hashCalls int
+	pubCalls  int
+	hash      string
+	pub       string
+	hashErr   error
+	pubErr    error
+}
+
+func (s *stubLookup) FileIdent(path string) (fileident.Ident, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return fileident.Ident{}, err
+	}
+	return fileident.Ident{Size: st.Size(), ModTime: st.ModTime()}, nil
+}
+
+func (s *stubLookup) FileSHA256(string) (string, error) {
+	s.hashCalls++
+	return s.hash, s.hashErr
+}
+
+func (s *stubLookup) FilePublisher(string) (string, error) {
+	s.pubCalls++
+	return s.pub, s.pubErr
+}
+
+func TestHandler_EnrichmentCacheAndSoftFail(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "game.exe")
+	if err := os.WriteFile(path, []byte("v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hash := "0x" + strings.Repeat("ab", 32)
+	lk := &stubLookup{hash: hash, pub: "CN=Vendor"}
+	q := openQueue(t)
+	clock := &fakeClock{now: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	h := newHandler(t, q, clock, identityOK("S-1-5-21-1"))
+	h.Ident = &fileident.Cache{Lookup: lk}
+
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "game.exe", "path": path, "pid": 9, "title": "g", "idle_s": 0,
+	}))
+	f := peekFact(t, q)
+	if f.Data.Publisher == nil || *f.Data.Publisher != "CN=Vendor" {
+		t.Fatalf("publisher=%v", f.Data.Publisher)
+	}
+	if f.Data.Sha256 == nil || *f.Data.Sha256 != hash {
+		t.Fatalf("sha256=%v", f.Data.Sha256)
+	}
+	seq, _, _, _ := q.Peek()
+	_ = q.Ack(seq)
+
+	// Cache hit on second sample (same size/mtime).
+	clock.advance(15 * time.Second)
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "game.exe", "path": path, "pid": 9, "title": "g", "idle_s": 0,
+	}))
+	if lk.hashCalls != 1 || lk.pubCalls != 1 {
+		t.Fatalf("cache miss: hashCalls=%d pubCalls=%d", lk.hashCalls, lk.pubCalls)
+	}
+	seq, _, _, _ = q.Peek()
+	_ = q.Ack(seq)
+
+	// Unsigned: empty publisher, still has AppLocker hash; sample not dropped.
+	lk.pub = ""
+	lk.hash = "0x" + strings.Repeat("cd", 32)
+	time.Sleep(10 * time.Millisecond)
+	if err := os.WriteFile(path, []byte("v2-longer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(path, time.Now(), time.Now())
+	clock.advance(15 * time.Second)
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "game.exe", "path": path, "pid": 9, "title": "g", "idle_s": 0,
+	}))
+	f = peekFact(t, q)
+	if f.Data.Publisher == nil || *f.Data.Publisher != "" {
+		t.Fatalf("unsigned publisher=%v", f.Data.Publisher)
+	}
+	if f.Data.Sha256 == nil || *f.Data.Sha256 != lk.hash {
+		t.Fatalf("unsigned sha256=%v", f.Data.Sha256)
+	}
+	seq, _, _, _ = q.Peek()
+	_ = q.Ack(seq)
+
+	// Vanished file: still enqueue exe sample with empty enrichment.
+	gone := filepath.Join(dir, "gone.exe")
+	clock.advance(15 * time.Second)
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "gone.exe", "path": gone, "pid": 10, "title": "x", "idle_s": 0,
+	}))
+	f = peekFact(t, q)
+	if f.Data.Exe == nil || *f.Data.Exe != "gone.exe" {
+		t.Fatalf("vanished must not drop sample: %+v", f.Data)
+	}
+	if f.Data.Publisher == nil || *f.Data.Publisher != "" || f.Data.Sha256 == nil || *f.Data.Sha256 != "" {
+		t.Fatalf("vanished enrichment=%+v", f.Data)
 	}
 }

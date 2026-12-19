@@ -16,6 +16,9 @@ const (
 	AppBucketPrefix = "app:"
 	// FgBucketPrefix is the usage_daily bucket prefix for fg.sample seconds.
 	FgBucketPrefix = "fg:"
+	// fgMetaSep separates exe / path / publisher / sha256 in enriched fg buckets.
+	// ASCII unit separator — invalid in Windows paths and typical publisher subjects.
+	fgMetaSep = "\x1f"
 )
 
 // LocalDate returns the calendar date (YYYY-MM-DD) of instant in the named IANA zone.
@@ -106,12 +109,45 @@ type Delta struct {
 
 // SampleInput is the subset of a fact needed to build usage deltas.
 type SampleInput struct {
-	Kind     string
-	DurS     int32
-	TSServer time.Time
-	TimeZone string
-	Exes     []string // proc.sample
-	Exe      string   // fg.sample
+	Kind      string
+	DurS      int32
+	TSServer  time.Time
+	TimeZone  string
+	Exes      []string // proc.sample
+	Exe       string   // fg.sample
+	Path      string   // fg.sample optional
+	Publisher string   // fg.sample optional
+	SHA256    string   // fg.sample optional (AppLocker FileHash Data)
+}
+
+// FgBucket builds a foreground usage_daily bucket id.
+// Legacy basename-only (no path/publisher/sha256): "fg:<exe>".
+// Enriched: "fg:<exe>\x1f<path>\x1f<publisher>\x1f<sha256>" so mid-day hash
+// changes get distinct documents while MergeApps still folds by exe.
+func FgBucket(exe, path, publisher, sha256 string) string {
+	if path == "" && publisher == "" && sha256 == "" {
+		return FgBucketPrefix + exe
+	}
+	return FgBucketPrefix + exe + fgMetaSep + path + fgMetaSep + publisher + fgMetaSep + sha256
+}
+
+// ParseFgBucket splits a fg: bucket into exe and optional identity fields.
+// Legacy "fg:<exe>" returns empty path/publisher/sha256. Non-fg buckets return ok=false.
+func ParseFgBucket(bucket string) (exe, path, publisher, sha256 string, ok bool) {
+	if !strings.HasPrefix(bucket, FgBucketPrefix) {
+		return "", "", "", "", false
+	}
+	rest := strings.TrimPrefix(bucket, FgBucketPrefix)
+	parts := strings.Split(rest, fgMetaSep)
+	exe = parts[0]
+	if len(parts) == 1 {
+		return exe, "", "", "", true
+	}
+	if len(parts) >= 4 {
+		return exe, parts[1], parts[2], parts[3], true
+	}
+	// Malformed enriched form: treat whole rest as exe for safe merge.
+	return rest, "", "", "", true
 }
 
 // BuildDeltas converts sample facts into summed-per-_id usage deltas.
@@ -144,7 +180,7 @@ func BuildDeltas(samples []SampleInput) ([]Delta, error) {
 			if s.DurS <= 0 || s.Exe == "" {
 				continue
 			}
-			addDelta(sum, date, s.TimeZone, FgBucketPrefix+s.Exe, int64(s.DurS))
+			addDelta(sum, date, s.TimeZone, FgBucket(s.Exe, s.Path, s.Publisher, s.SHA256), int64(s.DurS))
 		default:
 			// session.state, queue.dropped, session.restarted,
 			// policy.result, policy.drift: no usage.
@@ -176,15 +212,25 @@ func addDelta(sum map[string]*Delta, date, tz, bucket string, seconds int64) {
 	sum[key] = &Delta{Date: date, TimeZone: tz, Bucket: bucket, Seconds: seconds}
 }
 
-// AppRow is the ControlAPI/MCP per-app usage shape.
-type AppRow struct {
-	Exe       string
-	Seconds   int64
+// Observation is one distinct foreground binary identity for an app day.
+type Observation struct {
+	Path      string
+	Publisher string
+	SHA256    string
 	FgSeconds int64
 }
 
+// AppRow is the ControlAPI/MCP per-app usage shape.
+type AppRow struct {
+	Exe          string
+	Seconds      int64
+	FgSeconds    int64
+	Observations []Observation
+}
+
 // MergeApps folds app:/fg: bucket rows into AppRow list sorted by exe ascending.
-// Empty input yields a non-nil empty slice.
+// Enriched fg buckets contribute observations; legacy basename-only fg buckets
+// only add to FgSeconds (no observation row). Empty input yields a non-nil empty slice.
 func MergeApps(buckets []struct {
 	Bucket  string
 	Seconds int64
@@ -201,21 +247,49 @@ func MergeApps(buckets []struct {
 			}
 			row.Seconds += b.Seconds
 		case strings.HasPrefix(b.Bucket, FgBucketPrefix):
-			exe := strings.TrimPrefix(b.Bucket, FgBucketPrefix)
+			exe, path, publisher, sha256, ok := ParseFgBucket(b.Bucket)
+			if !ok {
+				continue
+			}
 			row := byExe[exe]
 			if row == nil {
 				row = &AppRow{Exe: exe}
 				byExe[exe] = row
 			}
 			row.FgSeconds += b.Seconds
+			if path != "" || publisher != "" || sha256 != "" {
+				row.Observations = appendObservation(row.Observations, Observation{
+					Path: path, Publisher: publisher, SHA256: sha256, FgSeconds: b.Seconds,
+				})
+			}
 		}
 	}
 	out := make([]AppRow, 0, len(byExe))
 	for _, row := range byExe {
+		sort.Slice(row.Observations, func(i, j int) bool {
+			a, b := row.Observations[i], row.Observations[j]
+			if a.Path != b.Path {
+				return a.Path < b.Path
+			}
+			if a.Publisher != b.Publisher {
+				return a.Publisher < b.Publisher
+			}
+			return a.SHA256 < b.SHA256
+		})
 		out = append(out, *row)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Exe < out[j].Exe })
 	return out
+}
+
+func appendObservation(obs []Observation, add Observation) []Observation {
+	for i := range obs {
+		if obs[i].Path == add.Path && obs[i].Publisher == add.Publisher && obs[i].SHA256 == add.SHA256 {
+			obs[i].FgSeconds += add.FgSeconds
+			return obs
+		}
+	}
+	return append(obs, add)
 }
 
 // DailyID builds usage_daily _id: "<tenant>|<machine>|<YYYY-MM-DD>|<bucket>".

@@ -106,6 +106,8 @@ model LogonHoursEntry {
  * One AppLocker Exe condition set (hash and/or publisher and/or path).
  * At least one of sha256, publisher, path is required. Path-only under a
  * user-writable root is rejected (same rules as builtin:applocker.block_exe).
+ * Optional `binary_name` narrows a FilePublisherCondition (requires `publisher`);
+ * default / omitted is `"*"` (any binary from that publisher).
  */
 @friendlyName("AppLockerExeRule")
 model AppLockerExeRule {
@@ -114,6 +116,12 @@ model AppLockerExeRule {
 
   /** AppLocker PublisherName (Authenticode subject). */
   publisher?: string;
+
+  /**
+   * Optional AppLocker BinaryName for a publisher rule (default `"*"`).
+   * Requires `publisher`. Use `"*"` or a clean executable filename (e.g. `cs2.exe`).
+   */
+  binary_name?: string;
 
   /** Optional FilePathCondition; must not be user-writable as the only condition. */
   path?: string;

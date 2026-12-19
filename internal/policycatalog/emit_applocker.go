@@ -20,7 +20,7 @@ const (
 var sha256FileHashRE = regexp.MustCompile(`^(?i)(0x)?[0-9a-f]{64}$`)
 
 func emitAppLockerBlockExe(params map[string]any) (json.RawMessage, error) {
-	if err := requireOnlyKeys(params, "sid", "mode", "sha256", "publisher", "path", "source_file_name"); err != nil {
+	if err := requireOnlyKeys(params, "sid", "mode", "sha256", "publisher", "binary_name", "path", "source_file_name"); err != nil {
 		return nil, err
 	}
 	sid, err := requireString(params, "sid")
@@ -57,6 +57,10 @@ func emitAppLockerBlockExe(params map[string]any) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
+	binaryName, _, err := optionalString(params, "binary_name")
+	if err != nil {
+		return nil, err
+	}
 	path, hasPath, err := optionalString(params, "path")
 	if err != nil {
 		return nil, err
@@ -68,8 +72,15 @@ func emitAppLockerBlockExe(params map[string]any) (json.RawMessage, error) {
 	if srcName == "" {
 		srcName = "blocked.exe"
 	}
-	if !hasHash && !hasPub && !hasPath {
-		return nil, emitFail("params", "at least one of sha256, publisher, or path is required")
+	rule := policy.AppLockerRule{
+		SHA256: hash, Publisher: publisher, BinaryName: binaryName, Path: path, SourceFileName: srcName,
+	}
+	if err := policy.CheckAppLockerRule(rule, "params"); err != nil {
+		var pe *policy.Error
+		if errors.As(err, &pe) {
+			return nil, emitFail(pe.Field, pe.Msg)
+		}
+		return nil, emitFail("params", err.Error())
 	}
 	if hasHash {
 		if !sha256FileHashRE.MatchString(hash) {
@@ -78,9 +89,6 @@ func emitAppLockerBlockExe(params map[string]any) (json.RawMessage, error) {
 		if !strings.HasPrefix(strings.ToLower(hash), "0x") {
 			hash = "0x" + hash
 		}
-	}
-	if hasPath && policy.IsUserWritablePath(path) && !hasHash && !hasPub {
-		return nil, emitFail("params.path", "user-writable path as the only AppLocker condition is rejected")
 	}
 
 	machine := []any{
@@ -102,10 +110,11 @@ func emitAppLockerBlockExe(params map[string]any) (json.RawMessage, error) {
 		})
 	}
 	if hasPub {
-		id := ruleGUID("pub", sid, publisher)
+		bn := policy.NormalizeBinaryName(binaryName)
+		id := publisherRuleGUID(sid, publisher, bn)
 		machine = append(machine, map[string]any{
 			"key": srpExeKey + `\` + id, "value": "Value", "type": "REG_SZ",
-			"data": publisherDenyXML(id, sid, publisher), "op": "set",
+			"data": publisherDenyXML(id, sid, publisher, bn), "op": "set",
 		})
 	}
 	if hasPath {
@@ -125,7 +134,7 @@ func emitAppLockerBlockExe(params map[string]any) (json.RawMessage, error) {
 // (no deny rule). Params still require sid so privileged SIDs fail closed;
 // condition keys are accepted but ignored for the disabled form.
 func emitAppLockerDisabled(params map[string]any) (json.RawMessage, error) {
-	if err := requireOnlyKeys(params, "sid", "mode", "sha256", "publisher", "path", "source_file_name"); err != nil {
+	if err := requireOnlyKeys(params, "sid", "mode", "sha256", "publisher", "binary_name", "path", "source_file_name"); err != nil {
 		return nil, err
 	}
 	sid, err := requireString(params, "sid")
@@ -162,8 +171,20 @@ func hashDenyXML(id, sid, hash, srcName string) string {
 	return `<FileHashRule Id="` + id + `" Name="Deny hash" Description="" UserOrGroupSid="` + sid + `" Action="Deny"><Conditions><FileHashCondition><FileHash Type="SHA256" Data="` + hash + `" SourceFileName="` + xmlEscapeAttr(srcName) + `" SourceFileLength="1" /></FileHashCondition></Conditions></FileHashRule>`
 }
 
-func publisherDenyXML(id, sid, publisher string) string {
-	return `<FilePublisherRule Id="` + id + `" Name="Deny publisher" Description="" UserOrGroupSid="` + sid + `" Action="Deny"><Conditions><FilePublisherCondition PublisherName="` + xmlEscapeAttr(publisher) + `" ProductName="*" BinaryName="*"><BinaryVersionRange LowSection="*" HighSection="*" /></FilePublisherCondition></Conditions></FilePublisherRule>`
+func publisherDenyXML(id, sid, publisher, binaryName string) string {
+	bn := policy.NormalizeBinaryName(binaryName)
+	return `<FilePublisherRule Id="` + id + `" Name="Deny publisher" Description="" UserOrGroupSid="` + sid + `" Action="Deny"><Conditions><FilePublisherCondition PublisherName="` + xmlEscapeAttr(publisher) + `" ProductName="*" BinaryName="` + xmlEscapeAttr(bn) + `"><BinaryVersionRange LowSection="*" HighSection="*" /></FilePublisherCondition></Conditions></FilePublisherRule>`
+}
+
+// publisherRuleGUID keeps publisher-only (`BinaryName="*"`) GUIDs backward
+// compatible and includes binary_name in the material when set so publisher+binary
+// rules never collide with publisher-only rules for the same (sid, publisher).
+func publisherRuleGUID(sid, publisher, binaryName string) string {
+	bn := policy.NormalizeBinaryName(binaryName)
+	if bn == "*" {
+		return ruleGUID("pub", sid, publisher)
+	}
+	return ruleGUID("pub", sid, publisher+"\x00"+bn)
 }
 
 func pathDenyXML(id, sid, path string) string {
