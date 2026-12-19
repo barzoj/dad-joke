@@ -45,6 +45,18 @@ func TestDailyAppQuota_Issue140(t *testing.T) {
 	pass := "E2e!pass-" + uuid.NewString()[:8]
 	sessionA := registerLogin(t, base, emailA, pass, "tenant-quota-a-"+uuid.NewString()[:8])
 	patA := issuePAT(t, base, sessionA)
+	codeMe, rawMe := postJSON(t, http.MethodGet, base+"/v1/auth/me", sessionA, nil)
+	if codeMe != http.StatusOK {
+		t.Fatalf("GET /v1/auth/me: %d %s", codeMe, rawMe)
+	}
+	var me map[string]any
+	if err := json.Unmarshal(rawMe, &me); err != nil {
+		t.Fatal(err)
+	}
+	tenantID, _ := me["tenant_id"].(string)
+	if tenantID == "" {
+		t.Fatalf("missing tenant_id: %s", rawMe)
+	}
 	mcpA := mcpConnect(t, base, patA)
 	created := decodeToolJSON(t, callTool(t, mcpA, "manage_agent_tokens", map[string]any{
 		"action": "create", "name": "agent-quota",
@@ -190,6 +202,22 @@ func TestDailyAppQuota_Issue140(t *testing.T) {
 		qs, _ := extras["daily_app_quotas"].([]any)
 		return qs
 	}
+	storedQuotaEntry := func(t *testing.T) map[string]any {
+		t.Helper()
+		pol, err := st.Policies().Get(context.Background(), tenantID, machineID)
+		if err != nil {
+			t.Fatalf("Policies().Get: %v", err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(pol.Document, &doc); err != nil {
+			t.Fatalf("decode stored policy: %v", err)
+		}
+		qs := extrasQuotas(t, doc)
+		if len(qs) != 1 {
+			t.Fatalf("stored compiled quotas=%v doc=%s", qs, pol.Document)
+		}
+		return qs[0].(map[string]any)
+	}
 
 	t.Run("catalog_schema", func(t *testing.T) {
 		cat := decodeToolJSON(t, callTool(t, mcpA, "search_policy_catalog", map[string]any{
@@ -330,54 +358,77 @@ func TestDailyAppQuota_Issue140(t *testing.T) {
 	})
 
 	t.Run("warn_once_then_exhaust_no_assignment_bump", func(t *testing.T) {
+		// Isolate from prior usage: raise well above used, then set a limit
+		// whose remaining lands inside the warn band with room for one more
+		// in-band fact before exhaustion.
 		av := assignmentVersion(t)
-		params := map[string]any{
-			"sid": quotaChildSID, "limit_minutes": 3, "warn_minutes": 1,
-			"rules": []any{
-				map[string]any{"publisher": quotaPub, "binary_name": "game.exe"},
-			},
-		}
-		assign(t, int32(av), false, []any{quotaOverride(params)})
-		// Force a known used by lowering limit under existing usage — already likely exhausted.
+		assign(t, int32(av), false, []any{quotaOverride(map[string]any{
+			"sid": quotaChildSID, "limit_minutes": 1000, "warn_minutes": 2,
+			"rules": []any{map[string]any{"publisher": quotaPub, "binary_name": "game.exe"}},
+		})})
 		row := quotaRow(t)
-		localDate := clock().UTC().Format("2006-01-02")
-		if row["state"] != "exhausted" {
-			// Drive warn then exhaust from a raised limit.
-			av = assignmentVersion(t)
-			assign(t, int32(av), false, []any{quotaOverride(map[string]any{
-				"sid": quotaChildSID, "limit_minutes": 1000, "warn_minutes": 1,
-				"rules": []any{map[string]any{"publisher": quotaPub, "binary_name": "game.exe"}},
-			})})
-			av = assignmentVersion(t)
-			used := jsonInt(t, quotaRow(t)["used_seconds"])
-			limitMin := (used / 60) + 2 // ~2 minutes headroom
-			if limitMin < 2 {
-				limitMin = 2
+		if row["state"] != "ok" {
+			t.Fatalf("raised limit must leave quota ok before warn drive: %v", row)
+		}
+		used := jsonInt(t, row["used_seconds"])
+		warnMin := 2
+		warnSec := warnMin * 60
+		targetRemain := warnSec - 30 // 90s remaining: inside the 120s warn band
+		needLimitSec := used + targetRemain
+		limitMin := (needLimitSec + 59) / 60
+		if limitMin < 1 {
+			limitMin = 1
+		}
+		av = assignmentVersion(t)
+		assign(t, int32(av), false, []any{quotaOverride(map[string]any{
+			"sid": quotaChildSID, "limit_minutes": limitMin, "warn_minutes": warnMin,
+			"rules": []any{map[string]any{"publisher": quotaPub, "binary_name": "game.exe"}},
+		})})
+		row = quotaRow(t)
+		if row["state"] == "ok" {
+			rem := jsonInt(t, row["remaining_seconds"])
+			if rem <= warnSec {
+				t.Fatalf("ok with remaining inside warn band: %v", row)
 			}
-			assign(t, int32(av), false, []any{quotaOverride(map[string]any{
-				"sid": quotaChildSID, "limit_minutes": limitMin, "warn_minutes": 1,
-				"rules": []any{map[string]any{"publisher": quotaPub, "binary_name": "game.exe"}},
-			})})
-			postFG(t, 30, "game.exe", quotaPath, quotaPub, hash1) // enter warn window
+			consume := rem - warnSec
+			if consume < 1 || consume > 300 {
+				t.Fatalf("cannot consume into warn band with one fact: remaining=%d warn=%d row=%v", rem, warnSec, row)
+			}
+			postFG(t, consume, "game.exe", quotaPath, quotaPub, hash1)
 			row = quotaRow(t)
-			if row["state"] != "warning" && row["state"] != "exhausted" {
-				t.Fatalf("expected warning/exhausted, got %v", row)
-			}
+		}
+		if row["state"] != "warning" {
+			t.Fatalf("must enter warning before exhaust: %v", row)
+		}
+		localDate := clock().UTC().Format("2006-01-02")
+		avBefore := assignmentVersion(t)
+		dvWarn := desiredVersion(t)
+
+		rem := jsonInt(t, row["remaining_seconds"])
+		if rem < 10 {
+			t.Fatalf("need remaining room for a subsequent warning-band fact: %v", row)
+		}
+		postFG(t, 5, "game.exe", quotaPath, quotaPub, hash1)
+		row = quotaRow(t)
+		if row["state"] != "warning" {
+			t.Fatalf("subsequent fact should stay in warning: %v", row)
+		}
+		if desiredVersion(t) != dvWarn {
+			t.Fatalf("warn repeat must not bump policies.version: before=%d after=%d", dvWarn, desiredVersion(t))
+		}
+		if assignmentVersion(t) != avBefore {
+			t.Fatalf("warn must not bump assignment_version")
 		}
 
-		avBefore := assignmentVersion(t)
-		dvBefore := desiredVersion(t)
-		if row["state"] == "warning" {
-			postFG(t, 5, "game.exe", quotaPath, quotaPub, hash1)
-			if desiredVersion(t) != dvBefore {
-				t.Fatalf("warn repeat must not bump policies.version")
-			}
-			if assignmentVersion(t) != avBefore {
-				t.Fatalf("warn must not bump assignment_version")
-			}
-			// Exhaust
-			postFG(t, 120, "game.exe", quotaPath, quotaPub, hash1)
+		rem = jsonInt(t, quotaRow(t)["remaining_seconds"])
+		if rem < 1 {
+			t.Fatalf("still need remaining seconds to exhaust: %v", quotaRow(t))
 		}
+		exhaustDur := rem + 1
+		if exhaustDur > 300 {
+			t.Fatalf("exhaust fact dur_s=%d exceeds 300", exhaustDur)
+		}
+		postFG(t, exhaustDur, "game.exe", quotaPath, quotaPub, hash1)
 		row = quotaRow(t)
 		if row["state"] != "exhausted" {
 			t.Fatalf("want exhausted, got %v", row)
@@ -386,8 +437,8 @@ func TestDailyAppQuota_Issue140(t *testing.T) {
 			t.Fatalf("blocked_date=%v want %s", row["blocked_date"], localDate)
 		}
 		dvAfter := desiredVersion(t)
-		if dvAfter < dvBefore {
-			t.Fatalf("exhaust should bump or keep desired_version: before=%d after=%d", dvBefore, dvAfter)
+		if dvAfter <= dvWarn {
+			t.Fatalf("first exhaustion must strictly increase desired_version: before=%d after=%d", dvWarn, dvAfter)
 		}
 		if assignmentVersion(t) != avBefore {
 			t.Fatalf("exhaust must not bump assignment_version")
@@ -423,7 +474,7 @@ func TestDailyAppQuota_Issue140(t *testing.T) {
 			t.Fatalf("blocked_date should clear: %v", row)
 		}
 		if desiredVersion(t) <= dvBefore {
-			// may bump when clearing blocked_date
+			t.Fatalf("raising limit must bump desired_version when blocked_date is cleared: before=%d after=%d", dvBefore, desiredVersion(t))
 		}
 		av = assignmentVersion(t)
 		dvBefore = desiredVersion(t)
@@ -435,8 +486,11 @@ func TestDailyAppQuota_Issue140(t *testing.T) {
 		if row["state"] != "exhausted" {
 			t.Fatalf("lower should exhaust: %v", row)
 		}
-		if desiredVersion(t) == dvBefore && row["blocked_date"] == nil {
-			t.Fatalf("lower should stamp blocked_date and bump policy")
+		if row["blocked_date"] == nil {
+			t.Fatalf("lower should stamp blocked_date: %v", row)
+		}
+		if desiredVersion(t) <= dvBefore {
+			t.Fatalf("lowering limit must bump desired_version when stamping blocked_date: before=%d after=%d", dvBefore, desiredVersion(t))
 		}
 	})
 
@@ -536,8 +590,11 @@ func TestDailyAppQuota_Issue140(t *testing.T) {
 			t.Fatalf("blocked_date should clear on rollover: %v", q0)
 		}
 		row = quotaRow(t)
-		if row["state"] == "exhausted" && row["blocked_date"] != nil {
-			t.Fatalf("status still exhausted after rollover: %v", row)
+		if row["state"] != "ok" {
+			t.Fatalf("status after rollover want state=ok, got %v", row)
+		}
+		if row["blocked_date"] != nil {
+			t.Fatalf("blocked_date must be omitted after rollover: %v", row)
 		}
 		code, raw = postJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/policy", patA, nil)
 		if code != http.StatusOK {
@@ -579,39 +636,27 @@ func TestDailyAppQuota_Issue140(t *testing.T) {
 			t.Fatalf("assign with profile: %s", toolText(t, res))
 		}
 		postFG(t, 120, "game.exe", quotaPath, quotaPub, hash1)
-		row := quotaRow(t)
-		blocked, _ := row["blocked_date"].(string)
+		// Facts ingest stamps blocked_date. Read the compiled document from the
+		// store so GET /v1/policy cannot re-evaluate and heal a wipe.
+		stored := storedQuotaEntry(t)
+		blocked, _ := stored["blocked_date"].(string)
 		if blocked == "" {
-			t.Fatalf("need blocked_date before reconcile: %v", row)
+			t.Fatalf("need stored blocked_date before reconcile: %v", stored)
 		}
 		svc := &policyassign.Service{Store: st, Now: clock}
 		if _, err := svc.ReconcileAll(context.Background()); err != nil {
 			t.Fatalf("ReconcileAll: %v", err)
 		}
-		code, raw := postJSON(t, http.MethodGet, base+"/v1/policy?machine_id="+machineID, agentTok, nil)
-		if code != http.StatusOK {
-			t.Fatalf("GET policy: %d %s", code, raw)
-		}
-		var pol map[string]any
-		_ = json.Unmarshal(raw, &pol)
-		qs := extrasQuotas(t, pol["document"])
-		if len(qs) != 1 {
-			t.Fatalf("quotas=%v", qs)
-		}
-		if qs[0].(map[string]any)["blocked_date"] != blocked {
-			t.Fatalf("ReconcileAll wiped blocked_date: %v", qs[0])
+		stored = storedQuotaEntry(t)
+		if stored["blocked_date"] != blocked {
+			t.Fatalf("ReconcileAll wiped stored blocked_date: %v", stored)
 		}
 		if _, err := svc.FanOut(context.Background(), "builtin:school_hours"); err != nil {
 			t.Fatalf("FanOut: %v", err)
 		}
-		code, raw = postJSON(t, http.MethodGet, base+"/v1/policy?machine_id="+machineID, agentTok, nil)
-		if code != http.StatusOK {
-			t.Fatalf("GET policy after FanOut: %d %s", code, raw)
-		}
-		_ = json.Unmarshal(raw, &pol)
-		qs = extrasQuotas(t, pol["document"])
-		if len(qs) != 1 || qs[0].(map[string]any)["blocked_date"] != blocked {
-			t.Fatalf("FanOut wiped blocked_date: %v", qs)
+		stored = storedQuotaEntry(t)
+		if stored["blocked_date"] != blocked {
+			t.Fatalf("FanOut wiped stored blocked_date: %v", stored)
 		}
 	})
 
@@ -702,6 +747,23 @@ func TestDailyAppQuota_Issue140(t *testing.T) {
 		assignExpectError(t, av, map[string]any{
 			"sid": quotaChildSID, "limit_minutes": 10, "warn_minutes": 61,
 			"rules": []any{map[string]any{"publisher": quotaPub}},
+		})
+		for _, bn := range []string{
+			`dir\game.exe`,
+			"foo/bar.exe",
+			"..exe",
+			"bad<.exe",
+			"",
+			"game exe",
+		} {
+			assignExpectError(t, av, map[string]any{
+				"sid": quotaChildSID, "limit_minutes": 10,
+				"rules": []any{map[string]any{"publisher": quotaPub, "binary_name": bn}},
+			})
+		}
+		assignExpectError(t, av, map[string]any{
+			"sid": quotaChildSID, "limit_minutes": 10,
+			"rules": []any{map[string]any{"sha256": hash1, "binary_name": "game.exe"}},
 		})
 
 		code, raw := postJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/policy-status", patB, nil)
