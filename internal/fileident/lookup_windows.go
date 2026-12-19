@@ -28,9 +28,14 @@ func (Platform) FileIdent(path string) (Ident, error) {
 }
 
 // FileSHA256 returns AppLocker FileHash Data (0x + 64 hex), not content SHA-256.
+//
+// Get-AppLockerFileInformation exposes HashData as a byte[]; casting that
+// array with [string] yields Unicode garbage (or empty), which then fails
+// ParseAppLockerHash and produced empty fg.sample sha256 on real Windows
+// (#145). Prefer HashDataString when present; otherwise hex-encode HashData.
 func (Platform) FileSHA256(ctx context.Context, path string) (string, error) {
 	script := fmt.Sprintf(
-		`$ErrorActionPreference='Stop'; $fi=Get-AppLockerFileInformation -Path %s; foreach($h in @($fi.Hash)){ $d=[string]$h.HashData; if($d){ Write-Output $d; break } }`,
+		`$ErrorActionPreference='Stop'; $fi=Get-AppLockerFileInformation -Path %s; foreach($h in @($fi.Hash)){ if($null -eq $h){ continue }; $d=$null; $p=$h.PSObject.Properties['HashDataString']; if($p -and $p.Value){ $d=[string]$p.Value } elseif($h.HashData -is [byte[]] -and $h.HashData.Length -gt 0){ $d='0x'+[System.BitConverter]::ToString($h.HashData).Replace('-','') }; if($d){ Write-Output $d; break } }`,
 		powershellQuote(path),
 	)
 	ctx, cancel := withLookupTimeout(ctx)

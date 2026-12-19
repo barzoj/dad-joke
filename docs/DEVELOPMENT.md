@@ -58,7 +58,7 @@ $env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
 go test -v -count=1 -tags=e2e -timeout 30m ./e2e -run 'TestScheduledBlockPro_'
 ```
 
-T-23 foreground sampler (`TestT23_ForegroundSampler`) runs on hosted Windows CI (not skipped). It uses a test-owned window (`e2e/fgwin`, not Notepad) so the harness can set titles on Windows 11. Re-run on Windows 11 Pro:
+T-23 foreground sampler (`TestT23_ForegroundSampler`) runs on hosted Windows CI (not skipped). It uses a test-owned window (`e2e/fgwin`, not Notepad) so the harness can set titles on Windows 11, and asserts AppLocker FileHash `sha256` is non-empty for that existing path (empty `sha256` fails — #145). Re-run on Windows 11 Pro:
 
 ```powershell
 $env:DAD_JOKE_E2E_WIN11_PRO='1'
