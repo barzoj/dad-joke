@@ -76,6 +76,9 @@ func TestDailyQuotaPro_WarnKillBlockThenAllowUnrelated(t *testing.T) {
 	if gotSess != sessionID {
 		t.Fatalf("session=%d want console session=%d", gotSess, sessionID)
 	}
+	if gotPath := processImagePath(t, pid); !strings.EqualFold(gotPath, gui) {
+		t.Fatalf("foreground process path=%q want launched exe %q", gotPath, gui)
+	}
 	focusProcessWindow(t, pid)
 
 	fact := waitEnrichedFGSample(t, cp, machineID, sid, gui, hash, pid, since, 90*time.Second)
