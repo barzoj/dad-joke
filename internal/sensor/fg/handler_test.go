@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/barzoj/dad-joke/gen/go/agentapi"
 	"github.com/barzoj/dad-joke/internal/config"
 	"github.com/barzoj/dad-joke/internal/factsq"
+	"github.com/barzoj/dad-joke/internal/fileident"
 	"github.com/barzoj/dad-joke/internal/ipc"
 	sensorfg "github.com/barzoj/dad-joke/internal/sensor/fg"
 	sessionfg "github.com/barzoj/dad-joke/internal/sessionagent/fg"
@@ -59,6 +61,7 @@ func newHandler(t *testing.T, q *factsq.Queue, clock *fakeClock, identity sensor
 	h.Clock = clock
 	h.Zone = func(time.Time) (string, int32) { return "UTC", 0 }
 	h.Interval = 15 * time.Second
+	h.Ident = nil // enrichment covered separately; keep baseline samples path-only
 	return h
 }
 
@@ -403,4 +406,257 @@ func TestHandler_ResetClearsState(t *testing.T) {
 	if f.Data.Exe == nil || *f.Data.Exe != "b.exe" {
 		t.Fatalf("%+v", f.Data)
 	}
+}
+
+type stubLookup struct {
+	hashCalls int
+	pubCalls  int
+	hash      string
+	pub       string
+	hashErr   error
+	pubErr    error
+}
+
+func (s *stubLookup) FileIdent(path string) (fileident.Ident, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return fileident.Ident{}, err
+	}
+	return fileident.Ident{Size: st.Size(), ModTime: st.ModTime()}, nil
+}
+
+func (s *stubLookup) FileSHA256(context.Context, string) (string, error) {
+	s.hashCalls++
+	return s.hash, s.hashErr
+}
+
+func (s *stubLookup) FilePublisher(context.Context, string) (string, error) {
+	s.pubCalls++
+	return s.pub, s.pubErr
+}
+
+func TestHandler_EnrichmentCacheAndSoftFail(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "game.exe")
+	if err := os.WriteFile(path, []byte("v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hash := "0x" + strings.Repeat("ab", 32)
+	lk := &stubLookup{hash: hash, pub: "CN=Vendor"}
+	q := openQueue(t)
+	clock := &fakeClock{now: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	h := newHandler(t, q, clock, identityOK("S-1-5-21-1"))
+	h.Ident = &fileident.Cache{Lookup: lk}
+
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "game.exe", "path": path, "pid": 9, "title": "g", "idle_s": 0,
+	}))
+	f := peekFact(t, q)
+	if f.Data.Publisher == nil || *f.Data.Publisher != "CN=Vendor" {
+		t.Fatalf("publisher=%v", f.Data.Publisher)
+	}
+	if f.Data.Sha256 == nil || *f.Data.Sha256 != hash {
+		t.Fatalf("sha256=%v", f.Data.Sha256)
+	}
+	seq, _, _, _ := q.Peek()
+	_ = q.Ack(seq)
+
+	// Cache hit on second sample (same size/mtime).
+	clock.advance(15 * time.Second)
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "game.exe", "path": path, "pid": 9, "title": "g", "idle_s": 0,
+	}))
+	if lk.hashCalls != 1 || lk.pubCalls != 1 {
+		t.Fatalf("cache miss: hashCalls=%d pubCalls=%d", lk.hashCalls, lk.pubCalls)
+	}
+	seq, _, _, _ = q.Peek()
+	_ = q.Ack(seq)
+
+	// Unsigned: empty publisher, still has AppLocker hash; sample not dropped.
+	lk.pub = ""
+	lk.hash = "0x" + strings.Repeat("cd", 32)
+	time.Sleep(10 * time.Millisecond)
+	if err := os.WriteFile(path, []byte("v2-longer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(path, time.Now(), time.Now())
+	clock.advance(15 * time.Second)
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "game.exe", "path": path, "pid": 9, "title": "g", "idle_s": 0,
+	}))
+	f = peekFact(t, q)
+	if f.Data.Publisher == nil || *f.Data.Publisher != "" {
+		t.Fatalf("unsigned publisher=%v", f.Data.Publisher)
+	}
+	if f.Data.Sha256 == nil || *f.Data.Sha256 != lk.hash {
+		t.Fatalf("unsigned sha256=%v", f.Data.Sha256)
+	}
+	seq, _, _, _ = q.Peek()
+	_ = q.Ack(seq)
+
+	// Vanished file: still enqueue exe sample with empty enrichment.
+	gone := filepath.Join(dir, "gone.exe")
+	clock.advance(15 * time.Second)
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "gone.exe", "path": gone, "pid": 10, "title": "x", "idle_s": 0,
+	}))
+	f = peekFact(t, q)
+	if f.Data.Exe == nil || *f.Data.Exe != "gone.exe" {
+		t.Fatalf("vanished must not drop sample: %+v", f.Data)
+	}
+	if f.Data.Publisher == nil || *f.Data.Publisher != "" || f.Data.Sha256 == nil || *f.Data.Sha256 != "" {
+		t.Fatalf("vanished enrichment=%+v", f.Data)
+	}
+}
+
+func TestHandler_EnrichSanitizesAndTimeout(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.exe")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	q := openQueue(t)
+	clock := &fakeClock{now: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	h := newHandler(t, q, clock, identityOK("S-1-5-21-1"))
+
+	longPub := strings.Repeat("A", 600)
+	lk := &stubLookup{hash: "not-a-valid-applocker-hash", pub: longPub}
+	h.Ident = &fileident.Cache{Lookup: lk}
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "app.exe", "path": path, "pid": 1, "title": "a", "idle_s": 0,
+	}))
+	f := peekFact(t, q)
+	if f.Data.Publisher == nil || utf8.RuneCountInString(*f.Data.Publisher) != 512 {
+		t.Fatalf("publisher runes=%v", f.Data.Publisher)
+	}
+	if f.Data.Sha256 == nil || *f.Data.Sha256 != "" {
+		t.Fatalf("invalid hash must be emptied, got %v", f.Data.Sha256)
+	}
+	seq, _, _, _ := q.Peek()
+	_ = q.Ack(seq)
+
+	slow := &slowLookup{hash: "0x" + strings.Repeat("ef", 32), pub: "CN=Slow"}
+	h = newHandler(t, q, clock, identityOK("S-1-5-21-1"))
+	h.Ident = &fileident.Cache{Lookup: slow}
+	h.EnrichTimeout = 40 * time.Millisecond
+	clock.advance(15 * time.Second)
+	start := time.Now()
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "app.exe", "path": path, "pid": 1, "title": "a", "idle_s": 0,
+	}))
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("enrich blocked too long: %s", time.Since(start))
+	}
+	f = peekFact(t, q)
+	if f.Data.Exe == nil || *f.Data.Exe != "app.exe" {
+		t.Fatalf("timeout must not drop sample: %+v", f.Data)
+	}
+	if f.Data.Publisher == nil || *f.Data.Publisher != "" || f.Data.Sha256 == nil || *f.Data.Sha256 != "" {
+		t.Fatalf("timeout enrichment=%+v", f.Data)
+	}
+	seq, _, _, _ = q.Peek()
+	_ = q.Ack(seq)
+
+	hang := &hangIdentLookup{block: make(chan struct{})}
+	t.Cleanup(func() { close(hang.block) })
+	h = newHandler(t, q, clock, identityOK("S-1-5-21-1"))
+	h.Ident = &fileident.Cache{Lookup: hang}
+	h.EnrichTimeout = 40 * time.Millisecond
+	clock.advance(15 * time.Second)
+	start = time.Now()
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "app.exe", "path": path, "pid": 1, "title": "a", "idle_s": 0,
+	}))
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("hung FileIdent blocked enrich: %s", time.Since(start))
+	}
+	f = peekFact(t, q)
+	if f.Data.Exe == nil || *f.Data.Exe != "app.exe" {
+		t.Fatalf("hung ident must not drop sample: %+v", f.Data)
+	}
+	if f.Data.Publisher == nil || *f.Data.Publisher != "" || f.Data.Sha256 == nil || *f.Data.Sha256 != "" {
+		t.Fatalf("hung ident enrichment=%+v", f.Data)
+	}
+	seq, _, _, _ = q.Peek()
+	_ = q.Ack(seq)
+
+	partial := &partialLookup{hash: "0x" + strings.Repeat("aa", 32), pub: "CN=Ready"}
+	h = newHandler(t, q, clock, identityOK("S-1-5-21-1"))
+	h.Ident = &fileident.Cache{Lookup: partial}
+	h.EnrichTimeout = 40 * time.Millisecond
+	clock.advance(15 * time.Second)
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "app.exe", "path": path, "pid": 1, "title": "a", "idle_s": 0,
+	}))
+	f = peekFact(t, q)
+	if f.Data.Publisher == nil || *f.Data.Publisher != "CN=Ready" {
+		t.Fatalf("completed publisher must be kept on hash timeout: %+v", f.Data)
+	}
+	if f.Data.Sha256 == nil || *f.Data.Sha256 != "" {
+		t.Fatalf("timed-out hash must be empty: %+v", f.Data)
+	}
+}
+
+type slowLookup struct {
+	hash string
+	pub  string
+}
+
+func (s *slowLookup) FileIdent(path string) (fileident.Ident, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return fileident.Ident{}, err
+	}
+	return fileident.Ident{Size: st.Size(), ModTime: st.ModTime()}, nil
+}
+
+func (s *slowLookup) FileSHA256(ctx context.Context, _ string) (string, error) {
+	<-ctx.Done()
+	return s.hash, ctx.Err()
+}
+
+func (s *slowLookup) FilePublisher(ctx context.Context, _ string) (string, error) {
+	<-ctx.Done()
+	return s.pub, ctx.Err()
+}
+
+type hangIdentLookup struct {
+	block chan struct{}
+}
+
+func (h *hangIdentLookup) FileIdent(string) (fileident.Ident, error) {
+	<-h.block
+	return fileident.Ident{}, os.ErrNotExist
+}
+
+func (h *hangIdentLookup) FileSHA256(context.Context, string) (string, error) {
+	return "", os.ErrNotExist
+}
+
+func (h *hangIdentLookup) FilePublisher(context.Context, string) (string, error) {
+	return "", os.ErrNotExist
+}
+
+type partialLookup struct {
+	hash string
+	pub  string
+}
+
+func (p *partialLookup) FileIdent(path string) (fileident.Ident, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return fileident.Ident{}, err
+	}
+	return fileident.Ident{Size: st.Size(), ModTime: st.ModTime()}, nil
+}
+
+func (p *partialLookup) FileSHA256(ctx context.Context, _ string) (string, error) {
+	<-ctx.Done()
+	return p.hash, ctx.Err()
+}
+
+func (p *partialLookup) FilePublisher(context.Context, string) (string, error) {
+	return p.pub, nil
 }

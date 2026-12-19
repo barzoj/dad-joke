@@ -204,6 +204,12 @@ func TestOpenAPI_FactsAndUsageContractShapes(t *testing.T) {
 	if !strings.Contains(factData, "ok:") {
 		t.Fatal("FactData missing ok for policy.result")
 	}
+	if !strings.Contains(factData, "publisher:") {
+		t.Fatal("FactData missing publisher for fg.sample enrichment")
+	}
+	if !strings.Contains(factData, "sha256:") {
+		t.Fatal("FactData missing sha256 (AppLocker FileHash Data) for fg.sample")
+	}
 	exeName := schemaBlock(t, agentText, "DadJoke.Common.ExeName")
 	if !strings.Contains(exeName, "maxLength: 260") {
 		t.Fatal("ExeName missing maxLength: 260 (exes item constraint)")
@@ -269,6 +275,13 @@ func TestOpenAPI_FactsAndUsageContractShapes(t *testing.T) {
 		if !strings.Contains(appUsage, "- "+req) {
 			t.Fatalf("AppUsage required missing %q", req)
 		}
+	}
+	if !strings.Contains(appUsage, "observations:") {
+		t.Fatal("AppUsage missing optional observations for enriched fg identity")
+	}
+	obs := schemaBlock(t, controlText, "AppUsageObservation")
+	if !strings.Contains(obs, "fg_seconds:") || !strings.Contains(obs, "sha256:") {
+		t.Fatal("AppUsageObservation missing fg_seconds / sha256")
 	}
 
 	factsListPath := pathBlock(t, controlText, "/v1/machines/{machine_id}/facts")

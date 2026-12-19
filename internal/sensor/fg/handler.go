@@ -18,6 +18,7 @@ import (
 	"github.com/barzoj/dad-joke/gen/go/agentapi"
 	"github.com/barzoj/dad-joke/internal/config"
 	"github.com/barzoj/dad-joke/internal/factsq"
+	"github.com/barzoj/dad-joke/internal/fileident"
 	"github.com/barzoj/dad-joke/internal/installer"
 	"github.com/barzoj/dad-joke/internal/ipc"
 	sessionfg "github.com/barzoj/dad-joke/internal/sessionagent/fg"
@@ -28,11 +29,15 @@ import (
 )
 
 const (
-	pluginID       = "fg"
-	maxExeRunes    = 260
-	maxPathRunes   = 1024
-	defaultDurSec  = 60
-	factDurMaxSec  = store.FactDurMaxSeconds
+	pluginID          = "fg"
+	maxExeRunes       = 260
+	maxPathRunes      = 1024
+	maxPublisherRunes = 512
+	defaultDurSec     = 60
+	factDurMaxSec     = store.FactDurMaxSeconds
+	// defaultEnrichTimeout bounds hash+publisher lookups so OnMessage cannot
+	// stall the IPC loop past the minimum sample interval (15s).
+	defaultEnrichTimeout = 8 * time.Second
 )
 
 // BuildEnqueuer stores immutable batch bytes with seq assigned at enqueue.
@@ -85,14 +90,19 @@ type sessionState struct {
 
 // Handler implements ipc.Handler for msg_type=fg.sample.
 type Handler struct {
-	Queue    BuildEnqueuer
-	Config   *config.Config
+	Queue      BuildEnqueuer
+	Config     *config.Config
 	ConfigPath string
-	Identity IdentityFunc
-	Interval time.Duration // sample interval for rate limit + dur_s
-	Clock    Clock
-	Zone     func(now time.Time) (iana string, offsetMinutes int32)
-	Log      Logger
+	Identity   IdentityFunc
+	Interval   time.Duration // sample interval for rate limit + dur_s
+	Clock      Clock
+	Zone       func(now time.Time) (iana string, offsetMinutes int32)
+	Log        Logger
+	// Ident enriches path → AppLocker sha256 + Authenticode publisher.
+	// Nil skips enrichment (tests); production wires fileident.Cache.
+	Ident *fileident.Cache
+	// EnrichTimeout bounds Ident lookups. Zero uses defaultEnrichTimeout.
+	EnrichTimeout time.Duration
 
 	mu       sync.Mutex
 	sessions map[uint32]*sessionState
@@ -115,6 +125,7 @@ func New(q BuildEnqueuer, identity IdentityFunc, intervalSec int) *Handler {
 		Clock:      RealClock{},
 		Zone:       tzmap.Resolve,
 		Log:        NopLogger{},
+		Ident:      &fileident.Cache{Lookup: fileident.Default()},
 		sessions:   make(map[uint32]*sessionState),
 	}
 }
@@ -124,6 +135,9 @@ func (h *Handler) Reset() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.sessions = make(map[uint32]*sessionState)
+	if h.Ident != nil {
+		h.Ident.Reset()
+	}
 }
 
 // OnMessage implements ipc.Handler.
@@ -154,7 +168,7 @@ func (h *Handler) OnMessage(ctx context.Context, sessionID uint32, msg ipc.Messa
 	if !accept {
 		return nil
 	}
-	return h.enqueue(sessionID, userSID, parsed, dur, now)
+	return h.enqueue(ctx, sessionID, userSID, parsed, dur, now)
 }
 
 func (h *Handler) now() time.Time {
@@ -353,7 +367,7 @@ func parseIdle(n json.Number) (int32, bool) {
 	return int32(i), true
 }
 
-func (h *Handler) enqueue(sessionID uint32, userSID string, a accepted, dur int32, now time.Time) error {
+func (h *Handler) enqueue(ctx context.Context, sessionID uint32, userSID string, a accepted, dur int32, now time.Time) error {
 	if h.Queue == nil {
 		return fmt.Errorf("fg: nil queue")
 	}
@@ -375,6 +389,7 @@ func (h *Handler) enqueue(sessionID uint32, userSID string, a accepted, dur int3
 	sidStr := strconv.FormatUint(uint64(sessionID), 10)
 	exe, path, title := a.Exe, a.Path, a.Title
 	pid, idle := a.PID, a.IdleS
+	publisher, sha256 := h.enrich(ctx, path)
 	_, _, err = h.Queue.EnqueueBuild(func(streamID string, seq int64, dropped factsq.Dropped) ([]byte, error) {
 		var stream openapi_types.UUID
 		if err := stream.UnmarshalText([]byte(streamID)); err != nil {
@@ -395,6 +410,13 @@ func (h *Handler) enqueue(sessionID uint32, userSID string, a accepted, dur int3
 		}
 		if path != "" {
 			fact.Data.Path = &path
+		}
+		// Always set when enrichment ran for a path (may be empty for unsigned /
+		// unavailable). Omitted when path was empty so legacy basename-only shape stays.
+		if path != "" {
+			pub, hash := publisher, sha256
+			fact.Data.Publisher = &pub
+			fact.Data.Sha256 = &hash
 		}
 		if userSID != "" {
 			fact.UserSid = &userSID
@@ -450,4 +472,80 @@ func (h *Handler) loadConfig() (config.Config, error) {
 		path = installer.DefaultPaths().ConfigPath
 	}
 	return config.LoadFile(path)
+}
+
+// enrich looks up AppLocker FileHash Data and Authenticode publisher for path.
+// Missing/vanished files, lookup errors, timeouts, or contract-invalid values
+// yield empty strings — never drop the sample.
+func (h *Handler) enrich(ctx context.Context, path string) (publisher, sha256 string) {
+	path = strings.TrimSpace(path)
+	ident := h.Ident
+	if path == "" || ident == nil {
+		return "", ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := h.EnrichTimeout
+	if timeout <= 0 {
+		timeout = defaultEnrichTimeout
+	}
+	enrichCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var mu sync.Mutex
+	var gotPub, gotHash string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if pub, err := ident.Publisher(enrichCtx, path); err == nil {
+				mu.Lock()
+				gotPub = sanitizePublisher(pub)
+				mu.Unlock()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if hash, err := ident.SHA256(enrichCtx, path); err == nil {
+				mu.Lock()
+				gotHash = sanitizeSHA256(hash)
+				mu.Unlock()
+			}
+		}()
+		wg.Wait()
+	}()
+	select {
+	case <-done:
+	case <-enrichCtx.Done():
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	return gotPub, gotHash
+}
+
+func sanitizeSHA256(hash string) string {
+	hash = strings.TrimSpace(hash)
+	if hash == "" || !fileident.ValidAppLockerHash(hash) {
+		return ""
+	}
+	if parsed, err := fileident.ParseAppLockerHash(hash); err == nil {
+		return parsed
+	}
+	return ""
+}
+
+func sanitizePublisher(pub string) string {
+	pub = strings.TrimSpace(pub)
+	if pub == "" || !utf8.ValidString(pub) {
+		return ""
+	}
+	trunc, err := usage.TruncateRunes(pub, maxPublisherRunes)
+	if err != nil {
+		return ""
+	}
+	return trunc
 }

@@ -289,11 +289,80 @@ func TestMergeApps(t *testing.T) {
 	if apps[0].Exe != "a.exe" || apps[0].Seconds != 5 || apps[0].FgSeconds != 5 {
 		t.Fatalf("a.exe = %+v", apps[0])
 	}
+	if len(apps[0].Observations) != 0 {
+		t.Fatalf("legacy basename-only must not invent observations: %+v", apps[0].Observations)
+	}
 	if apps[1].Exe != "z.exe" || apps[1].Seconds != 10 || apps[1].FgSeconds != 0 {
 		t.Fatalf("z.exe = %+v", apps[1])
 	}
 	empty := usage.MergeApps(nil)
 	if empty == nil || len(empty) != 0 {
 		t.Fatalf("empty = %#v", empty)
+	}
+}
+
+func TestBuildDeltas_AndMerge_EnrichedFg(t *testing.T) {
+	t.Parallel()
+	ts := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	hash1 := "0x" + strings.Repeat("aa", 32)
+	hash2 := "0x" + strings.Repeat("bb", 32)
+	path := `C:\Games\game.exe`
+	pub := "CN=Vendor"
+	deltas, err := usage.BuildDeltas([]usage.SampleInput{
+		{Kind: "proc.sample", DurS: 60, TSServer: ts, TimeZone: "UTC", Exes: []string{"game.exe"}},
+		{Kind: "fg.sample", DurS: 30, TSServer: ts, TimeZone: "UTC", Exe: "game.exe", Path: path, Publisher: pub, SHA256: hash1},
+		{Kind: "fg.sample", DurS: 45, TSServer: ts, TimeZone: "UTC", Exe: "game.exe", Path: path, Publisher: pub, SHA256: hash2},
+		{Kind: "fg.sample", DurS: 10, TSServer: ts, TimeZone: "UTC", Exe: "game.exe"}, // legacy basename-only
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buckets := make([]struct {
+		Bucket  string
+		Seconds int64
+	}, 0, len(deltas))
+	for _, d := range deltas {
+		buckets = append(buckets, struct {
+			Bucket  string
+			Seconds int64
+		}{Bucket: d.Bucket, Seconds: d.Seconds})
+	}
+	apps := usage.MergeApps(buckets)
+	if len(apps) != 1 {
+		t.Fatalf("apps=%+v", apps)
+	}
+	row := apps[0]
+	if row.Exe != "game.exe" || row.Seconds != 60 || row.FgSeconds != 85 {
+		t.Fatalf("totals=%+v", row)
+	}
+	if len(row.Observations) != 2 {
+		t.Fatalf("observations=%+v", row.Observations)
+	}
+	// Sorted by sha256; both identities preserved; mid-day hash change summed.
+	got := map[string]int64{}
+	for _, o := range row.Observations {
+		if o.Path != path || o.Publisher != pub {
+			t.Fatalf("obs=%+v", o)
+		}
+		got[o.SHA256] = o.FgSeconds
+	}
+	if got[hash1] != 30 || got[hash2] != 45 {
+		t.Fatalf("got=%v", got)
+	}
+}
+
+func TestFgBucket_LegacyAndEnriched(t *testing.T) {
+	t.Parallel()
+	if got := usage.FgBucket("a.exe", "", "", ""); got != "fg:a.exe" {
+		t.Fatalf("legacy=%q", got)
+	}
+	enriched := usage.FgBucket("a.exe", `C:\a.exe`, "CN=X", "0xab")
+	exe, path, pub, hash, ok := usage.ParseFgBucket(enriched)
+	if !ok || exe != "a.exe" || path != `C:\a.exe` || pub != "CN=X" || hash != "0xab" {
+		t.Fatalf("parse=%q %q %q %q ok=%v", exe, path, pub, hash, ok)
+	}
+	exe, path, pub, hash, ok = usage.ParseFgBucket("fg:legacy.exe")
+	if !ok || exe != "legacy.exe" || path != "" || pub != "" || hash != "" {
+		t.Fatalf("legacy parse=%q %q %q %q", exe, path, pub, hash)
 	}
 }

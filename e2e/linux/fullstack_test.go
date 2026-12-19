@@ -1024,3 +1024,330 @@ func TestTC16_HealthzOK(t *testing.T) {
 		t.Fatalf("body=%s", raw)
 	}
 }
+
+// TestUsageBinaryMetadata_Issue139 covers enriched fg.sample metadata through
+// usage/facts HTTP+MCP and AppLocker binary_name assign_policy validation.
+func TestUsageBinaryMetadata_Issue139(t *testing.T) {
+	st := openStore(t)
+	base := startLiveServer(t, st)
+
+	emailA := "meta-a-" + uuid.NewString()[:8] + "@example.com"
+	pass := "E2e!pass-" + uuid.NewString()[:8]
+	sessionA := registerLogin(t, base, emailA, pass, "tenant-meta-a-"+uuid.NewString()[:8])
+	patA := issuePAT(t, base, sessionA)
+	mcpA := mcpConnect(t, base, patA)
+	created := decodeToolJSON(t, callTool(t, mcpA, "manage_agent_tokens", map[string]any{
+		"action": "create", "name": "agent-meta",
+	})).(map[string]any)
+	agentTok, _ := created["token"].(string)
+	if !strings.HasPrefix(agentTok, "dj_agt_") {
+		t.Fatalf("agent token: %v", created)
+	}
+
+	emailB := "meta-b-" + uuid.NewString()[:8] + "@example.com"
+	sessionB := registerLogin(t, base, emailB, pass, "tenant-meta-b-"+uuid.NewString()[:8])
+	patB := issuePAT(t, base, sessionB)
+	mcpB := mcpConnect(t, base, patB)
+
+	machineID := uuid.NewString()
+	code, _ := heartbeat(t, base, agentTok, machineID, 0)
+	if code != http.StatusOK {
+		t.Fatalf("heartbeat: %d", code)
+	}
+
+	sentAt := time.Now().UTC().Truncate(time.Second)
+	streamID := uuid.NewString()
+	hash1 := "0x" + strings.Repeat("11", 32)
+	hash2 := "0x" + strings.Repeat("22", 32)
+	path := `C:\Program Files\Games\game.exe`
+	pub := "O=EXAMPLE CORPORATION, L=REDMOND, S=WASHINGTON, C=US"
+	usageDate := sentAt.UTC().Format("2006-01-02")
+	fromQ := sentAt.Add(-time.Minute).UTC().Format(time.RFC3339)
+	toQ := sentAt.Add(time.Minute).UTC().Format(time.RFC3339)
+
+	// Signed binary with path/publisher/sha256 + unsigned + mid-day hash change + legacy.
+	factsBody := map[string]any{
+		"machine_id": machineID, "stream_id": streamID, "seq": 1,
+		"sent_at": sentAt.Format(time.RFC3339), "time_zone": "UTC", "utc_offset_minutes": 0,
+		"facts": []any{
+			map[string]any{
+				"ts": sentAt.Format(time.RFC3339), "kind": "proc.sample", "plugin": "e2e", "dur_s": 60,
+				"data": map[string]any{"exes": []any{"game.exe", "chat.exe"}},
+			},
+			map[string]any{
+				"ts": sentAt.Format(time.RFC3339), "kind": "fg.sample", "plugin": "e2e", "dur_s": 30,
+				"data": map[string]any{
+					"exe": "game.exe", "path": path, "publisher": pub, "sha256": hash1,
+					"pid": 1, "title": "Game", "idle_s": 0,
+				},
+			},
+			map[string]any{
+				"ts": sentAt.Format(time.RFC3339), "kind": "fg.sample", "plugin": "e2e", "dur_s": 40,
+				"data": map[string]any{
+					"exe": "game.exe", "path": path, "publisher": pub, "sha256": hash2,
+					"pid": 1, "title": "Game", "idle_s": 0,
+				},
+			},
+			map[string]any{
+				"ts": sentAt.Format(time.RFC3339), "kind": "fg.sample", "plugin": "e2e", "dur_s": 15,
+				"data": map[string]any{
+					"exe": "chat.exe", "path": `C:\Apps\chat.exe`, "publisher": "", "sha256": "0x" + strings.Repeat("33", 32),
+					"pid": 2, "title": "Chat", "idle_s": 0,
+				},
+			},
+			map[string]any{
+				"ts": sentAt.Format(time.RFC3339), "kind": "fg.sample", "plugin": "e2e", "dur_s": 10,
+				"data": map[string]any{"exe": "legacy.exe", "pid": 3, "title": "L", "idle_s": 0},
+			},
+		},
+	}
+	code, raw := postJSON(t, http.MethodPost, base+"/v1/facts", agentTok, factsBody)
+	if code != http.StatusOK {
+		t.Fatalf("POST facts: %d %s", code, raw)
+	}
+	var ack map[string]any
+	_ = json.Unmarshal(raw, &ack)
+	if ack["duplicate"] != false {
+		t.Fatalf("ack=%v", ack)
+	}
+	code, raw = postJSON(t, http.MethodPost, base+"/v1/facts", agentTok, factsBody)
+	if code != http.StatusOK {
+		t.Fatalf("POST facts replay: %d %s", code, raw)
+	}
+	_ = json.Unmarshal(raw, &ack)
+	if ack["duplicate"] != true {
+		t.Fatalf("replay must be idempotent: %v", ack)
+	}
+
+	unsignedPath := `C:\Apps\chat.exe`
+	unsignedHash := "0x" + strings.Repeat("33", 32)
+
+	code, raw = postJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/usage?date="+usageDate, patA, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET usage: %d %s", code, raw)
+	}
+	var usage map[string]any
+	if err := json.Unmarshal(raw, &usage); err != nil {
+		t.Fatal(err)
+	}
+	assertIssue139Usage(t, usage, path, pub, hash1, hash2, unsignedPath, unsignedHash)
+
+	usageTool := decodeToolJSON(t, callTool(t, mcpA, "get_usage", map[string]any{
+		"machine_id": machineID, "date": usageDate,
+	})).(map[string]any)
+	assertIssue139Usage(t, usageTool, path, pub, hash1, hash2, unsignedPath, unsignedHash)
+
+	code, raw = postJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/facts?from="+url.QueryEscape(fromQ)+"&to="+url.QueryEscape(toQ)+"&kind=fg.sample", patA, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET facts: %d %s", code, raw)
+	}
+	var factPage map[string]any
+	_ = json.Unmarshal(raw, &factPage)
+	assertIssue139Facts(t, factPage, path, pub, hash1, hash2, unsignedPath, unsignedHash)
+
+	factsTool := decodeToolJSON(t, callTool(t, mcpA, "list_facts", map[string]any{
+		"machine_id": machineID, "from": fromQ, "to": toQ, "kind": "fg.sample",
+	})).(map[string]any)
+	assertIssue139Facts(t, factsTool, path, pub, hash1, hash2, unsignedPath, unsignedHash)
+
+	// Cross-tenant isolation.
+	code, raw = postJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/usage?date="+usageDate, patB, nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("cross-tenant usage want 404, got %d %s", code, raw)
+	}
+	if res := callTool(t, mcpB, "get_usage", map[string]any{"machine_id": machineID, "date": usageDate}); !res.IsError {
+		t.Fatal("tenant B get_usage should fail")
+	}
+
+	childSID := "S-1-5-21-1-2-3-1001"
+	pubOnly := callTool(t, mcpA, "assign_policy", map[string]any{
+		"machine_id": machineID, "expected_version": 0, "profile_ids": []string{},
+		"preview": true,
+		"overrides": []any{
+			map[string]any{
+				"definition_id": "builtin:applocker.block_exe",
+				"state":         "enabled",
+				"params": map[string]any{
+					"sid": childSID, "mode": "enforce", "publisher": pub,
+				},
+			},
+		},
+	})
+	if pubOnly.IsError {
+		t.Fatalf("publisher-only preview: %s", toolText(t, pubOnly))
+	}
+	pubGame := callTool(t, mcpA, "assign_policy", map[string]any{
+		"machine_id": machineID, "expected_version": 0, "profile_ids": []string{},
+		"preview": true,
+		"overrides": []any{
+			map[string]any{
+				"definition_id": "builtin:applocker.block_exe",
+				"state":         "enabled",
+				"params": map[string]any{
+					"sid": childSID, "mode": "enforce", "publisher": pub, "binary_name": "game.exe",
+				},
+			},
+		},
+	})
+	if pubGame.IsError {
+		t.Fatalf("publisher+binary preview: %s", toolText(t, pubGame))
+	}
+
+	negatives := []map[string]any{
+		{"sid": childSID, "mode": "enforce", "sha256": "0x" + strings.Repeat("ab", 32), "binary_name": "game.exe"},
+		{"sid": childSID, "mode": "enforce", "publisher": pub, "binary_name": `dir\game.exe`},
+		{"sid": childSID, "mode": "enforce", "publisher": pub, "binary_name": "foo/bar.exe"},
+		{"sid": childSID, "mode": "enforce", "publisher": pub, "binary_name": "..exe"},
+		{"sid": childSID, "mode": "enforce", "publisher": pub, "binary_name": "bad<.exe"},
+		{"sid": childSID, "mode": "enforce", "publisher": pub, "binary_name": ""},
+		{"sid": childSID, "mode": "enforce", "publisher": pub, "binary_name": "game exe"},
+	}
+	for _, preview := range []bool{true, false} {
+		for i, params := range negatives {
+			res := callTool(t, mcpA, "assign_policy", map[string]any{
+				"machine_id": machineID, "expected_version": 0, "profile_ids": []string{},
+				"preview": preview,
+				"overrides": []any{
+					map[string]any{
+						"definition_id": "builtin:applocker.block_exe",
+						"state":         "enabled",
+						"params":        params,
+					},
+				},
+			})
+			if !res.IsError {
+				t.Fatalf("MCP negative[%d] preview=%v should error", i, preview)
+			}
+			body := map[string]any{
+				"expected_version": 0,
+				"profile_ids":      []string{},
+				"preview":          preview,
+				"overrides": []any{
+					map[string]any{
+						"definition_id": "builtin:applocker.block_exe",
+						"state":         "enabled",
+						"params":        params,
+					},
+				},
+			}
+			code, raw = postJSON(t, http.MethodPut, base+"/v1/machines/"+machineID+"/assignment", patA, body)
+			if code != http.StatusBadRequest {
+				t.Fatalf("HTTP negative[%d] preview=%v want 400, got %d %s", i, preview, code, raw)
+			}
+		}
+	}
+}
+
+func jsonInt(t *testing.T, v any) int {
+	t.Helper()
+	n, ok := v.(float64)
+	if !ok {
+		t.Fatalf("want JSON number, got %T %v", v, v)
+	}
+	return int(n)
+}
+
+// assertIssue139Usage checks HTTP and MCP usage payloads for signed hashes,
+// unsigned identity, and legacy basename-only rows.
+func assertIssue139Usage(t *testing.T, usage map[string]any, path, pub, hash1, hash2, unsignedPath, unsignedHash string) {
+	t.Helper()
+	apps, _ := usage["apps"].([]any)
+	if len(apps) != 3 {
+		t.Fatalf("usage apps=%v", usage)
+	}
+	byExe := map[string]map[string]any{}
+	for _, a := range apps {
+		m := a.(map[string]any)
+		byExe[m["exe"].(string)] = m
+	}
+	game := byExe["game.exe"]
+	if game == nil || jsonInt(t, game["seconds"]) != 60 || jsonInt(t, game["fg_seconds"]) != 70 {
+		t.Fatalf("game usage=%v", game)
+	}
+	obs, _ := game["observations"].([]any)
+	if len(obs) != 2 {
+		t.Fatalf("game observations=%v", game["observations"])
+	}
+	obsHashes := map[string]int{}
+	for _, o := range obs {
+		om := o.(map[string]any)
+		if om["path"] != path || om["publisher"] != pub {
+			t.Fatalf("obs=%v", om)
+		}
+		sha, _ := om["sha256"].(string)
+		if sha == "" {
+			t.Fatalf("obs missing sha256: %v", om)
+		}
+		obsHashes[sha] = jsonInt(t, om["fg_seconds"])
+	}
+	if obsHashes[hash1] != 30 || obsHashes[hash2] != 40 {
+		t.Fatalf("obsHashes=%v", obsHashes)
+	}
+	chat := byExe["chat.exe"]
+	if chat == nil || jsonInt(t, chat["fg_seconds"]) != 15 {
+		t.Fatalf("chat=%v", chat)
+	}
+	chatObs, _ := chat["observations"].([]any)
+	if len(chatObs) != 1 {
+		t.Fatalf("chat obs=%v", chat["observations"])
+	}
+	chatID := chatObs[0].(map[string]any)
+	if chatID["path"] != unsignedPath || chatID["publisher"] != "" || chatID["sha256"] != unsignedHash {
+		t.Fatalf("unsigned observation identity=%v", chatID)
+	}
+	legacy := byExe["legacy.exe"]
+	if legacy == nil || jsonInt(t, legacy["fg_seconds"]) != 10 {
+		t.Fatalf("legacy=%v", legacy)
+	}
+	if _, hasObs := legacy["observations"]; hasObs {
+		if arr, _ := legacy["observations"].([]any); len(arr) != 0 {
+			t.Fatalf("legacy must not invent observations: %v", legacy)
+		}
+	}
+	// proc.sample must not inflate fg_seconds beyond the fg.sample totals above.
+	if jsonInt(t, game["seconds"]) != 60 {
+		t.Fatalf("proc seconds leaked into wrong field: %v", game)
+	}
+}
+
+// assertIssue139Facts checks HTTP and MCP fact listings for path/publisher/sha256.
+func assertIssue139Facts(t *testing.T, factPage map[string]any, path, pub, hash1, hash2, unsignedPath, unsignedHash string) {
+	t.Helper()
+	factRows, _ := factPage["facts"].([]any)
+	if len(factRows) != 4 {
+		t.Fatalf("fg facts=%v", factPage)
+	}
+	seenHash := map[string]bool{}
+	var sawUnsigned, sawLegacy bool
+	for _, row := range factRows {
+		m := row.(map[string]any)
+		exe, _ := m["exe"].(string)
+		switch exe {
+		case "game.exe":
+			if m["path"] != path || m["publisher"] != pub {
+				t.Fatalf("signed fact=%v", m)
+			}
+			sha, _ := m["sha256"].(string)
+			if sha != hash1 && sha != hash2 {
+				t.Fatalf("signed fact sha256=%v want %s or %s: %v", m["sha256"], hash1, hash2, m)
+			}
+			seenHash[sha] = true
+		case "chat.exe":
+			if m["path"] != unsignedPath || m["publisher"] != "" || m["sha256"] != unsignedHash {
+				t.Fatalf("unsigned fact identity=%v", m)
+			}
+			sawUnsigned = true
+		case "legacy.exe":
+			if _, ok := m["path"]; ok {
+				t.Fatalf("legacy fact should omit path: %v", m)
+			}
+			if _, ok := m["sha256"]; ok {
+				t.Fatalf("legacy fact should omit sha256: %v", m)
+			}
+			sawLegacy = true
+		}
+	}
+	if !seenHash[hash1] || !seenHash[hash2] || !sawUnsigned || !sawLegacy {
+		t.Fatalf("missing fact kinds hash1=%v hash2=%v unsigned=%v legacy=%v", seenHash[hash1], seenHash[hash2], sawUnsigned, sawLegacy)
+	}
+}

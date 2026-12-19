@@ -136,6 +136,15 @@ func (a *AgentAPI) PostFacts(ctx context.Context, req agentapi.PostFactsRequestO
 		if item.Data.Exe != nil {
 			sample.Exe = *item.Data.Exe
 		}
+		if item.Data.Path != nil {
+			sample.Path = *item.Data.Path
+		}
+		if item.Data.Publisher != nil {
+			sample.Publisher = *item.Data.Publisher
+		}
+		if item.Data.Sha256 != nil {
+			sample.SHA256 = *item.Data.Sha256
+		}
 		samples = append(samples, sample)
 	}
 
@@ -322,6 +331,8 @@ func toMachineFact(ft store.Fact) (controlapi.MachineFact, error) {
 	mf.Exes = data.Exes
 	mf.Exe = data.Exe
 	mf.Path = data.Path
+	mf.Publisher = data.Publisher
+	mf.Sha256 = data.Sha256
 	mf.Pid = data.Pid
 	mf.Title = data.Title
 	mf.IdleS = data.IdleS
@@ -399,9 +410,35 @@ func (c *ControlAPI) GetMachineUsage(ctx context.Context, req controlapi.GetMach
 	apps := usage.MergeApps(buckets)
 	outApps := make([]controlapi.AppUsage, 0, len(apps))
 	for _, a := range apps {
-		outApps = append(outApps, controlapi.AppUsage{
+		row := controlapi.AppUsage{
 			Exe: a.Exe, Seconds: a.Seconds, FgSeconds: a.FgSeconds,
-		})
+		}
+		if len(a.Observations) > 0 {
+			obs := make([]controlapi.AppUsageObservation, 0, len(a.Observations))
+			for _, o := range a.Observations {
+				item := controlapi.AppUsageObservation{FgSeconds: o.FgSeconds}
+				if o.Path != "" {
+					p := o.Path
+					item.Path = &p
+				}
+				if o.Publisher != "" {
+					p := o.Publisher
+					item.Publisher = &p
+				}
+				if o.SHA256 != "" {
+					h := o.SHA256
+					item.Sha256 = &h
+				}
+				// Preserve empty publisher on unsigned binaries that still have path/hash.
+				if o.Publisher == "" && (o.Path != "" || o.SHA256 != "") {
+					empty := ""
+					item.Publisher = &empty
+				}
+				obs = append(obs, item)
+			}
+			row.Observations = &obs
+		}
+		outApps = append(outApps, row)
 	}
 	return controlapi.GetMachineUsage200JSONResponse{
 		Date:     req.Params.Date,

@@ -154,6 +154,23 @@ func optionalString(params map[string]any, key string) (string, bool, error) {
 	return s, true, nil
 }
 
+// optionalBinaryName keeps a provided value untrimmed so CheckBinaryName can
+// reject whitespace and empty-when-provided. Omitted / nil is treated as unset.
+func optionalBinaryName(params map[string]any, field string) (string, error) {
+	v, ok := params["binary_name"]
+	if !ok || v == nil {
+		return "", nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", emitFail(field, "binary_name must be a string")
+	}
+	if s == "" || strings.TrimSpace(s) == "" {
+		return "", emitFail(field, "binary_name must not be empty")
+	}
+	return s, nil
+}
+
 func emptyDoc() map[string]any {
 	return map[string]any{
 		"schema":  1,

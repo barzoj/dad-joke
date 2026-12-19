@@ -39,6 +39,7 @@ func TestIPC_RoundTripFgSample(t *testing.T) {
 	h.Clock = clock
 	h.Zone = func(time.Time) (string, int32) { return "UTC", 0 }
 	h.Interval = 15 * time.Second
+	h.Ident = nil // IPC contract only; Windows enrichment uses real PowerShell lookups
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

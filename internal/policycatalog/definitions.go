@@ -75,6 +75,11 @@ func Builtins() []store.PolicyDefinition {
 						"type":        "string",
 						"description": "AppLocker PublisherName (Authenticode subject)",
 					},
+					"binary_name": map[string]any{
+						"type":        "string",
+						"description": "Optional AppLocker BinaryName for a publisher rule (default \"*\"; requires publisher)",
+						"default":     "*",
+					},
 					"path": map[string]any{
 						"type":        "string",
 						"description": "Optional FilePathCondition; must not be user-writable as the only condition",
@@ -109,6 +114,7 @@ func Builtins() []store.PolicyDefinition {
 							"properties": map[string]any{
 								"sha256":           map[string]any{"type": "string"},
 								"publisher":        map[string]any{"type": "string"},
+								"binary_name":      map[string]any{"type": "string", "description": "Optional AppLocker BinaryName (default \"*\"; requires publisher)"},
 								"path":             map[string]any{"type": "string"},
 								"source_file_name": map[string]any{"type": "string"},
 							},

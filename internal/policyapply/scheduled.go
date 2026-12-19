@@ -627,7 +627,7 @@ func (l *Loop) terminateMatching(ctx context.Context, rt *scheduledRuntime, bloc
 }
 
 // processMayMatchRules is a cheap prefilter before AppLocker hash/publisher I/O.
-// Path matches and SourceFileName basename gates avoid hashing unrelated images.
+// Path matches and SourceFileName / BinaryName basename gates avoid hashing unrelated images.
 func processMayMatchRules(path string, rules []policy.AppLockerRule) bool {
 	base := winImageBase(path)
 	for _, r := range rules {
@@ -640,6 +640,15 @@ func processMayMatchRules(path string, rules []policy.AppLockerRule) bool {
 		hasPub := strings.TrimSpace(r.Publisher) != ""
 		if !hasHash && !hasPub {
 			continue
+		}
+		if bn := policy.NormalizeBinaryName(r.BinaryName); hasPub && bn != "*" {
+			if strings.EqualFold(base, bn) {
+				return true
+			}
+			// Publisher+binary gate: other images from same publisher need not be hashed.
+			if !hasHash {
+				continue
+			}
 		}
 		if src := strings.TrimSpace(r.SourceFileName); src != "" {
 			if strings.EqualFold(base, src) {
@@ -688,9 +697,14 @@ func ruleMatchesProcessCached(h Host, rt *scheduledRuntime, p HostProcess, r pol
 	}
 	if want := strings.TrimSpace(r.Publisher); want != "" {
 		got, err := cachedFilePublisher(h, rt, path)
-		if err == nil && strings.EqualFold(strings.TrimSpace(got), want) {
+		if err != nil || !strings.EqualFold(strings.TrimSpace(got), want) {
+			return false
+		}
+		bn := policy.NormalizeBinaryName(r.BinaryName)
+		if bn == "*" || strings.EqualFold(winImageBase(path), bn) {
 			return true
 		}
+		return false
 	}
 	return false
 }
@@ -724,6 +738,9 @@ func cachedFileSHA256(h Host, rt *scheduledRuntime, path string) (string, error)
 	}
 	rt.mu.Lock()
 	ent := rt.identCache[key]
+	if ent.size != id.Size || ent.modNano != mod {
+		ent = cachedFileIdent{}
+	}
 	ent.size = id.Size
 	ent.modNano = mod
 	ent.hash = hash
@@ -755,6 +772,9 @@ func cachedFilePublisher(h Host, rt *scheduledRuntime, path string) (string, err
 	}
 	rt.mu.Lock()
 	ent := rt.identCache[key]
+	if ent.size != id.Size || ent.modNano != mod {
+		ent = cachedFileIdent{}
+	}
 	ent.size = id.Size
 	ent.modNano = mod
 	ent.pub = pub

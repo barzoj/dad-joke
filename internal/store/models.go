@@ -204,7 +204,7 @@ type Fact struct {
 type UsageDelta struct {
 	Date     string // YYYY-MM-DD in the batch's time zone
 	TimeZone string
-	Bucket   string // "app:<exe>" or "fg:<exe>"
+	Bucket   string // "app:<exe>", "fg:<exe>", or enriched "fg:<exe>\x1f<path>\x1f<publisher>\x1f<sha256>"
 	Seconds  int64
 }
 

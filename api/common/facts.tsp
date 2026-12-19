@@ -26,7 +26,8 @@ using TypeSpec.Http;
  * here for clients):
  * - `session.state`: `session_id`, `username`, `state`
  * - `proc.sample`: `exes` (may be empty)
- * - `fg.sample`: `exe`, `pid`, `title`, `idle_s`; optional `path`
+ * - `fg.sample`: `exe`, `pid`, `title`, `idle_s`; optional `path`,
+ *   `publisher`, `sha256` (AppLocker FileHash Data)
  * - `queue.dropped`: `dropped_batches`, `dropped_bytes`
  * - `session.restarted`: optional markers only (no required data members);
  *   supervisors typically include `session_id` when known
@@ -117,6 +118,22 @@ model FactData {
   /** Full path of the foreground executable (optional on `fg.sample`). */
   @maxLength(1024)
   path?: string;
+
+  /**
+   * Authenticode `SignerCertificate.Subject` for the foreground binary
+   * (optional on `fg.sample`). Empty string when unsigned or unavailable.
+   */
+  @maxLength(512)
+  publisher?: string;
+
+  /**
+   * AppLocker FileHash Data for the foreground binary (optional on `fg.sample`):
+   * `0x` + 64 hex from `Get-AppLockerFileInformation` / `.Hash.HashData`.
+   * This is **not** raw file-content SHA-256 — it matches AppLocker deny rules 1:1.
+   * Empty string when unavailable.
+   */
+  @maxLength(66)
+  sha256?: string;
 
   /** Process id (required for `fg.sample`; ≥ 0). */
   @minValue(0)
@@ -239,6 +256,34 @@ model FactsAck {
   duplicate: boolean;
 }
 
+/**
+ * One distinct foreground binary identity observed for an app on a local day.
+ * Used so server-side quota evaluation can match by path, publisher, or
+ * AppLocker sha256 even when a binary updates mid-day (new hash) or two
+ * binaries share a basename. `sha256` is AppLocker FileHash Data
+ * (`0x` + 64 hex), not raw content SHA-256.
+ */
+@friendlyName("AppUsageObservation")
+model AppUsageObservation {
+  /** Full executable path when known. */
+  @maxLength(1024)
+  path?: string;
+
+  /** Authenticode publisher subject when known (empty when unsigned). */
+  @maxLength(512)
+  publisher?: string;
+
+  /**
+   * AppLocker FileHash Data (`0x` + 64 hex). NOT raw file-content SHA-256.
+   */
+  @maxLength(66)
+  sha256?: string;
+
+  /** Foreground seconds attributed to this exact identity (≥ 0). */
+  @minValue(0)
+  fg_seconds: int64;
+}
+
 /** Per-app usage totals for one machine-local calendar day. */
 @friendlyName("AppUsage")
 model AppUsage {
@@ -252,6 +297,13 @@ model AppUsage {
   /** Foreground seconds attributed to this app (≥ 0). */
   @minValue(0)
   fg_seconds: int64;
+
+  /**
+   * Per-identity foreground observations for this exe (optional).
+   * Absent or empty when only legacy basename-only aggregates exist.
+   * Sorted by path, then publisher, then sha256.
+   */
+  observations?: AppUsageObservation[];
 }
 
 /** ControlAPI response for one machine-local day of usage. */
@@ -319,6 +371,17 @@ model MachineFact {
   /** Full path of the foreground executable (`fg.sample`). */
   @maxLength(1024)
   path?: string;
+
+  /** Authenticode publisher subject (`fg.sample`). */
+  @maxLength(512)
+  publisher?: string;
+
+  /**
+   * AppLocker FileHash Data (`0x` + 64 hex) for the foreground binary
+   * (`fg.sample`). NOT raw file-content SHA-256.
+   */
+  @maxLength(66)
+  sha256?: string;
 
   /** Process id (`fg.sample`). */
   @minValue(0)
