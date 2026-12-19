@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -356,27 +358,109 @@ Write-Output $rule.Conditions.FileHashCondition.FileHash.Data
 	return hash
 }
 
-func focusProcessWindow(t *testing.T, pid uint32) {
+// focusProcessWindow brings the target PID's main window to the foreground
+// from *inside* the interactive console session. Session-0 PowerShell cannot
+// SetForegroundWindow across session boundaries (SearchHost often keeps focus).
+func focusProcessWindow(t *testing.T, sessionID, pid uint32) {
 	t.Helper()
-	_, _ = powershell(t, fmt.Sprintf(`
-$ErrorActionPreference='SilentlyContinue'
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public class QuotaFgShow {
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+	if sessionID == 0 || pid == 0 {
+		return
+	}
+	script := ensureQuotaFocusScript(t)
+	ps := `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
+	args := []string{
+		"-NoProfile",
+		"-WindowStyle", "Hidden",
+		"-ExecutionPolicy", "Bypass",
+		"-File", script,
+		"-TargetPid", fmt.Sprintf("%d", pid),
+	}
+	// Soft: focus is best-effort while waiting for fg.sample; do not fail the test
+	// if the short-lived helper races with window creation.
+	if _, _, err := e2eLaunchInSessionWait(t, sessionID, ps, args, 15*time.Second); err != nil {
+		t.Logf("in-session focus helper for pid=%d: %v", pid, err)
+	}
 }
-"@
-$p = Get-Process -Id %d
-if (-not $p) { exit 0 }
-$h = $p.MainWindowHandle
-if ($h -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 400; $p.Refresh(); $h = $p.MainWindowHandle }
-if ($h -ne [IntPtr]::Zero) {
-  [void][QuotaFgShow]::ShowWindow($h, 9)
-  [void][QuotaFgShow]::SetForegroundWindow($h)
-}
-`, pid))
+
+var (
+	quotaFocusScriptOnce sync.Once
+	quotaFocusScriptPath string
+	quotaFocusScriptErr  error
+)
+
+func ensureQuotaFocusScript(t *testing.T) string {
+	t.Helper()
+	quotaFocusScriptOnce.Do(func() {
+		dir := probeExeDir()
+		path := filepath.Join(dir, "quota-focus.ps1")
+		const body = "param([Parameter(Mandatory=$true)][int]$TargetPid)\r\n" +
+			"$ErrorActionPreference = 'SilentlyContinue'\r\n" +
+			"Add-Type -TypeDefinition @\"\r\n" +
+			"using System;\r\n" +
+			"using System.Runtime.InteropServices;\r\n" +
+			"public class QuotaFgFocus {\r\n" +
+			"  [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd);\r\n" +
+			"  [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);\r\n" +
+			"  [DllImport(\"user32.dll\")] public static extern bool BringWindowToTop(IntPtr hWnd);\r\n" +
+			"  [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow();\r\n" +
+			"  [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);\r\n" +
+			"  [DllImport(\"user32.dll\")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);\r\n" +
+			"  [DllImport(\"kernel32.dll\")] public static extern uint GetCurrentThreadId();\r\n" +
+			"  [DllImport(\"user32.dll\")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);\r\n" +
+			"  const int SW_RESTORE = 9;\r\n" +
+			"  const byte VK_MENU = 0x12;\r\n" +
+			"  const byte VK_ESCAPE = 0x1B;\r\n" +
+			"  const uint KEYEVENTF_KEYUP = 0x0002;\r\n" +
+			"  public static void Focus(IntPtr h) {\r\n" +
+			"    keybd_event(VK_ESCAPE, 0, 0, UIntPtr.Zero);\r\n" +
+			"    keybd_event(VK_ESCAPE, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);\r\n" +
+			"    ShowWindow(h, SW_RESTORE);\r\n" +
+			"    keybd_event(VK_MENU, 0, 0, UIntPtr.Zero);\r\n" +
+			"    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);\r\n" +
+			"    uint fgPid;\r\n" +
+			"    IntPtr fg = GetForegroundWindow();\r\n" +
+			"    uint fgTid = GetWindowThreadProcessId(fg, out fgPid);\r\n" +
+			"    uint cur = GetCurrentThreadId();\r\n" +
+			"    if (fgTid != 0 && fgTid != cur) { AttachThreadInput(cur, fgTid, true); }\r\n" +
+			"    BringWindowToTop(h);\r\n" +
+			"    SetForegroundWindow(h);\r\n" +
+			"    if (fgTid != 0 && fgTid != cur) { AttachThreadInput(cur, fgTid, false); }\r\n" +
+			"  }\r\n" +
+			"}\r\n" +
+			"\"@\r\n" +
+			"$deadline = (Get-Date).AddSeconds(8)\r\n" +
+			"$h = [IntPtr]::Zero\r\n" +
+			"while ((Get-Date) -lt $deadline) {\r\n" +
+			"  $p = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue\r\n" +
+			"  if (-not $p) { exit 0 }\r\n" +
+			"  $p.Refresh()\r\n" +
+			"  $h = $p.MainWindowHandle\r\n" +
+			"  if ($h -ne [IntPtr]::Zero) { break }\r\n" +
+			"  Start-Sleep -Milliseconds 200\r\n" +
+			"}\r\n" +
+			"if ($h -eq [IntPtr]::Zero) { exit 0 }\r\n" +
+			"[QuotaFgFocus]::Focus($h)\r\n" +
+			"try { (New-Object -ComObject WScript.Shell).AppActivate($TargetPid) | Out-Null } catch {}\r\n" +
+			"Start-Sleep -Milliseconds 150\r\n" +
+			"exit 0\r\n"
+		_, err := powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='Stop'
+New-Item -ItemType Directory -Force -Path %s | Out-Null
+`, quotePS(dir)))
+		if err != nil {
+			quotaFocusScriptErr = err
+			return
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			quotaFocusScriptErr = err
+			return
+		}
+		quotaFocusScriptPath = path
+	})
+	if quotaFocusScriptErr != nil {
+		t.Fatalf("write quota focus script: %v", quotaFocusScriptErr)
+	}
+	return quotaFocusScriptPath
 }
 
 func processImagePath(t *testing.T, pid uint32) string {
@@ -421,13 +505,13 @@ func jsonIntAny(v any) int {
 	}
 }
 
-func waitEnrichedFGSample(t *testing.T, cp *liveControlPlane, machineID, sid, exePath, wantHash string, pid uint32, since time.Time, timeout time.Duration) map[string]any {
+func waitEnrichedFGSample(t *testing.T, cp *liveControlPlane, machineID, sid, exePath, wantHash string, sessionID, pid uint32, since time.Time, timeout time.Duration) map[string]any {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	wantHash = normalizeSHA256(wantHash)
 	var last []map[string]any
 	for {
-		focusProcessWindow(t, pid)
+		focusProcessWindow(t, sessionID, pid)
 		last = cp.listFGFacts(t, machineID, since.Add(-time.Minute), time.Now().Add(time.Minute))
 		for _, f := range last {
 			if f["kind"] != "fg.sample" {
