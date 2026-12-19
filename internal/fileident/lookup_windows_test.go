@@ -63,7 +63,7 @@ func TestPlatform_FileSHA256_MissingAndNonPE(t *testing.T) {
 	defer cancel()
 
 	missing := filepath.Join(t.TempDir(), "gone.exe")
-	if _, err := fileident.Platform{}.FileSHA256(ctx, missing); err == nil {
+	if _, err := (fileident.Platform{}).FileSHA256(ctx, missing); err == nil {
 		t.Fatal("missing path must error")
 	}
 
@@ -71,7 +71,7 @@ func TestPlatform_FileSHA256_MissingAndNonPE(t *testing.T) {
 	if err := os.WriteFile(nonPE, []byte("not a pe"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fileident.Platform{}.FileSHA256(ctx, nonPE); err == nil {
+	if _, err := (fileident.Platform{}).FileSHA256(ctx, nonPE); err == nil {
 		t.Fatal("non-PE path must not yield a valid AppLocker hash")
 	}
 }
