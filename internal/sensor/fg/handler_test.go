@@ -425,12 +425,12 @@ func (s *stubLookup) FileIdent(path string) (fileident.Ident, error) {
 	return fileident.Ident{Size: st.Size(), ModTime: st.ModTime()}, nil
 }
 
-func (s *stubLookup) FileSHA256(string) (string, error) {
+func (s *stubLookup) FileSHA256(context.Context, string) (string, error) {
 	s.hashCalls++
 	return s.hash, s.hashErr
 }
 
-func (s *stubLookup) FilePublisher(string) (string, error) {
+func (s *stubLookup) FilePublisher(context.Context, string) (string, error) {
 	s.pubCalls++
 	return s.pub, s.pubErr
 }
@@ -508,4 +508,74 @@ func TestHandler_EnrichmentCacheAndSoftFail(t *testing.T) {
 	if f.Data.Publisher == nil || *f.Data.Publisher != "" || f.Data.Sha256 == nil || *f.Data.Sha256 != "" {
 		t.Fatalf("vanished enrichment=%+v", f.Data)
 	}
+}
+
+func TestHandler_EnrichSanitizesAndTimeout(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.exe")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	q := openQueue(t)
+	clock := &fakeClock{now: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	h := newHandler(t, q, clock, identityOK("S-1-5-21-1"))
+
+	longPub := strings.Repeat("A", 600)
+	lk := &stubLookup{hash: "not-a-valid-applocker-hash", pub: longPub}
+	h.Ident = &fileident.Cache{Lookup: lk}
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "app.exe", "path": path, "pid": 1, "title": "a", "idle_s": 0,
+	}))
+	f := peekFact(t, q)
+	if f.Data.Publisher == nil || utf8.RuneCountInString(*f.Data.Publisher) != 512 {
+		t.Fatalf("publisher runes=%v", f.Data.Publisher)
+	}
+	if f.Data.Sha256 == nil || *f.Data.Sha256 != "" {
+		t.Fatalf("invalid hash must be emptied, got %v", f.Data.Sha256)
+	}
+	seq, _, _, _ := q.Peek()
+	_ = q.Ack(seq)
+
+	slow := &slowLookup{hash: "0x" + strings.Repeat("ef", 32), pub: "CN=Slow"}
+	h.Ident = &fileident.Cache{Lookup: slow}
+	h.EnrichTimeout = 40 * time.Millisecond
+	clock.advance(15 * time.Second)
+	start := time.Now()
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "app.exe", "path": path, "pid": 1, "title": "a", "idle_s": 0,
+	}))
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("enrich blocked too long: %s", time.Since(start))
+	}
+	f = peekFact(t, q)
+	if f.Data.Exe == nil || *f.Data.Exe != "app.exe" {
+		t.Fatalf("timeout must not drop sample: %+v", f.Data)
+	}
+	if f.Data.Publisher == nil || *f.Data.Publisher != "" || f.Data.Sha256 == nil || *f.Data.Sha256 != "" {
+		t.Fatalf("timeout enrichment=%+v", f.Data)
+	}
+}
+
+type slowLookup struct {
+	hash string
+	pub  string
+}
+
+func (s *slowLookup) FileIdent(path string) (fileident.Ident, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return fileident.Ident{}, err
+	}
+	return fileident.Ident{Size: st.Size(), ModTime: st.ModTime()}, nil
+}
+
+func (s *slowLookup) FileSHA256(ctx context.Context, _ string) (string, error) {
+	<-ctx.Done()
+	return s.hash, ctx.Err()
+}
+
+func (s *slowLookup) FilePublisher(ctx context.Context, _ string) (string, error) {
+	<-ctx.Done()
+	return s.pub, ctx.Err()
 }

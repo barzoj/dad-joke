@@ -6,6 +6,7 @@
 package fileident
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,9 +24,9 @@ type Ident struct {
 type Lookup interface {
 	FileIdent(path string) (Ident, error)
 	// FileSHA256 returns AppLocker FileHash Data (0x + 64 hex).
-	FileSHA256(path string) (string, error)
+	FileSHA256(ctx context.Context, path string) (string, error)
 	// FilePublisher returns Authenticode SignerCertificate.Subject, or "".
-	FilePublisher(path string) (string, error)
+	FilePublisher(ctx context.Context, path string) (string, error)
 }
 
 type entry struct {
@@ -46,9 +47,12 @@ type Cache struct {
 }
 
 // SHA256 returns a cached or freshly looked-up AppLocker FileHash Data.
-func (c *Cache) SHA256(path string) (string, error) {
+func (c *Cache) SHA256(ctx context.Context, path string) (string, error) {
 	if c == nil || c.Lookup == nil {
 		return "", errNoLookup
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	id, err := c.Lookup.FileIdent(path)
 	if err != nil {
@@ -67,8 +71,11 @@ func (c *Cache) SHA256(path string) (string, error) {
 	}
 	c.mu.Unlock()
 
-	hash, err := c.Lookup.FileSHA256(path)
+	hash, err := c.Lookup.FileSHA256(ctx, path)
 	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	c.mu.Lock()
@@ -87,9 +94,12 @@ func (c *Cache) SHA256(path string) (string, error) {
 }
 
 // Publisher returns a cached or freshly looked-up Authenticode subject.
-func (c *Cache) Publisher(path string) (string, error) {
+func (c *Cache) Publisher(ctx context.Context, path string) (string, error) {
 	if c == nil || c.Lookup == nil {
 		return "", errNoLookup
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	id, err := c.Lookup.FileIdent(path)
 	if err != nil {
@@ -108,8 +118,11 @@ func (c *Cache) Publisher(path string) (string, error) {
 	}
 	c.mu.Unlock()
 
-	pub, err := c.Lookup.FilePublisher(path)
+	pub, err := c.Lookup.FilePublisher(ctx, path)
 	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	c.mu.Lock()

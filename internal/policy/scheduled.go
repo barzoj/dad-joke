@@ -70,25 +70,28 @@ func CheckAppLockerRule(r AppLockerRule, field string) error {
 }
 
 // CheckBinaryName validates optional AppLocker BinaryName.
-// Empty is allowed (treated as "*"). Non-empty requires publisher.
+// Empty (omitted) is allowed and treated as "*". A provided-but-blank value is rejected.
+// Non-empty requires publisher.
 func CheckBinaryName(binaryName string, hasPublisher bool, field string) error {
-	bn := strings.TrimSpace(binaryName)
-	if bn == "" {
+	if binaryName == "" {
 		return nil
+	}
+	if strings.TrimSpace(binaryName) == "" {
+		return fail(field, "binary_name must not be empty")
 	}
 	if !hasPublisher {
 		return fail(field, "binary_name requires publisher")
 	}
-	if strings.ContainsAny(bn, `/\`) || strings.Contains(bn, "..") {
+	if strings.ContainsAny(binaryName, `/\`) || strings.Contains(binaryName, "..") {
 		return fail(field, "binary_name must not contain path separators or ..")
 	}
-	if strings.ContainsAny(bn, " \t\r\n") {
+	if strings.ContainsAny(binaryName, " \t\r\n") {
 		return fail(field, "binary_name must not contain whitespace")
 	}
-	if strings.ContainsAny(bn, `<>&"'`) {
+	if strings.ContainsAny(binaryName, `<>&"'`) {
 		return fail(field, "binary_name contains invalid XML characters")
 	}
-	if !binaryNameRE.MatchString(bn) {
+	if !binaryNameRE.MatchString(binaryName) {
 		return fail(field, "binary_name must be \"*\" or a clean executable filename")
 	}
 	return nil

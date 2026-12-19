@@ -1,9 +1,11 @@
 package fileident_test
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,12 +30,12 @@ func (c *countingLookup) FileIdent(path string) (fileident.Ident, error) {
 	return fileident.Ident{Size: st.Size(), ModTime: st.ModTime()}, nil
 }
 
-func (c *countingLookup) FileSHA256(string) (string, error) {
+func (c *countingLookup) FileSHA256(context.Context, string) (string, error) {
 	c.hashCalls.Add(1)
 	return c.hash, c.hashErr
 }
 
-func (c *countingLookup) FilePublisher(string) (string, error) {
+func (c *countingLookup) FilePublisher(context.Context, string) (string, error) {
 	c.pubCalls.Add(1)
 	return c.pub, c.pubErr
 }
@@ -51,19 +53,20 @@ func TestCache_HitAvoidsRedundantCalls(t *testing.T) {
 	}
 	c := &fileident.Cache{Lookup: lk}
 
-	h1, err := c.SHA256(path)
+	ctx := context.Background()
+	h1, err := c.SHA256(ctx, path)
 	if err != nil || h1 != lk.hash {
 		t.Fatalf("hash1=%q err=%v", h1, err)
 	}
-	p1, err := c.Publisher(path)
+	p1, err := c.Publisher(ctx, path)
 	if err != nil || p1 != "CN=Test" {
 		t.Fatalf("pub1=%q err=%v", p1, err)
 	}
-	h2, err := c.SHA256(path)
+	h2, err := c.SHA256(ctx, path)
 	if err != nil || h2 != lk.hash {
 		t.Fatalf("hash2=%q err=%v", h2, err)
 	}
-	p2, err := c.Publisher(path)
+	p2, err := c.Publisher(ctx, path)
 	if err != nil || p2 != "CN=Test" {
 		t.Fatalf("pub2=%q err=%v", p2, err)
 	}
@@ -87,10 +90,11 @@ func TestCache_InvalidateOnSizeOrMtime(t *testing.T) {
 		pub:  "CN=Old",
 	}
 	c := &fileident.Cache{Lookup: lk}
-	if _, err := c.SHA256(path); err != nil {
+	ctx := context.Background()
+	if _, err := c.SHA256(ctx, path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Publisher(path); err != nil {
+	if _, err := c.Publisher(ctx, path); err != nil {
 		t.Fatal(err)
 	}
 
@@ -105,11 +109,11 @@ func TestCache_InvalidateOnSizeOrMtime(t *testing.T) {
 	lk.hash = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	lk.pub = "CN=New"
 
-	h, err := c.SHA256(path)
+	h, err := c.SHA256(ctx, path)
 	if err != nil || h != lk.hash {
 		t.Fatalf("hash after change=%q err=%v", h, err)
 	}
-	p, err := c.Publisher(path)
+	p, err := c.Publisher(ctx, path)
 	if err != nil || p != "CN=New" {
 		t.Fatalf("pub after change=%q err=%v", p, err)
 	}
@@ -125,7 +129,7 @@ func TestCache_MissingFile(t *testing.T) {
 	t.Parallel()
 	lk := &countingLookup{hash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
 	c := &fileident.Cache{Lookup: lk}
-	_, err := c.SHA256(filepath.Join(t.TempDir(), "gone.exe"))
+	_, err := c.SHA256(context.Background(), filepath.Join(t.TempDir(), "gone.exe"))
 	if err == nil {
 		t.Fatal("expected error for missing file")
 	}
@@ -143,7 +147,39 @@ func TestCache_LookupErrorPropagates(t *testing.T) {
 	}
 	lk := &countingLookup{hashErr: fmt.Errorf("boom")}
 	c := &fileident.Cache{Lookup: lk}
-	if _, err := c.SHA256(path); err == nil {
+	if _, err := c.SHA256(context.Background(), path); err == nil {
 		t.Fatal("expected hash error")
+	}
+}
+
+func TestParseAppLockerHash(t *testing.T) {
+	t.Parallel()
+	want := "0xab" + strings.Repeat("cd", 31)
+	got, err := fileident.ParseAppLockerHash("WARNING: ignore\n" + want + "\r\n")
+	if err != nil || got != want {
+		t.Fatalf("got=%q err=%v", got, err)
+	}
+	got, err = fileident.ParseAppLockerHash(strings.TrimPrefix(want, "0x"))
+	if err != nil || got != want {
+		t.Fatalf("bare hex got=%q err=%v", got, err)
+	}
+	if _, err := fileident.ParseAppLockerHash("not-a-hash"); err == nil {
+		t.Fatal("expected error for invalid hash")
+	}
+	if _, err := fileident.ParseAppLockerHash("0x" + strings.Repeat("zz", 32)); err == nil {
+		t.Fatal("expected error for non-hex")
+	}
+}
+
+func TestParsePublisherSubject(t *testing.T) {
+	t.Parallel()
+	if got := fileident.ParsePublisherSubject(""); got != "" {
+		t.Fatalf("unsigned=%q", got)
+	}
+	if got := fileident.ParsePublisherSubject("  CN=Vendor, O=Example  \r\n"); got != "CN=Vendor, O=Example" {
+		t.Fatalf("got=%q", got)
+	}
+	if got := fileident.ParsePublisherSubject("WARNING: x\nCN=Last\n"); got != "CN=Last" {
+		t.Fatalf("last line=%q", got)
 	}
 }

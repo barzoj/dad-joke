@@ -3,6 +3,7 @@
 package fileident
 
 import (
+	"context"
 	"fmt"
 	"os"
 )
@@ -20,12 +21,12 @@ func (Platform) FileIdent(path string) (Ident, error) {
 }
 
 // FileSHA256 is unavailable off Windows.
-func (Platform) FileSHA256(string) (string, error) {
+func (Platform) FileSHA256(context.Context, string) (string, error) {
 	return "", fmt.Errorf("fileident: AppLocker SHA256 is not available on this OS")
 }
 
 // FilePublisher is unavailable off Windows.
-func (Platform) FilePublisher(string) (string, error) {
+func (Platform) FilePublisher(context.Context, string) (string, error) {
 	return "", fmt.Errorf("fileident: Authenticode publisher is not available on this OS")
 }
 

@@ -29,11 +29,15 @@ import (
 )
 
 const (
-	pluginID       = "fg"
-	maxExeRunes    = 260
-	maxPathRunes   = 1024
-	defaultDurSec  = 60
-	factDurMaxSec  = store.FactDurMaxSeconds
+	pluginID          = "fg"
+	maxExeRunes       = 260
+	maxPathRunes      = 1024
+	maxPublisherRunes = 512
+	defaultDurSec     = 60
+	factDurMaxSec     = store.FactDurMaxSeconds
+	// defaultEnrichTimeout bounds hash+publisher lookups so OnMessage cannot
+	// stall the IPC loop past the minimum sample interval (15s).
+	defaultEnrichTimeout = 8 * time.Second
 )
 
 // BuildEnqueuer stores immutable batch bytes with seq assigned at enqueue.
@@ -97,6 +101,8 @@ type Handler struct {
 	// Ident enriches path → AppLocker sha256 + Authenticode publisher.
 	// Nil skips enrichment (tests); production wires fileident.Cache.
 	Ident *fileident.Cache
+	// EnrichTimeout bounds Ident lookups. Zero uses defaultEnrichTimeout.
+	EnrichTimeout time.Duration
 
 	mu       sync.Mutex
 	sessions map[uint32]*sessionState
@@ -162,7 +168,7 @@ func (h *Handler) OnMessage(ctx context.Context, sessionID uint32, msg ipc.Messa
 	if !accept {
 		return nil
 	}
-	return h.enqueue(sessionID, userSID, parsed, dur, now)
+	return h.enqueue(ctx, sessionID, userSID, parsed, dur, now)
 }
 
 func (h *Handler) now() time.Time {
@@ -361,7 +367,7 @@ func parseIdle(n json.Number) (int32, bool) {
 	return int32(i), true
 }
 
-func (h *Handler) enqueue(sessionID uint32, userSID string, a accepted, dur int32, now time.Time) error {
+func (h *Handler) enqueue(ctx context.Context, sessionID uint32, userSID string, a accepted, dur int32, now time.Time) error {
 	if h.Queue == nil {
 		return fmt.Errorf("fg: nil queue")
 	}
@@ -383,7 +389,7 @@ func (h *Handler) enqueue(sessionID uint32, userSID string, a accepted, dur int3
 	sidStr := strconv.FormatUint(uint64(sessionID), 10)
 	exe, path, title := a.Exe, a.Path, a.Title
 	pid, idle := a.PID, a.IdleS
-	publisher, sha256 := h.enrich(path)
+	publisher, sha256 := h.enrich(ctx, path)
 	_, _, err = h.Queue.EnqueueBuild(func(streamID string, seq int64, dropped factsq.Dropped) ([]byte, error) {
 		var stream openapi_types.UUID
 		if err := stream.UnmarshalText([]byte(streamID)); err != nil {
@@ -469,17 +475,60 @@ func (h *Handler) loadConfig() (config.Config, error) {
 }
 
 // enrich looks up AppLocker FileHash Data and Authenticode publisher for path.
-// Missing/vanished files or lookup errors yield empty strings — never drop the sample.
-func (h *Handler) enrich(path string) (publisher, sha256 string) {
+// Missing/vanished files, lookup errors, timeouts, or contract-invalid values
+// yield empty strings — never drop the sample.
+func (h *Handler) enrich(ctx context.Context, path string) (publisher, sha256 string) {
 	path = strings.TrimSpace(path)
 	if path == "" || h.Ident == nil {
 		return "", ""
 	}
-	if pub, err := h.Ident.Publisher(path); err == nil {
-		publisher = pub
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if hash, err := h.Ident.SHA256(path); err == nil {
-		sha256 = hash
+	timeout := h.EnrichTimeout
+	if timeout <= 0 {
+		timeout = defaultEnrichTimeout
 	}
+	enrichCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if pub, err := h.Ident.Publisher(enrichCtx, path); err == nil {
+			publisher = sanitizePublisher(pub)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if hash, err := h.Ident.SHA256(enrichCtx, path); err == nil {
+			sha256 = sanitizeSHA256(hash)
+		}
+	}()
+	wg.Wait()
 	return publisher, sha256
+}
+
+func sanitizeSHA256(hash string) string {
+	hash = strings.TrimSpace(hash)
+	if hash == "" || !fileident.ValidAppLockerHash(hash) {
+		return ""
+	}
+	if parsed, err := fileident.ParseAppLockerHash(hash); err == nil {
+		return parsed
+	}
+	return ""
+}
+
+func sanitizePublisher(pub string) string {
+	pub = strings.TrimSpace(pub)
+	if pub == "" || !utf8.ValidString(pub) {
+		return ""
+	}
+	trunc, err := usage.TruncateRunes(pub, maxPublisherRunes)
+	if err != nil {
+		return ""
+	}
+	return trunc
 }

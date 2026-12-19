@@ -57,7 +57,7 @@ func emitAppLockerBlockExe(params map[string]any) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	binaryName, _, err := optionalString(params, "binary_name")
+	binaryName, err := optionalBinaryName(params, "params.binary_name")
 	if err != nil {
 		return nil, err
 	}

@@ -45,7 +45,7 @@ func parseScheduledAppBlockJSON(e scheduledAppBlockJSON, field string) (Schedule
 		out.Rules[i] = AppLockerRule{
 			SHA256:         strings.TrimSpace(r.SHA256),
 			Publisher:      strings.TrimSpace(r.Publisher),
-			BinaryName:     strings.TrimSpace(r.BinaryName),
+			BinaryName:     r.BinaryName,
 			Path:           strings.TrimSpace(r.Path),
 			SourceFileName: strings.TrimSpace(r.SourceFileName),
 		}

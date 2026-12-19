@@ -103,6 +103,30 @@ func TestEmit_BinaryNameNegatives(t *testing.T) {
 			},
 			want: "binary_name",
 		},
+		{
+			name: "empty_when_provided",
+			params: map[string]any{
+				"sid": childSID, "mode": "enforce", "publisher": pub,
+				"binary_name": "",
+			},
+			want: "binary_name",
+		},
+		{
+			name: "whitespace",
+			params: map[string]any{
+				"sid": childSID, "mode": "enforce", "publisher": pub,
+				"binary_name": "game exe",
+			},
+			want: "binary_name",
+		},
+		{
+			name: "dotdot",
+			params: map[string]any{
+				"sid": childSID, "mode": "enforce", "publisher": pub,
+				"binary_name": "..exe",
+			},
+			want: "binary_name",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

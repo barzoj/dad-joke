@@ -1273,7 +1273,10 @@ func TestUsageBinaryMetadata_Issue139(t *testing.T) {
 		{"sid": childSID, "mode": "enforce", "sha256": "0x" + strings.Repeat("ab", 32), "binary_name": "game.exe"},
 		{"sid": childSID, "mode": "enforce", "publisher": pub, "binary_name": `dir\game.exe`},
 		{"sid": childSID, "mode": "enforce", "publisher": pub, "binary_name": "foo/bar.exe"},
+		{"sid": childSID, "mode": "enforce", "publisher": pub, "binary_name": "..exe"},
 		{"sid": childSID, "mode": "enforce", "publisher": pub, "binary_name": "bad<.exe"},
+		{"sid": childSID, "mode": "enforce", "publisher": pub, "binary_name": ""},
+		{"sid": childSID, "mode": "enforce", "publisher": pub, "binary_name": "game exe"},
 	}
 	for _, preview := range []bool{true, false} {
 		for i, params := range negatives {
@@ -1289,7 +1292,23 @@ func TestUsageBinaryMetadata_Issue139(t *testing.T) {
 				},
 			})
 			if !res.IsError {
-				t.Fatalf("negative[%d] preview=%v should error", i, preview)
+				t.Fatalf("MCP negative[%d] preview=%v should error", i, preview)
+			}
+			body := map[string]any{
+				"expected_version": 0,
+				"profile_ids":      []string{},
+				"preview":          preview,
+				"overrides": []any{
+					map[string]any{
+						"definition_id": "builtin:applocker.block_exe",
+						"state":         "enabled",
+						"params":        params,
+					},
+				},
+			}
+			code, raw = postJSON(t, http.MethodPut, base+"/v1/machines/"+machineID+"/assignment", patA, body)
+			if code != http.StatusBadRequest {
+				t.Fatalf("HTTP negative[%d] preview=%v want 400, got %d %s", i, preview, code, raw)
 			}
 		}
 	}

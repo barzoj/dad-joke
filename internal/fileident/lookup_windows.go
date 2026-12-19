@@ -3,6 +3,7 @@
 package fileident
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"syscall"
 	"time"
 )
+
+const platformLookupTimeout = 30 * time.Second
 
 // Platform is the production Windows Lookup using AppLocker / Authenticode.
 type Platform struct{}
@@ -25,43 +28,37 @@ func (Platform) FileIdent(path string) (Ident, error) {
 }
 
 // FileSHA256 returns AppLocker FileHash Data (0x + 64 hex), not content SHA-256.
-func (Platform) FileSHA256(path string) (string, error) {
+func (Platform) FileSHA256(ctx context.Context, path string) (string, error) {
 	script := fmt.Sprintf(
 		`$ErrorActionPreference='Stop'; $fi=Get-AppLockerFileInformation -Path %s; foreach($h in @($fi.Hash)){ $d=[string]$h.HashData; if($d){ Write-Output $d; break } }`,
 		powershellQuote(path),
 	)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := withLookupTimeout(ctx)
 	defer cancel()
 	out, err := runHiddenPowerShell(ctx, script)
 	if err != nil {
 		return "", err
 	}
-	hash := strings.TrimSpace(out)
-	if hash == "" {
-		return "", fmt.Errorf("no AppLocker SHA256 for %s", path)
-	}
-	if idx := strings.IndexAny(hash, "\r\n"); idx >= 0 {
-		hash = strings.TrimSpace(hash[:idx])
-	}
-	if !strings.HasPrefix(strings.ToLower(hash), "0x") {
-		hash = "0x" + hash
+	hash, err := ParseAppLockerHash(out)
+	if err != nil {
+		return "", fmt.Errorf("no AppLocker SHA256 for %s: %w", path, err)
 	}
 	return hash, nil
 }
 
 // FilePublisher returns Authenticode SignerCertificate.Subject, or "".
-func (Platform) FilePublisher(path string) (string, error) {
+func (Platform) FilePublisher(ctx context.Context, path string) (string, error) {
 	script := fmt.Sprintf(
 		`$ErrorActionPreference='SilentlyContinue'; $s=Get-AuthenticodeSignature -FilePath %s; if($s -and $s.SignerCertificate){ $s.SignerCertificate.Subject }`,
 		powershellQuote(path),
 	)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := withLookupTimeout(ctx)
 	defer cancel()
 	out, err := runHiddenPowerShell(ctx, script)
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(out), nil
+	return ParsePublisherSubject(out), nil
 }
 
 // Default returns the platform Lookup.
@@ -71,9 +68,28 @@ func powershellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
+func withLookupTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, platformLookupTimeout)
+}
+
 func runHiddenPowerShell(ctx context.Context, script string) (string, error) {
 	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script) // #nosec G204
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return stdout.String(), fmt.Errorf("%w: %s", err, msg)
+		}
+		return stdout.String(), err
+	}
+	return stdout.String(), nil
 }

@@ -165,10 +165,10 @@ func parseRulesParam(raw any) ([]policy.AppLockerRule, error) {
 		} else if ok {
 			r.Publisher = v
 		}
-		if v, ok, err := optionalString(m, "binary_name"); err != nil {
+		if bn, err := optionalBinaryName(m, field+".binary_name"); err != nil {
 			return nil, err
-		} else if ok {
-			r.BinaryName = v
+		} else {
+			r.BinaryName = bn
 		}
 		if v, ok, err := optionalString(m, "path"); err != nil {
 			return nil, err

@@ -57,6 +57,16 @@ func TestCheckAppLockerRule_BinaryName(t *testing.T) {
 			rule:    policy.AppLockerRule{Publisher: pub, BinaryName: `game<.exe`},
 			wantErr: "binary_name",
 		},
+		{
+			name:    "binary_empty_when_provided",
+			rule:    policy.AppLockerRule{Publisher: pub, BinaryName: "   "},
+			wantErr: "binary_name",
+		},
+		{
+			name:    "binary_leading_whitespace",
+			rule:    policy.AppLockerRule{Publisher: pub, BinaryName: " game.exe"},
+			wantErr: "binary_name",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
