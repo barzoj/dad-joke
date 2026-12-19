@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"time"
 
@@ -191,10 +192,10 @@ func (c *ControlAPI) dailyAppQuotaStatus(ctx context.Context, tenantID, machineI
 	for _, r := range rows {
 		item := controlapi.DailyAppQuotaStatus{
 			Sid:              r.SID,
-			LimitMinutes:     int32(r.LimitMinutes),
+			LimitMinutes:     clampInt32(r.LimitMinutes),
 			UsedSeconds:      r.UsedSeconds,
 			RemainingSeconds: r.RemainingSeconds,
-			WarnMinutes:      int32(r.WarnMinutes),
+			WarnMinutes:      clampInt32(r.WarnMinutes),
 			State:            controlapi.DailyAppQuotaStatusState(r.State),
 			LocalDate:        r.LocalDate,
 		}
@@ -209,6 +210,16 @@ func (c *ControlAPI) dailyAppQuotaStatus(ctx context.Context, tenantID, machineI
 		out = append(out, item)
 	}
 	return &out
+}
+
+func clampInt32(n int) int32 {
+	if n > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if n < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(n) // #nosec G115 -- clamped to int32 range above
 }
 
 func machineZone(m *store.Machine) *time.Location {

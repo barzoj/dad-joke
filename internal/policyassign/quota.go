@@ -2,6 +2,7 @@ package policyassign
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -14,7 +15,10 @@ import (
 	"github.com/barzoj/dad-joke/internal/policyresolve"
 	"github.com/barzoj/dad-joke/internal/schedule"
 	"github.com/barzoj/dad-joke/internal/store"
+	"github.com/barzoj/dad-joke/internal/usage"
 )
+
+const quotaEvalMaxAttempts = 5
 
 // EvaluateAndRecompile evaluates today's daily-app quotas for one machine,
 // persists stamp changes in QuotaStateStore (never Assignments().Put), and
@@ -52,69 +56,92 @@ func (s *Service) EvaluateAndRecompile(ctx context.Context, tenantID, machineID 
 	localDate := local.Format("2006-01-02")
 	weekday := local.Weekday()
 
-	usageRows, err := s.Store.Usage().ListByMachine(ctx, tenantID, machineID, localDate)
+	obs, fromFacts, err := s.loadQuotaObservations(ctx, tenantID, machineID, localDate, loc, now)
 	if err != nil {
 		return err
 	}
-	obs := observationsFromUsage(usageRows)
 
-	prevRows, err := s.Store.QuotaStates().ListByMachine(ctx, tenantID, machineID)
-	if err != nil {
-		return err
-	}
-	prevBySID := make(map[string]store.QuotaState, len(prevRows))
-	for _, row := range prevRows {
-		prevBySID[row.SID] = row
-	}
-
-	stampDirty := false
-	active := make(map[string]struct{}, len(cfgs))
-	for _, cfg := range cfgs {
-		active[cfg.SID] = struct{}{}
-		used := appquota.UsedSeconds(obs, cfg.Rules)
-		prev := appquota.Stamp{}
-		if row, ok := prevBySID[cfg.SID]; ok {
-			prev = appquota.Stamp{BlockedDate: row.BlockedDate, WarnDate: row.WarnDate}
+	var lastConflict error
+	for attempt := 0; attempt < quotaEvalMaxAttempts; attempt++ {
+		prevRows, err := s.Store.QuotaStates().ListByMachine(ctx, tenantID, machineID)
+		if err != nil {
+			return err
 		}
-		res := appquota.Evaluate(cfg, used, localDate, weekday, prev)
-		if res.StampChanged {
-			stampDirty = true
-			if err := s.persistStamp(ctx, tenantID, machineID, cfg.SID, res.Stamp, now); err != nil {
+		prevBySID := make(map[string]store.QuotaState, len(prevRows))
+		for _, row := range prevRows {
+			prevBySID[row.SID] = row
+		}
+
+		conflict := false
+		active := make(map[string]struct{}, len(cfgs))
+		for _, cfg := range cfgs {
+			active[cfg.SID] = struct{}{}
+			used := appquota.UsedSeconds(observationsForSID(obs, cfg.SID, fromFacts), cfg.Rules)
+			prev := appquota.Stamp{}
+			var expected int64
+			if row, ok := prevBySID[cfg.SID]; ok {
+				prev = appquota.Stamp{BlockedDate: row.BlockedDate, WarnDate: row.WarnDate}
+				expected = row.Version
+			}
+			res := appquota.Evaluate(cfg, used, localDate, weekday, prev)
+			if res.StampChanged {
+				if err := s.persistStampCAS(ctx, tenantID, machineID, cfg.SID, res.Stamp, now, expected); err != nil {
+					if errors.Is(err, store.ErrConflict) {
+						conflict = true
+						lastConflict = err
+						break
+					}
+					return err
+				}
+			}
+		}
+		if conflict {
+			continue
+		}
+
+		for _, row := range prevRows {
+			if _, ok := active[row.SID]; ok {
+				continue
+			}
+			if err := s.Store.QuotaStates().DeleteIfVersion(ctx, tenantID, machineID, row.SID, row.Version); err != nil {
+				if errors.Is(err, store.ErrConflict) {
+					conflict = true
+					lastConflict = err
+					break
+				}
 				return err
 			}
 		}
-	}
-
-	for _, row := range prevRows {
-		if _, ok := active[row.SID]; ok {
+		if conflict {
 			continue
 		}
-		stampDirty = true
-		if err := s.Store.QuotaStates().Delete(ctx, tenantID, machineID, row.SID); err != nil {
-			return err
-		}
+		lastConflict = nil
+		break
+	}
+	if lastConflict != nil {
+		return lastConflict
 	}
 
-	if !stampDirty {
-		return nil
-	}
+	// Always recompile after a successful stamp pass. A CAS retry may have
+	// persisted stamps on an earlier attempt even when the last attempt saw
+	// no further stamp change; writePolicyIfChanged is a semantic no-op.
 	rev := &store.PolicySourceRev{AssignmentVersion: as.Version}
 	_, _, err = s.writePolicyWithRetry(ctx, tenantID, machineID, as.ProfileIDs, as.Overrides, as.Vars, rev)
 	return err
 }
 
-func (s *Service) persistStamp(ctx context.Context, tenantID, machineID, sid string, st appquota.Stamp, now time.Time) error {
+func (s *Service) persistStampCAS(ctx context.Context, tenantID, machineID, sid string, st appquota.Stamp, now time.Time, expected int64) error {
 	if st.BlockedDate == "" && st.WarnDate == "" {
-		return s.Store.QuotaStates().Delete(ctx, tenantID, machineID, sid)
+		return s.Store.QuotaStates().DeleteIfVersion(ctx, tenantID, machineID, sid, expected)
 	}
-	return s.Store.QuotaStates().Put(ctx, &store.QuotaState{
+	return s.Store.QuotaStates().CompareAndSwap(ctx, &store.QuotaState{
 		TenantID:    tenantID,
 		MachineID:   machineID,
 		SID:         sid,
 		BlockedDate: st.BlockedDate,
 		WarnDate:    st.WarnDate,
 		UpdatedAt:   now.UTC(),
-	})
+	}, expected)
 }
 
 func (s *Service) loadQuotaStamps(ctx context.Context, tenantID, machineID string) (map[string]policyresolve.QuotaStamp, error) {
@@ -159,6 +186,106 @@ func observationsFromUsage(rows []store.UsageDaily) []appquota.Observation {
 		}{Bucket: r.Bucket, Seconds: r.Seconds})
 	}
 	return appquota.ObservationsFromUsage(tmp)
+}
+
+func observationsForSID(obs []appquota.Observation, sid string, fromFacts bool) []appquota.Observation {
+	if !fromFacts {
+		return obs
+	}
+	out := make([]appquota.Observation, 0, len(obs))
+	for _, o := range obs {
+		if o.UserSID == "" || strings.EqualFold(o.UserSID, sid) {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// loadQuotaObservations prefers today's fg.sample facts (SID-aware) and falls
+// back to machine-wide usage_daily when no facts exist (unit tests / usage-only).
+func (s *Service) loadQuotaObservations(ctx context.Context, tenantID, machineID, localDate string, loc *time.Location, now time.Time) ([]appquota.Observation, bool, error) {
+	if loc == nil {
+		loc = time.UTC
+	}
+	fromFacts, err := s.observationsFromFacts(ctx, tenantID, machineID, localDate, loc, now)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(fromFacts) > 0 {
+		return fromFacts, true, nil
+	}
+	usageRows, err := s.Store.Usage().ListByMachine(ctx, tenantID, machineID, localDate)
+	if err != nil {
+		return nil, false, err
+	}
+	return observationsFromUsage(usageRows), false, nil
+}
+
+type fgFactData struct {
+	Exe       string `json:"exe"`
+	Path      string `json:"path"`
+	Publisher string `json:"publisher"`
+	SHA256    string `json:"sha256"`
+}
+
+func (s *Service) observationsFromFacts(ctx context.Context, tenantID, machineID, localDate string, loc *time.Location, now time.Time) ([]appquota.Observation, error) {
+	if s.Store.Facts() == nil {
+		return nil, nil
+	}
+	start := time.Date(now.In(loc).Year(), now.In(loc).Month(), now.In(loc).Day(), 0, 0, 0, 0, loc).Add(-24 * time.Hour)
+	end := start.Add(72 * time.Hour)
+	var out []appquota.Observation
+	cursor := ""
+	for {
+		page, err := s.Store.Facts().List(ctx, store.FactQuery{
+			TenantID:  tenantID,
+			MachineID: machineID,
+			Kind:      "fg.sample",
+			From:      start.UTC(),
+			To:        end.UTC(),
+			Limit:     100,
+			Cursor:    cursor,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, ft := range page.Facts {
+			if ft.DurS <= 0 {
+				continue
+			}
+			ts := ft.TSServer
+			if ts.IsZero() {
+				ts = ft.TS
+			}
+			tz := strings.TrimSpace(ft.TimeZone)
+			date := ts.In(loc).Format("2006-01-02")
+			if tz != "" {
+				if d, err := usage.LocalDate(ts, tz); err == nil {
+					date = d
+				}
+			}
+			if date != localDate {
+				continue
+			}
+			var data fgFactData
+			if len(ft.Data) > 0 {
+				_ = json.Unmarshal(ft.Data, &data)
+			}
+			out = append(out, appquota.Observation{
+				Exe:       data.Exe,
+				Path:      data.Path,
+				Publisher: data.Publisher,
+				SHA256:    data.SHA256,
+				UserSID:   ft.UserSID,
+				FgSeconds: int64(ft.DurS),
+			})
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		cursor = page.NextCursor
+	}
+	return out, nil
 }
 
 // extractQuotaConfigs walks profiles then overrides with the same overlay

@@ -405,25 +405,25 @@ func parseFragment(raw json.RawMessage) (fragment, error) {
 // overlayQuotaStamps injects durable blocked_date / warn_date into daily
 // quota emit params so ReconcileAll preserves active stamps.
 func overlayQuotaStamps(definitionID string, params map[string]any, stamps map[string]QuotaStamp) map[string]any {
-	if definitionID != policycatalog.IDAppLockerDailyAppQuota || len(stamps) == 0 {
+	if definitionID != policycatalog.IDAppLockerDailyAppQuota {
 		return params
 	}
+	// blocked_date / warn_date are server-owned. Strip any assignment-supplied
+	// values, then overlay durable quota_states stamps for this SID.
+	out := cloneParams(params)
+	delete(out, "blocked_date")
+	delete(out, "warn_date")
 	sid, _ := params["sid"].(string)
 	sid = strings.TrimSpace(sid)
 	st, ok := stamps[sid]
 	if !ok {
-		return params
+		return out
 	}
-	out := cloneParams(params)
 	if st.BlockedDate != "" {
 		out["blocked_date"] = st.BlockedDate
-	} else {
-		delete(out, "blocked_date")
 	}
 	if st.WarnDate != "" {
 		out["warn_date"] = st.WarnDate
-	} else {
-		delete(out, "warn_date")
 	}
 	return out
 }

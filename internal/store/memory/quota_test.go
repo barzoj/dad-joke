@@ -92,4 +92,32 @@ func TestQuotaStateStore_GetPutListDelete(t *testing.T) {
 	if err := qs.Delete(ctx, "t", "m", ""); !errors.Is(err, store.ErrInvalid) {
 		t.Fatalf("delete invalid: %v", err)
 	}
+
+	cas := &store.QuotaState{
+		TenantID: "t", MachineID: "m", SID: "S-1-5-21-1-2-3-1003",
+		BlockedDate: "2026-12-19", UpdatedAt: at,
+	}
+	if err := qs.CompareAndSwap(ctx, cas, 0); err != nil {
+		t.Fatal(err)
+	}
+	if cas.Version != 1 {
+		t.Fatalf("insert version=%d", cas.Version)
+	}
+	if err := qs.CompareAndSwap(ctx, cas, 0); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("duplicate insert: %v", err)
+	}
+	cas.BlockedDate = ""
+	cas.WarnDate = "2026-12-19"
+	if err := qs.CompareAndSwap(ctx, cas, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := qs.CompareAndSwap(ctx, cas, 1); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("stale cas: %v", err)
+	}
+	if err := qs.DeleteIfVersion(ctx, "t", "m", "S-1-5-21-1-2-3-1003", 1); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("stale delete: %v", err)
+	}
+	if err := qs.DeleteIfVersion(ctx, "t", "m", "S-1-5-21-1-2-3-1003", 2); err != nil {
+		t.Fatal(err)
+	}
 }

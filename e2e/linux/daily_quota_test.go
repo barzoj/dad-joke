@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/barzoj/dad-joke/internal/policycatalog"
 	"github.com/barzoj/dad-joke/internal/policyassign"
+	"github.com/barzoj/dad-joke/internal/policycatalog"
 	"github.com/google/uuid"
 )
 
@@ -87,7 +87,8 @@ func TestDailyAppQuota_Issue140(t *testing.T) {
 			"facts": []any{
 				map[string]any{
 					"ts": ts.Format(time.RFC3339), "kind": "fg.sample", "plugin": "e2e", "dur_s": dur,
-					"data": data,
+					"user_sid": quotaChildSID,
+					"data":     data,
 				},
 			},
 		}
@@ -137,7 +138,7 @@ func TestDailyAppQuota_Issue140(t *testing.T) {
 		t.Helper()
 		res := callTool(t, mcpA, "assign_policy", map[string]any{
 			"machine_id": machineID, "expected_version": expected, "profile_ids": []string{},
-			"preview": true,
+			"preview":   true,
 			"overrides": []any{quotaOverride(params)},
 		})
 		if !res.IsError {
@@ -256,6 +257,26 @@ func TestDailyAppQuota_Issue140(t *testing.T) {
 			t.Fatalf("proc must not consume: %v", row)
 		}
 		postFG(t, 60, "game.exe", quotaPath, quotaPub, hash1)
+		// Another SID's matching foreground time must not consume this quota.
+		ts := clock().UTC()
+		other := map[string]any{
+			"machine_id": machineID, "stream_id": streamID, "seq": nextSeq(),
+			"sent_at": ts.Format(time.RFC3339), "time_zone": "UTC", "utc_offset_minutes": 0,
+			"facts": []any{
+				map[string]any{
+					"ts": ts.Format(time.RFC3339), "kind": "fg.sample", "plugin": "e2e", "dur_s": 120,
+					"user_sid": "S-1-5-21-1-2-3-1002",
+					"data": map[string]any{
+						"exe": "game.exe", "pid": 1, "title": "game.exe", "idle_s": 0,
+						"path": quotaPath, "publisher": quotaPub, "sha256": hash1,
+					},
+				},
+			},
+		}
+		code, raw := postJSON(t, http.MethodPost, base+"/v1/facts", agentTok, other)
+		if code != http.StatusOK {
+			t.Fatalf("POST other-SID fg: %d %s", code, raw)
+		}
 		row = quotaRow(t)
 		if jsonInt(t, row["used_seconds"]) != 60 {
 			t.Fatalf("fg used=%v", row)
@@ -444,7 +465,7 @@ func TestDailyAppQuota_Issue140(t *testing.T) {
 		assign(t, int32(av), false, []any{
 			quotaOverride(map[string]any{
 				"sid": quotaChildSID, "limit_minutes": 1, "warn_minutes": 0,
-				"days": []any{"mo", "tu", "we", "th", "fr"},
+				"days":  []any{"mo", "tu", "we", "th", "fr"},
 				"rules": []any{map[string]any{"publisher": quotaPub, "binary_name": "game.exe"}},
 			}),
 			map[string]any{
@@ -517,6 +538,18 @@ func TestDailyAppQuota_Issue140(t *testing.T) {
 		row = quotaRow(t)
 		if row["state"] == "exhausted" && row["blocked_date"] != nil {
 			t.Fatalf("status still exhausted after rollover: %v", row)
+		}
+		code, raw = postJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/policy", patA, nil)
+		if code != http.StatusOK {
+			t.Fatalf("ControlAPI GET policy after rollover: %d %s", code, raw)
+		}
+		_ = json.Unmarshal(raw, &pol)
+		qs = extrasQuotas(t, pol["document"])
+		if len(qs) != 1 {
+			t.Fatalf("control policy quotas after rollover: %v", qs)
+		}
+		if _, ok := qs[0].(map[string]any)["blocked_date"]; ok {
+			t.Fatalf("ControlAPI GET policy kept stale blocked_date: %v", qs[0])
 		}
 		code, _ = heartbeat(t, base, agentTok, machineID, 0)
 		if code != http.StatusOK {

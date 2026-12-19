@@ -3,7 +3,6 @@
 package appquota
 
 import (
-	"path/filepath"
 	"strings"
 
 	"github.com/barzoj/dad-joke/internal/policy"
@@ -16,6 +15,7 @@ type Observation struct {
 	Path      string
 	Publisher string
 	SHA256    string
+	UserSID   string
 	FgSeconds int64
 }
 
@@ -62,12 +62,26 @@ func MatchesAny(o Observation, rules []policy.AppLockerRule) bool {
 // MatchRule reports whether a foreground observation matches one AppLocker rule.
 // Matching is OR across present conditions within a rule (hash OR publisher OR path),
 // consistent with AppLocker FileHash / FilePublisher / FilePath conditions.
+// source_file_name, when set, is an additional basename gate on hash/publisher
+// rules (path matches already identify the file).
 func MatchRule(o Observation, r policy.AppLockerRule) bool {
 	hasHash := strings.TrimSpace(r.SHA256) != ""
 	hasPub := strings.TrimSpace(r.Publisher) != ""
 	hasPath := strings.TrimSpace(r.Path) != ""
 	if !hasHash && !hasPub && !hasPath {
 		return false
+	}
+	if hasPath && pathMatches(o.Path, r.Path) {
+		return true
+	}
+	if src := strings.TrimSpace(r.SourceFileName); src != "" && (hasHash || hasPub) {
+		base := basename(o.Path)
+		if base == "" {
+			base = basename(o.Exe)
+		}
+		if !strings.EqualFold(base, src) {
+			return false
+		}
 	}
 	if hasHash && hashesEqual(o.SHA256, r.SHA256) {
 		return true
@@ -77,9 +91,6 @@ func MatchRule(o Observation, r policy.AppLockerRule) bool {
 		if bn == "*" || strings.EqualFold(basename(o.Exe), bn) || strings.EqualFold(basename(o.Path), bn) {
 			return true
 		}
-	}
-	if hasPath && pathMatches(o.Path, r.Path) {
-		return true
 	}
 	// Basename-only legacy fg buckets: match publisher+binary when path/hash absent.
 	if hasPub && o.Path == "" && o.SHA256 == "" && o.Publisher == "" {
@@ -114,7 +125,10 @@ func basename(p string) string {
 		return ""
 	}
 	p = strings.ReplaceAll(p, "/", `\`)
-	return filepath.Base(p)
+	if i := strings.LastIndex(p, `\`); i >= 0 {
+		return p[i+1:]
+	}
+	return p
 }
 
 // pathMatches implements AppLocker-style path matching with `*` wildcards

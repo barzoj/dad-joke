@@ -28,6 +28,7 @@ type StoreWriter interface {
 	Machines() store.MachineStore
 	QuotaStates() store.QuotaStateStore
 	Usage() store.UsageStore
+	Facts() store.FactStore
 }
 
 // Service compiles and persists assignments. policies is a derived document:

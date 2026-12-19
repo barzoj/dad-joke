@@ -42,6 +42,15 @@ func TestMatchRule_HashPublisherPath(t *testing.T) {
 	if MatchRule(obs, policy.AppLockerRule{}) {
 		t.Fatal("empty rule")
 	}
+	if MatchRule(obs, policy.AppLockerRule{Publisher: "O=Contoso, C=US", SourceFileName: "other.exe"}) {
+		t.Fatal("source_file_name must gate publisher match")
+	}
+	if !MatchRule(obs, policy.AppLockerRule{Publisher: "O=Contoso, C=US", SourceFileName: "game.exe"}) {
+		t.Fatal("source_file_name + publisher")
+	}
+	if MatchRule(obs, policy.AppLockerRule{SHA256: hash, SourceFileName: "other.exe"}) {
+		t.Fatal("source_file_name must gate hash match")
+	}
 }
 
 func TestMatchRule_LegacyBasenameRequiresEvidence(t *testing.T) {

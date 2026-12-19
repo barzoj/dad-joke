@@ -193,3 +193,72 @@ func TestPut_PreviewKeepsExistingStampsInDocument(t *testing.T) {
 		t.Fatalf("preview wrote assignment: %v", err)
 	}
 }
+
+func TestPut_StripsParentSuppliedQuotaStamps(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	seed(t, st)
+	svc := &policyassign.Service{Store: st}
+	ov := quotaOverride(10)
+	ov.Params["blocked_date"] = "2026-12-19"
+	ov.Params["warn_date"] = "2026-12-19"
+	res, err := svc.Put(context.Background(), policyassign.PutInput{
+		TenantID: tenant, MachineID: machine, ExpectedVersion: 0,
+		Overrides: []store.ProfileSetting{ov},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(res.Policy.Document), `"blocked_date"`) || strings.Contains(string(res.Policy.Document), `"warn_date"`) {
+		t.Fatalf("parent stamps compiled into policy: %s", res.Policy.Document)
+	}
+}
+
+func TestEvaluateAndRecompile_IgnoresOtherSIDFacts(t *testing.T) {
+	t.Parallel()
+	st := memory.New()
+	seed(t, st)
+	now := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
+	svc := &policyassign.Service{Store: st, Now: func() time.Time { return now }}
+	if _, err := svc.Put(context.Background(), policyassign.PutInput{
+		TenantID: tenant, MachineID: machine, ExpectedVersion: 0,
+		Overrides: []store.ProfileSetting{quotaOverride(1)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(map[string]any{
+		"exe": "game.exe", "path": `C:\Games\game.exe`,
+		"publisher": "O=Contoso, C=US", "sha256": exeHash,
+	})
+	if _, err := st.Facts().InsertBatch(context.Background(), []store.Fact{{
+		TenantID: tenant, MachineID: machine, StreamID: "s", Seq: 1, Idx: 0,
+		TS: now, TSServer: now, Kind: "fg.sample", Plugin: "test",
+		UserSID: "S-1-5-21-1-2-3-1002", DurS: 120, Data: data, TimeZone: "UTC", SentAt: now,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.EvaluateAndRecompile(context.Background(), tenant, machine, time.UTC, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.QuotaStates().Get(context.Background(), tenant, machine, childSID); err != store.ErrNotFound {
+		t.Fatalf("other SID usage must not exhaust quota: %v", err)
+	}
+
+	if _, err := st.Facts().InsertBatch(context.Background(), []store.Fact{{
+		TenantID: tenant, MachineID: machine, StreamID: "s", Seq: 2, Idx: 0,
+		TS: now, TSServer: now, Kind: "fg.sample", Plugin: "test",
+		UserSID: childSID, DurS: 60, Data: data, TimeZone: "UTC", SentAt: now,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.EvaluateAndRecompile(context.Background(), tenant, machine, time.UTC, now); err != nil {
+		t.Fatal(err)
+	}
+	stamp, err := st.QuotaStates().Get(context.Background(), tenant, machine, childSID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stamp.BlockedDate != "2026-12-19" {
+		t.Fatalf("blocked_date=%s", stamp.BlockedDate)
+	}
+}

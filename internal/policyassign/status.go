@@ -54,11 +54,10 @@ func (s *Service) QuotaStatuses(ctx context.Context, tenantID, machineID string,
 	local := now.In(loc)
 	localDate := local.Format("2006-01-02")
 	weekday := local.Weekday()
-	usageRows, err := s.Store.Usage().ListByMachine(ctx, tenantID, machineID, localDate)
+	obs, fromFacts, err := s.loadQuotaObservations(ctx, tenantID, machineID, localDate, loc, now)
 	if err != nil {
 		return nil, err
 	}
-	obs := observationsFromUsage(usageRows)
 	prevRows, err := s.Store.QuotaStates().ListByMachine(ctx, tenantID, machineID)
 	if err != nil {
 		return nil, err
@@ -69,7 +68,7 @@ func (s *Service) QuotaStatuses(ctx context.Context, tenantID, machineID string,
 	}
 	out := make([]QuotaStatus, 0, len(cfgs))
 	for _, cfg := range cfgs {
-		used := appquota.UsedSeconds(obs, cfg.Rules)
+		used := appquota.UsedSeconds(observationsForSID(obs, cfg.SID, fromFacts), cfg.Rules)
 		prev := appquota.Stamp{}
 		if row, ok := prevBySID[cfg.SID]; ok {
 			prev = appquota.Stamp{BlockedDate: row.BlockedDate, WarnDate: row.WarnDate}
