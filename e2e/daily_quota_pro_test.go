@@ -79,9 +79,9 @@ func TestDailyQuotaPro_WarnKillBlockThenAllowUnrelated(t *testing.T) {
 	if gotPath := processImagePath(t, pid); !strings.EqualFold(gotPath, gui) {
 		t.Fatalf("foreground process path=%q want launched exe %q", gotPath, gui)
 	}
-	focusProcessWindow(t, sessionID, pid)
+	startQuotaFocusHelper(t, sessionID, pid)
 
-	fact := waitEnrichedFGSample(t, cp, machineID, sid, gui, hash, sessionID, pid, since, 90*time.Second)
+	fact := waitEnrichedFGSample(t, cp, machineID, sid, gui, hash, since, 90*time.Second)
 	t.Logf("enriched fg.sample path=%v publisher=%v sha256=%v dur_s=%v", fact["path"], fact["publisher"], fact["sha256"], fact["dur_s"])
 
 	localDate, _ := row["local_date"].(string)
@@ -93,7 +93,6 @@ func TestDailyQuotaPro_WarnKillBlockThenAllowUnrelated(t *testing.T) {
 	// Keep the window foreground until the server itself stamps warning, then exhaustion.
 	warnDeadline := time.Now().Add(4 * time.Minute)
 	for {
-		focusProcessWindow(t, sessionID, pid)
 		if !processAlive(t, pid) {
 			t.Fatal("foreground exe exited before server warning stamp")
 		}
@@ -123,7 +122,6 @@ func TestDailyQuotaPro_WarnKillBlockThenAllowUnrelated(t *testing.T) {
 
 	exhaustDeadline := time.Now().Add(4 * time.Minute)
 	for {
-		focusProcessWindow(t, sessionID, pid)
 		st = cp.policyStatus(t, machineID)
 		row = quotaStatusRow(t, st)
 		if row["state"] == "exhausted" {
