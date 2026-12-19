@@ -555,6 +555,27 @@ func TestHandler_EnrichSanitizesAndTimeout(t *testing.T) {
 	if f.Data.Publisher == nil || *f.Data.Publisher != "" || f.Data.Sha256 == nil || *f.Data.Sha256 != "" {
 		t.Fatalf("timeout enrichment=%+v", f.Data)
 	}
+	seq, _, _, _ = q.Peek()
+	_ = q.Ack(seq)
+
+	hang := &hangIdentLookup{block: make(chan struct{})}
+	t.Cleanup(func() { close(hang.block) })
+	h.Ident = &fileident.Cache{Lookup: hang}
+	clock.advance(15 * time.Second)
+	start = time.Now()
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "app.exe", "path": path, "pid": 1, "title": "a", "idle_s": 0,
+	}))
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("hung FileIdent blocked enrich: %s", time.Since(start))
+	}
+	f = peekFact(t, q)
+	if f.Data.Exe == nil || *f.Data.Exe != "app.exe" {
+		t.Fatalf("hung ident must not drop sample: %+v", f.Data)
+	}
+	if f.Data.Publisher == nil || *f.Data.Publisher != "" || f.Data.Sha256 == nil || *f.Data.Sha256 != "" {
+		t.Fatalf("hung ident enrichment=%+v", f.Data)
+	}
 }
 
 type slowLookup struct {
@@ -578,4 +599,21 @@ func (s *slowLookup) FileSHA256(ctx context.Context, _ string) (string, error) {
 func (s *slowLookup) FilePublisher(ctx context.Context, _ string) (string, error) {
 	<-ctx.Done()
 	return s.pub, ctx.Err()
+}
+
+type hangIdentLookup struct {
+	block chan struct{}
+}
+
+func (h *hangIdentLookup) FileIdent(string) (fileident.Ident, error) {
+	<-h.block
+	return fileident.Ident{}, os.ErrNotExist
+}
+
+func (h *hangIdentLookup) FileSHA256(context.Context, string) (string, error) {
+	return "", os.ErrNotExist
+}
+
+func (h *hangIdentLookup) FilePublisher(context.Context, string) (string, error) {
+	return "", os.ErrNotExist
 }

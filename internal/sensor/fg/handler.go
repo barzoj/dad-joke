@@ -492,22 +492,33 @@ func (h *Handler) enrich(ctx context.Context, path string) (publisher, sha256 st
 	enrichCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var wg sync.WaitGroup
-	wg.Add(2)
+	type ident struct{ publisher, sha256 string }
+	ch := make(chan ident, 1)
 	go func() {
-		defer wg.Done()
-		if pub, err := h.Ident.Publisher(enrichCtx, path); err == nil {
-			publisher = sanitizePublisher(pub)
-		}
+		var publisher, sha256 string
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if pub, err := h.Ident.Publisher(enrichCtx, path); err == nil {
+				publisher = sanitizePublisher(pub)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if hash, err := h.Ident.SHA256(enrichCtx, path); err == nil {
+				sha256 = sanitizeSHA256(hash)
+			}
+		}()
+		wg.Wait()
+		ch <- ident{publisher, sha256}
 	}()
-	go func() {
-		defer wg.Done()
-		if hash, err := h.Ident.SHA256(enrichCtx, path); err == nil {
-			sha256 = sanitizeSHA256(hash)
-		}
-	}()
-	wg.Wait()
-	return publisher, sha256
+	select {
+	case got := <-ch:
+		return got.publisher, got.sha256
+	case <-enrichCtx.Done():
+		return "", ""
+	}
 }
 
 func sanitizeSHA256(hash string) string {

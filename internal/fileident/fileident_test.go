@@ -138,6 +138,41 @@ func TestCache_MissingFile(t *testing.T) {
 	}
 }
 
+func TestCache_FileIdentHonorsContext(t *testing.T) {
+	t.Parallel()
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	lk := &hangIdentLookup{block: block}
+	c := &fileident.Cache{Lookup: lk}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := c.SHA256(ctx, `C:\hang.exe`)
+	if err == nil {
+		t.Fatal("expected timeout")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("FileIdent ignored context: %s", time.Since(start))
+	}
+}
+
+type hangIdentLookup struct {
+	block chan struct{}
+}
+
+func (h *hangIdentLookup) FileIdent(string) (fileident.Ident, error) {
+	<-h.block
+	return fileident.Ident{}, fmt.Errorf("unblocked")
+}
+
+func (h *hangIdentLookup) FileSHA256(context.Context, string) (string, error) {
+	return "", fmt.Errorf("unused")
+}
+
+func (h *hangIdentLookup) FilePublisher(context.Context, string) (string, error) {
+	return "", fmt.Errorf("unused")
+}
+
 func TestCache_LookupErrorPropagates(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

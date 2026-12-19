@@ -54,7 +54,7 @@ func (c *Cache) SHA256(ctx context.Context, path string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	id, err := c.Lookup.FileIdent(path)
+	id, err := fileIdentCtx(ctx, c.Lookup, path)
 	if err != nil {
 		return "", err
 	}
@@ -101,7 +101,7 @@ func (c *Cache) Publisher(ctx context.Context, path string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	id, err := c.Lookup.FileIdent(path)
+	id, err := fileIdentCtx(ctx, c.Lookup, path)
 	if err != nil {
 		return "", err
 	}
@@ -148,6 +148,26 @@ func (c *Cache) Reset() {
 	c.mu.Lock()
 	c.m = map[string]entry{}
 	c.mu.Unlock()
+}
+
+// fileIdentCtx runs FileIdent and returns as soon as ctx is cancelled, even if
+// os.Stat is still blocked (network/UNC paths).
+func fileIdentCtx(ctx context.Context, lookup Lookup, path string) (Ident, error) {
+	type result struct {
+		id  Ident
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		id, err := lookup.FileIdent(path)
+		ch <- result{id, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.id, r.err
+	case <-ctx.Done():
+		return Ident{}, ctx.Err()
+	}
 }
 
 func cacheKey(path string) string {
