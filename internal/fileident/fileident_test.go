@@ -198,11 +198,28 @@ func TestParseAppLockerHash(t *testing.T) {
 	if err != nil || got != want {
 		t.Fatalf("bare hex got=%q err=%v", got, err)
 	}
+	// HashDataString / BitConverter forms used by the Windows lookup script.
+	upper := strings.ToUpper(want)
+	got, err = fileident.ParseAppLockerHash(upper)
+	if err != nil || !strings.EqualFold(got, want) {
+		t.Fatalf("upper HashDataString got=%q err=%v", got, err)
+	}
 	if _, err := fileident.ParseAppLockerHash("not-a-hash"); err == nil {
 		t.Fatal("expected error for invalid hash")
 	}
 	if _, err := fileident.ParseAppLockerHash("0x" + strings.Repeat("zz", 32)); err == nil {
 		t.Fatal("expected error for non-hex")
+	}
+	// Regression (#145): [string]$HashData on a byte[] is not AppLocker hex.
+	// Typical cast garbage is short / non-hex and must not be accepted.
+	for _, bad := range []string{
+		"System.Byte[]",
+		"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f",
+		strings.Repeat("A", 32), // 32 chars, not 64 hex
+	} {
+		if _, err := fileident.ParseAppLockerHash(bad); err == nil {
+			t.Fatalf("expected reject for HashData cast garbage %q", bad)
+		}
 	}
 }
 

@@ -6,10 +6,10 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"strings"
 	"time"
 	"unsafe"
 
+	"github.com/barzoj/dad-joke/internal/fileident"
 	"github.com/barzoj/dad-joke/internal/winsess"
 	"golang.org/x/sys/windows"
 )
@@ -72,43 +72,17 @@ func (osHost) TerminateProcess(_ context.Context, pid uint32) error {
 }
 
 func (osHost) FileSHA256(path string) (string, error) {
-	// AppLocker FileHash Data is not raw content SHA-256; use the same
-	// Get-AppLockerFileInformation hash the policy converter expects.
-	script := fmt.Sprintf(
-		`$ErrorActionPreference='Stop'; $fi=Get-AppLockerFileInformation -Path %s; foreach($h in @($fi.Hash)){ $d=[string]$h.HashData; if($d){ Write-Output $d; break } }`,
-		powershellQuote(path),
-	)
+	// Delegate to fileident so AppLocker HashData is hex-encoded the same way
+	// as fg.sample enrichment (HashData is byte[]; [string] cast is wrong).
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, err := runHiddenPowerShell(ctx, script)
-	if err != nil {
-		return "", err
-	}
-	hash := strings.TrimSpace(out)
-	if hash == "" {
-		return "", fmt.Errorf("no AppLocker SHA256 for %s", path)
-	}
-	if idx := strings.IndexAny(hash, "\r\n"); idx >= 0 {
-		hash = strings.TrimSpace(hash[:idx])
-	}
-	if !strings.HasPrefix(strings.ToLower(hash), "0x") {
-		hash = "0x" + hash
-	}
-	return hash, nil
+	return fileident.Platform{}.FileSHA256(ctx, path)
 }
 
 func (osHost) FilePublisher(path string) (string, error) {
-	script := fmt.Sprintf(
-		`$ErrorActionPreference='SilentlyContinue'; $s=Get-AuthenticodeSignature -FilePath %s; if($s -and $s.SignerCertificate){ $s.SignerCertificate.Subject }`,
-		powershellQuote(path),
-	)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, err := runHiddenPowerShell(ctx, script)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(out), nil
+	return fileident.Platform{}.FilePublisher(ctx, path)
 }
 
 func (osHost) FileIdent(path string) (FileIdent, error) {

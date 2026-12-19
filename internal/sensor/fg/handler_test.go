@@ -3,6 +3,7 @@ package fg_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -507,6 +508,30 @@ func TestHandler_EnrichmentCacheAndSoftFail(t *testing.T) {
 	}
 	if f.Data.Publisher == nil || *f.Data.Publisher != "" || f.Data.Sha256 == nil || *f.Data.Sha256 != "" {
 		t.Fatalf("vanished enrichment=%+v", f.Data)
+	}
+	seq, _, _, _ = q.Peek()
+	_ = q.Ack(seq)
+
+	// Lookup error (e.g. non-PE / AppLocker unavailable): soft-fail empty sha256.
+	// Bump identity so the cache cannot return the previous successful hash.
+	time.Sleep(10 * time.Millisecond)
+	if err := os.WriteFile(path, []byte("v3-even-longer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(path, time.Now(), time.Now())
+	lk.hashErr = fmt.Errorf("not a pe")
+	lk.hash = ""
+	lk.pub = ""
+	clock.advance(15 * time.Second)
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "game.exe", "path": path, "pid": 11, "title": "g", "idle_s": 0,
+	}))
+	f = peekFact(t, q)
+	if f.Data.Exe == nil || *f.Data.Exe != "game.exe" {
+		t.Fatalf("lookup error must not drop sample: %+v", f.Data)
+	}
+	if f.Data.Sha256 == nil || *f.Data.Sha256 != "" {
+		t.Fatalf("lookup error sha256=%q", *f.Data.Sha256)
 	}
 }
 

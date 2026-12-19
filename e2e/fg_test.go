@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/barzoj/dad-joke/internal/fileident"
 	"github.com/barzoj/dad-joke/internal/ipc"
 	"github.com/barzoj/dad-joke/internal/store"
 )
@@ -26,8 +27,9 @@ type fgWin struct {
 }
 
 // TestT23_ForegroundSampler covers Issue #46 Windows E2E acceptance
-// (foreground app + title sampling and session attribution) and Issue #133
-// (test-owned window instead of Notepad).
+// (foreground app + title sampling and session attribution), Issue #133
+// (test-owned window instead of Notepad), and Issue #145 (AppLocker
+// FileHash sha256 must be non-empty when path names an existing executable).
 //
 // Hosted CI runs this test. On Windows 11 Pro:
 //
@@ -73,6 +75,7 @@ func TestT23_ForegroundSampler(t *testing.T) {
 	sample := waitForFgSample(t, mock, func(f fgFact) bool {
 		return isFgWinFact(f, win.pid)
 	}, 45*time.Second)
+	assertFgIdentityEnriched(t, sample, win.pid)
 
 	if utf8.RuneCountInString(sample.Title) > store.FactTitleMaxLen {
 		t.Fatalf("title runes=%d", utf8.RuneCountInString(sample.Title))
@@ -104,6 +107,7 @@ func TestT23_ForegroundSampler(t *testing.T) {
 	changed := waitForFgSample(t, mock, func(f fgFact) bool {
 		return isFgWinFact(f, win.pid) && f.Title == changedTitle
 	}, 45*time.Second)
+	assertFgIdentityEnriched(t, changed, win.pid)
 	if changed.Title != changedTitle {
 		t.Fatalf("title after change=%q want %q", changed.Title, changedTitle)
 	}
@@ -174,6 +178,7 @@ func TestT23_ForegroundSampler(t *testing.T) {
 	idleSample := waitForFgSample(t, mock, func(f fgFact) bool {
 		return isFgWinFact(f, win.pid) && f.IdleS >= 5
 	}, 45*time.Second)
+	assertFgIdentityEnriched(t, idleSample, win.pid)
 	if idleSample.IdleS < 5 {
 		t.Fatalf("idle_s=%d want ≥5", idleSample.IdleS)
 	}
@@ -248,12 +253,36 @@ func isFgWinFact(f fgFact, pid int) bool {
 type fgFact struct {
 	Exe       string
 	Path      string
+	Publisher string
+	Sha256    string
 	PID       int
 	Title     string
 	IdleS     int
 	SessionID string
 	UserSID   string
 	DurS      int
+}
+
+// assertFgIdentityEnriched fails when an existing foreground executable is
+// sampled without AppLocker FileHash Data (regression for #145).
+func assertFgIdentityEnriched(t *testing.T, f fgFact, pid int) {
+	t.Helper()
+	if !isFgWinFact(f, pid) {
+		t.Fatalf("not helper fg.sample: %+v", f)
+	}
+	if strings.TrimSpace(f.Path) == "" {
+		t.Fatalf("path empty on existing foreground exe: %+v", f)
+	}
+	if _, err := os.Stat(f.Path); err != nil {
+		t.Fatalf("sampled path %q missing: %v", f.Path, err)
+	}
+	// e2efgwin is unsigned (go build); publisher may be empty. sha256 must not.
+	if strings.TrimSpace(f.Sha256) == "" {
+		t.Fatalf("sha256 empty on existing foreground exe (path=%q publisher=%q): %+v", f.Path, f.Publisher, f)
+	}
+	if !fileident.ValidAppLockerHash(f.Sha256) {
+		t.Fatalf("sha256 %q is not AppLocker FileHash Data: %+v", f.Sha256, f)
+	}
 }
 
 func collectFgFacts(mock *mockFactsAPI) []fgFact {
@@ -267,6 +296,8 @@ func collectFgFacts(mock *mockFactsAPI) []fgFact {
 				Data    struct {
 					Exe       string `json:"exe"`
 					Path      string `json:"path"`
+					Publisher string `json:"publisher"`
+					Sha256    string `json:"sha256"`
 					PID       int    `json:"pid"`
 					Title     string `json:"title"`
 					IdleS     int    `json:"idle_s"`
@@ -282,8 +313,9 @@ func collectFgFacts(mock *mockFactsAPI) []fgFact {
 				continue
 			}
 			out = append(out, fgFact{
-				Exe: f.Data.Exe, Path: f.Data.Path, PID: f.Data.PID,
-				Title: f.Data.Title, IdleS: f.Data.IdleS,
+				Exe: f.Data.Exe, Path: f.Data.Path,
+				Publisher: f.Data.Publisher, Sha256: f.Data.Sha256,
+				PID: f.Data.PID, Title: f.Data.Title, IdleS: f.Data.IdleS,
 				SessionID: f.Data.SessionID, UserSID: f.UserSID, DurS: f.DurS,
 			})
 		}
