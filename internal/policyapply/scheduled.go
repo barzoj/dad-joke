@@ -127,15 +127,6 @@ func expandScheduled(doc policy.Document, now time.Time) (policy.Document, error
 	return expandFromEvals(doc, evals)
 }
 
-// expandScheduledAndQuotas merges active scheduled blocks and daily quotas.
-func expandScheduledAndQuotas(doc policy.Document, now time.Time) (policy.Document, error) {
-	sched, err := evaluateAllScheduled(doc, now)
-	if err != nil {
-		return doc, err
-	}
-	return expandActiveAppLocker(doc, sched, evaluateAllQuotas(doc, now))
-}
-
 func (l *Loop) saveAppliedDocument(raw json.RawMessage) error {
 	h := l.host()
 	path := l.paths().DocumentPath()
@@ -540,12 +531,6 @@ func (l *Loop) enforcementConfirmsNewRules(ctx context.Context, since time.Time,
 	return l.ApplyConfirmedWithQuotas(ctx, since, evals, quotas)
 }
 
-// xmlContainsScheduledRules reports whether effective AppLocker XML includes
-// evidence of the active scheduled deny rules (hash / path / publisher).
-func xmlContainsScheduledRules(xml string, evals []scheduledBlockEval) bool {
-	return xmlContainsActiveRules(xml, evals, nil)
-}
-
 // xmlContainsActiveRules reports whether effective AppLocker XML includes
 // evidence of active scheduled or daily-quota deny rules.
 func xmlContainsActiveRules(xml string, evals []scheduledBlockEval, quotas []quotaEval) bool {
@@ -648,13 +633,6 @@ func (l *Loop) emitEnforcementUnconfirmedFact(label string, since time.Time) {
 	})
 }
 
-// scheduledEvalSnapshotLocked evaluates all scheduled blocks at l.now().
-// Caller holds Loop.mu. Prefer appBlockEvalSnapshotLocked when quotas matter.
-func (l *Loop) scheduledEvalSnapshotLocked() (time.Time, []scheduledBlockEval, error) {
-	now, evals, _, err := l.appBlockEvalSnapshotLocked()
-	return now, evals, err
-}
-
 // appBlockEvalSnapshotLocked evaluates scheduled blocks and daily quotas at l.now().
 // Caller holds Loop.mu.
 func (l *Loop) appBlockEvalSnapshotLocked() (time.Time, []scheduledBlockEval, []quotaEval, error) {
@@ -697,10 +675,6 @@ func (l *Loop) warnSessions(ctx context.Context, userSID, title, body string) (s
 		shown = true
 	}
 	return shown, first
-}
-
-func (l *Loop) terminateMatching(ctx context.Context, rt *scheduledRuntime, block policy.ScheduledAppBlock, agentSID string) error {
-	return l.terminateMatchingRules(ctx, rt, block.SID, block.Rules, agentSID, "scheduled_block")
 }
 
 func (l *Loop) terminateMatchingRules(ctx context.Context, rt *scheduledRuntime, sid string, rules []policy.AppLockerRule, agentSID, factLabel string) error {
