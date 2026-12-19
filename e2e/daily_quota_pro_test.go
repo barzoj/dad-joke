@@ -34,69 +34,128 @@ func TestDailyQuotaPro_WarnKillBlockThenAllowUnrelated(t *testing.T) {
 	backupLocalGPO(t)
 	backupAppLocker(t)
 	_ = os.Remove(e2eLastNotifyPath)
+	gui := signedForegroundExe(t)
 	t.Cleanup(func() {
 		_ = os.Remove(e2eLastNotifyPath)
+		killProcessesAtPath(t, gui)
 		killProbeLeftovers(t)
 		clearAppLockerE2E(t)
 	})
 
-	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
-	hash := extractAppLockerHashData(t, denyXML)
-	today := time.Now().Format("2006-01-02")
+	hash := appLockerHashForPath(t, gui, sid)
+	cp := startLiveControlPlane(t)
+	installLivePolicyAgent(t, cp.URL(), cp.agentTok)
+	machineID := readAgentConfig(t).MachineID
+	waitMachineRegistered(t, cp, machineID, 60*time.Second)
 
-	mock := startMockPolicyAPI(t)
-	t.Cleanup(func() {
-		if t.Failed() {
-			dumpDailyQuotaDiagnostics(t, mock)
-		}
-	})
+	// limit=2 / warn=1: remaining starts at 120s (ok). ~60s of foreground
+	// usage enters the warn band; ~120s exhausts and the server stamps blocked_date.
+	cp.assignDailyQuota(t, machineID, sid, hash, 2, 1)
+	st := cp.waitApplied(t, machineID, 180*time.Second)
+	row := quotaStatusRow(t, st)
+	if row["state"] != "ok" {
+		t.Fatalf("fresh quota must start ok before foreground usage; row=%v", row)
+	}
+	if _, stamped := cp.compiledQuota(t, machineID)["warn_date"]; stamped {
+		t.Fatal("server must not stamp warn_date before usage approaches the limit")
+	}
 
-	// (0) Baseline document with warn_date only — toast before exhaustion.
-	doc := dailyQuotaDoc(sid, hash, probe, "", today)
-	mock.SetDocument(1, doc)
-	installPolicyAgent(t, mock)
-	mock.waitApplied(t, 1, 180*time.Second)
-	waitDailyQuotaWarnNotify(t, sessionID, 90*time.Second)
-
-	// (1) Launch probe into the console session and keep it alive.
-	pid, err := e2eLaunchInSessionAsync(t, sessionID, probe, []string{"-n", "600", "127.0.0.1"})
+	since := time.Now()
+	pid, err := e2eLaunchInSessionAsync(t, sessionID, gui, nil)
 	if err != nil {
-		t.Fatalf("pre-block console-session probe launch: %v", err)
+		t.Fatalf("console-session foreground launch %s: %v", gui, err)
 	}
 	time.Sleep(500 * time.Millisecond)
 	if !processAlive(t, pid) {
-		t.Fatal("probe exited before quota block")
+		t.Fatal("foreground exe exited before quota accounting")
 	}
 	gotSess := processSessionID(t, pid)
 	if gotSess == 0 {
-		t.Fatalf("probe pid=%d is in session 0; launch must be interactive", pid)
+		t.Fatalf("pid=%d is in session 0; launch must be interactive", pid)
 	}
 	if gotSess != sessionID {
-		t.Fatalf("probe session=%d want console session=%d", gotSess, sessionID)
+		t.Fatalf("session=%d want console session=%d", gotSess, sessionID)
+	}
+	focusProcessWindow(t, pid)
+
+	fact := waitEnrichedFGSample(t, cp, machineID, sid, gui, hash, pid, since, 90*time.Second)
+	t.Logf("enriched fg.sample path=%v publisher=%v sha256=%v dur_s=%v", fact["path"], fact["publisher"], fact["sha256"], fact["dur_s"])
+
+	localDate, _ := row["local_date"].(string)
+	if localDate == "" {
+		localDate = time.Now().Format("2006-01-02")
+	}
+	assertUsageHasForeground(t, cp.getUsage(t, machineID, localDate), gui, hash)
+
+	// Keep the window foreground until the server itself stamps warning, then exhaustion.
+	warnDeadline := time.Now().Add(4 * time.Minute)
+	for {
+		focusProcessWindow(t, pid)
+		if !processAlive(t, pid) {
+			t.Fatal("foreground exe exited before server warning stamp")
+		}
+		st = cp.policyStatus(t, machineID)
+		row = quotaStatusRow(t, st)
+		if row["state"] == "warning" || row["state"] == "exhausted" {
+			break
+		}
+		if time.Now().After(warnDeadline) {
+			t.Fatalf("server did not enter warning from live fg usage; row=%v", row)
+		}
+		time.Sleep(2 * time.Second)
+	}
+	if row["state"] != "warning" {
+		t.Fatalf("live usage must enter warning before exhaustion; row=%v", row)
+	}
+	q := cp.compiledQuota(t, machineID)
+	wantWarn, _ := row["local_date"].(string)
+	if wantWarn == "" {
+		wantWarn = localDate
+	}
+	if q["warn_date"] != wantWarn {
+		t.Fatalf("warning must stamp warn_date=%s; compiled=%v row=%v", wantWarn, q, row)
+	}
+	cp.waitApplied(t, machineID, 180*time.Second)
+	waitDailyQuotaWarnNotify(t, sessionID, 90*time.Second)
+
+	exhaustDeadline := time.Now().Add(4 * time.Minute)
+	for {
+		focusProcessWindow(t, pid)
+		st = cp.policyStatus(t, machineID)
+		row = quotaStatusRow(t, st)
+		if row["state"] == "exhausted" {
+			break
+		}
+		if !processAlive(t, pid) && row["state"] != "exhausted" {
+			t.Fatalf("foreground exe died before exhaustion; row=%v", row)
+		}
+		if time.Now().After(exhaustDeadline) {
+			t.Fatalf("server did not exhaust quota from live fg usage; row=%v", row)
+		}
+		time.Sleep(2 * time.Second)
+	}
+	q = cp.compiledQuota(t, machineID)
+	wantDate, _ := row["local_date"].(string)
+	if wantDate == "" {
+		wantDate = localDate
+	}
+	if q["blocked_date"] != wantDate {
+		t.Fatalf("exhaustion must stamp blocked_date=%s; compiled=%v", wantDate, q)
+	}
+	if row["blocked_date"] != wantDate {
+		t.Fatalf("policy-status blocked_date=%v want %s", row["blocked_date"], wantDate)
 	}
 
-	// Best-effort: agent may upload fg.sample with enriched identity while the
-	// probe is foreground (session agent). Do not fail if the desktop focus
-	// elsewhere — server-side telemetry is covered by Linux E2E.
-	waitDailyQuotaFGSampleHint(t, mock, 20*time.Second)
-
-	// (2) Exhaustion stamp → kill + AppLocker deny.
 	blockAt := time.Now()
-	mock.SetDocument(2, dailyQuotaDoc(sid, hash, probe, today, today))
-	mock.waitApplied(t, 2, 180*time.Second)
-
+	cp.waitApplied(t, machineID, 180*time.Second)
 	deadline := time.Now().Add(90 * time.Second)
 	for processAlive(t, pid) {
 		if time.Now().After(deadline) {
-			dumpDailyQuotaDiagnostics(t, mock)
-			t.Fatalf("probe still alive after blocked_date apply (pid=%d sess=%d)", pid, gotSess)
+			t.Fatalf("foreground exe still alive after server blocked_date stamp (pid=%d sess=%d)", pid, gotSess)
 		}
 		time.Sleep(time.Second)
 	}
-	waitDailyQuotaTerminateFactForPID(t, mock, pid, 30*time.Second)
-	assertConsoleSessionDeniedByAppLocker(t, sessionID, probe, blockAt)
-
-	// (3) Unrelated System32 exe still allowed in the same session.
+	assertConsoleSessionDeniedExe(t, sessionID, gui, blockAt)
 	assertConsoleSessionAllowedExe(t, sessionID, `C:\Windows\System32\hostname.exe`)
 }
 
@@ -218,23 +277,31 @@ func TestDailyQuotaPro_OfflineYesterdayAutoUnblock(t *testing.T) {
 	yesterday := today.Add(-24 * time.Hour).Format("2006-01-02")
 
 	mock := startMockPolicyAPI(t)
-	// First exhaust for today so AppLocker denies are live.
+	backend := mock.URL()
+	// Exhaust for today so AppLocker denies are live on the cached document.
 	mock.SetDocument(1, dailyQuotaDoc(sid, hash, probe, today.Format("2006-01-02"), ""))
 	installPolicyAgent(t, mock)
 	mock.waitApplied(t, 1, 180*time.Second)
 	assertConsoleSessionDeniedByAppLocker(t, sessionID, probe, time.Now().Add(-time.Minute))
 
-	// Stale stamp from yesterday (server unreachable after this apply): agent
-	// evaluates localToday != blocked_date and drops denies offline.
-	mock.SetDocument(2, dailyQuotaDoc(sid, hash, probe, yesterday, ""))
-	mock.waitApplied(t, 2, 180*time.Second)
-
-	// Take AgentAPI offline — enforce tick must not need the network.
+	// Take AgentAPI offline first. Unblock must not depend on a later policy fetch.
 	_ = mock.srv.Close()
+	assertBackendUnreachable(t, backend)
+	assertConsoleSessionDeniedByAppLocker(t, sessionID, probe, time.Now().Add(-time.Minute))
+
+	// Stale stamp stays on the already-applied cache: rewrite document.json to
+	// yesterday, then reload it by restarting the service while the server is down.
+	rewriteCachedQuotaBlockedDate(t, yesterday)
+	mustPowershell(t, fmt.Sprintf(`Stop-Service -Name '%s' -Force`, serviceName))
+	waitServiceState(t, "Stopped", 60*time.Second)
+	mustPowershell(t, fmt.Sprintf(`Start-Service -Name '%s'`, serviceName))
+	waitServiceState(t, "Running", 60*time.Second)
+	assertBackendUnreachable(t, backend)
 
 	deadline := time.Now().Add(3 * time.Minute)
 	var lastErr error
 	for {
+		assertBackendUnreachable(t, backend)
 		_, exitCode, err := e2eLaunchInSessionWait(t, sessionID, probe, []string{"-n", "1", "127.0.0.1"}, 20*time.Second)
 		if err == nil && exitCode == 0 {
 			t.Logf("offline yesterday blocked_date auto-unblock launch ok")
@@ -242,7 +309,7 @@ func TestDailyQuotaPro_OfflineYesterdayAutoUnblock(t *testing.T) {
 		}
 		lastErr = err
 		if time.Now().After(deadline) {
-			t.Fatalf("yesterday blocked_date must unblock offline; last err=%v", lastErr)
+			t.Fatalf("yesterday blocked_date must unblock offline with server unreachable; last err=%v", lastErr)
 		}
 		time.Sleep(5 * time.Second)
 	}
@@ -357,6 +424,33 @@ func TestDailyQuotaPro_CoexistsWithScheduledBlock(t *testing.T) {
 	mock.waitApplied(t, 2, 180*time.Second)
 	assertConsoleSessionDeniedByAppLocker(t, sessionID, probe, time.Now().Add(-time.Minute))
 	t.Log("lifting daily quota kept scheduled_app_blocks enforced")
+
+	// Both sources active again, then lift the scheduled window only.
+	mock.SetDocument(3, doc)
+	mock.waitApplied(t, 3, 180*time.Second)
+	assertConsoleSessionDeniedByAppLocker(t, sessionID, probe, time.Now().Add(-time.Minute))
+
+	doc4 := e2eEmptyDoc()
+	doc4["extras"] = map[string]any{
+		"daily_app_quotas": []any{
+			map[string]any{
+				"sid": sid,
+				"rules": []any{
+					map[string]any{
+						"sha256":           hash,
+						"path":             probe,
+						"source_file_name": filepath.Base(probe),
+					},
+				},
+				"warn_minutes": 10,
+				"blocked_date": today,
+			},
+		},
+	}
+	mock.SetDocument(4, doc4)
+	mock.waitApplied(t, 4, 180*time.Second)
+	assertConsoleSessionDeniedByAppLocker(t, sessionID, probe, time.Now().Add(-time.Minute))
+	t.Log("lifting scheduled_app_blocks kept daily quota enforced")
 }
 
 func TestDailyQuotaPro_CleanTeardown(t *testing.T) {
@@ -465,27 +559,6 @@ func waitDailyQuotaTerminateFactForPID(t *testing.T, mock *mockPolicyAPI, pid ui
 	}
 }
 
-func waitDailyQuotaFGSampleHint(t *testing.T, mock *mockPolicyAPI, timeout time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for {
-		mock.mu.Lock()
-		facts := append([]string(nil), mock.facts...)
-		mock.mu.Unlock()
-		for _, f := range facts {
-			if strings.Contains(f, `"kind":"fg.sample"`) || strings.Contains(f, `"kind": "fg.sample"`) {
-				t.Logf("fg.sample fact observed (best-effort telemetry hint)")
-				return
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Log("no fg.sample within wait (desktop focus may be elsewhere); continuing")
-			return
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-}
-
 func (m *mockPolicyAPI) hasTitleInFacts(substr string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -509,4 +582,42 @@ func assertConsoleSessionAllowedExe(t *testing.T, sessionID uint32, exe string) 
 func dumpDailyQuotaDiagnostics(t *testing.T, mock *mockPolicyAPI) {
 	t.Helper()
 	t.Logf("daily-quota facts=%v", mock.factsSnapshot())
+}
+
+func quotaStatusRow(t *testing.T, st map[string]any) map[string]any {
+	t.Helper()
+	rows, _ := st["daily_app_quotas"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("policy-status daily_app_quotas=%v", st["daily_app_quotas"])
+	}
+	row, _ := rows[0].(map[string]any)
+	if row == nil {
+		t.Fatalf("quota row=%v", rows[0])
+	}
+	return row
+}
+
+func assertConsoleSessionDeniedExe(t *testing.T, sessionID uint32, exe string, windowStart time.Time) {
+	t.Helper()
+	deadline := time.Now().Add(45 * time.Second)
+	var lastErr error
+	for {
+		pid, exitCode, err := e2eLaunchInSessionWait(t, sessionID, exe, nil, 8*time.Second)
+		if isAppLockerCreateDenied(err) || isAppLockerCreateDeniedString(err) {
+			t.Logf("console-session launch of %s blocked by AppLocker: %v", exe, err)
+			assertAppLocker8004Since(t, windowStart)
+			return
+		}
+		if err == nil || processAlive(t, pid) {
+			if pid != 0 {
+				_, _ = powershell(t, fmt.Sprintf(`Stop-Process -Id %d -Force -ErrorAction SilentlyContinue`, pid))
+			}
+			t.Fatalf("launch of %s must be blocked by AppLocker; exit=%d err=%v", exe, exitCode, err)
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			t.Fatalf("launch of %s must be blocked by AppLocker; last err=%v", exe, lastErr)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
