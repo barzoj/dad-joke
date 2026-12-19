@@ -17,13 +17,13 @@ import (
 
 // Store is a mutex-guarded in-memory Store.
 type Store struct {
-	mu          sync.Mutex
-	pingErr     error
-	tenants     map[string]store.Tenant
-	byName      map[string]string
-	users       map[string]store.User
-	byEmail     map[string]string
-	idents      map[string]store.UserIdentity // provider\0subject
+	mu                sync.Mutex
+	pingErr           error
+	tenants           map[string]store.Tenant
+	byName            map[string]string
+	users             map[string]store.User
+	byEmail           map[string]string
+	idents            map[string]store.UserIdentity // provider\0subject
 	sessions          map[string]store.Session
 	sessionHash       map[string]string // hash -> id
 	passwordResets    map[string]store.PasswordResetToken
@@ -35,16 +35,17 @@ type Store struct {
 	oauthTokenHash    map[string]string // kind+"|"+hash -> id
 	tokens            map[string]store.Token
 	tokenHash         map[string]string // kind+"|"+hash -> id
-	machines       map[string]store.Machine
-	policies    map[string]store.Policy
-	assignments map[string]store.Assignment // tenant|machine → assignment
-	definitions map[string]store.PolicyDefinition // id → definition (global)
-	profiles    map[string]store.Profile          // id → profile (global)
-	jobs        map[string]store.Job
-	events      map[string]store.Event // tenant|machine|event_id
-	facts       map[string]store.Fact  // tenant|machine|stream|seq|idx
-	usage       map[string]usageRow    // daily id
-	audits      []store.AuditEntry
+	machines          map[string]store.Machine
+	policies          map[string]store.Policy
+	assignments       map[string]store.Assignment       // tenant|machine → assignment
+	definitions       map[string]store.PolicyDefinition // id → definition (global)
+	profiles          map[string]store.Profile          // id → profile (global)
+	jobs              map[string]store.Job
+	events            map[string]store.Event      // tenant|machine|event_id
+	facts             map[string]store.Fact       // tenant|machine|stream|seq|idx
+	usage             map[string]usageRow         // daily id
+	quotaStates       map[string]store.QuotaState // tenant|machine|sid
+	audits            []store.AuditEntry
 
 	// AfterFactInsertErr, when set, is returned by InsertBatch after a
 	// successful insert (fault injection between insert and usage Apply).
@@ -66,11 +67,11 @@ type usageRow struct {
 // New returns an empty memory Store.
 func New() *Store {
 	return &Store{
-		tenants:     make(map[string]store.Tenant),
-		byName:      make(map[string]string),
-		users:       make(map[string]store.User),
-		byEmail:     make(map[string]string),
-		idents:      make(map[string]store.UserIdentity),
+		tenants:           make(map[string]store.Tenant),
+		byName:            make(map[string]string),
+		users:             make(map[string]store.User),
+		byEmail:           make(map[string]string),
+		idents:            make(map[string]store.UserIdentity),
 		sessions:          make(map[string]store.Session),
 		sessionHash:       make(map[string]string),
 		passwordResets:    make(map[string]store.PasswordResetToken),
@@ -82,15 +83,16 @@ func New() *Store {
 		oauthTokenHash:    make(map[string]string),
 		tokens:            make(map[string]store.Token),
 		tokenHash:         make(map[string]string),
-		machines:       make(map[string]store.Machine),
-		policies:    make(map[string]store.Policy),
-		assignments: make(map[string]store.Assignment),
-		definitions: make(map[string]store.PolicyDefinition),
-		profiles:    make(map[string]store.Profile),
-		jobs:        make(map[string]store.Job),
-		events:      make(map[string]store.Event),
-		facts:       make(map[string]store.Fact),
-		usage:       make(map[string]usageRow),
+		machines:          make(map[string]store.Machine),
+		policies:          make(map[string]store.Policy),
+		assignments:       make(map[string]store.Assignment),
+		definitions:       make(map[string]store.PolicyDefinition),
+		profiles:          make(map[string]store.Profile),
+		jobs:              make(map[string]store.Job),
+		events:            make(map[string]store.Event),
+		facts:             make(map[string]store.Fact),
+		usage:             make(map[string]usageRow),
+		quotaStates:       make(map[string]store.QuotaState),
 	}
 }
 
@@ -128,6 +130,7 @@ func (s *Store) Jobs() store.JobStore                           { return jobStor
 func (s *Store) Events() store.EventStore                       { return eventStore{s} }
 func (s *Store) Facts() store.FactStore                         { return factStore{s} }
 func (s *Store) Usage() store.UsageStore                        { return usageStore{s} }
+func (s *Store) QuotaStates() store.QuotaStateStore             { return quotaStateStore{s} }
 func (s *Store) Audits() store.AuditStore                       { return auditStore{s} }
 
 type tenantStore struct{ s *Store }

@@ -141,6 +141,7 @@ func (s *Store) clearDocuments(ctx context.Context) error {
 		collEvents,
 		collFacts,
 		collUsageDaily,
+		collQuotaStates,
 		collAuditLogs,
 	}
 	for _, name := range names {

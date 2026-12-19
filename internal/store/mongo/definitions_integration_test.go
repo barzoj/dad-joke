@@ -24,13 +24,8 @@ func TestPolicyDefinitions_SeedIdempotent(t *testing.T) {
 		gotIDs[i] = d.ID
 	}
 	sort.Strings(gotIDs)
-	wantIDs := []string{
-		"builtin:applocker.block_apps_scheduled",
-		"builtin:applocker.block_exe",
-		"builtin:disable_taskmgr",
-		"builtin:logon_hours",
-		"builtin:no_control_panel",
-	}
+	wantIDs := append([]string(nil), policycatalog.ExpectedBuiltinIDs...)
+	sort.Strings(wantIDs)
 	if !reflect.DeepEqual(gotIDs, wantIDs) {
 		t.Fatalf("ids=%v want %v", gotIDs, wantIDs)
 	}

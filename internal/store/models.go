@@ -120,10 +120,10 @@ type OAuthAuthCode struct {
 	CodeChallengeMethod string // S256
 	Resource            string // RFC 8707 resource indicator
 	Scope               string
-	ExpiresAt        time.Time
-	UsedAt           *time.Time
-	IssuedRefreshID  string // set after successful code→token exchange (for replay revoke)
-	CreatedAt        time.Time
+	ExpiresAt           time.Time
+	UsedAt              *time.Time
+	IssuedRefreshID     string // set after successful code→token exchange (for replay revoke)
+	CreatedAt           time.Time
 }
 
 // OAuthToken is an opaque access or refresh token (hashed at rest).
@@ -218,6 +218,19 @@ type UsageDaily struct {
 	Seconds   int64
 }
 
+// QuotaState holds durable daily-app-quota runtime stamps for one
+// (tenant, machine, sid). Assignment version is never bumped when these change;
+// stamps feed Resolve so ReconcileAll preserves blocked_date / warn_date.
+type QuotaState struct {
+	TenantID    string
+	MachineID   string
+	SID         string
+	BlockedDate string // YYYY-MM-DD or ""
+	WarnDate    string // YYYY-MM-DD or ""
+	Version     int64  // optimistic concurrency; 0 on insert
+	UpdatedAt   time.Time
+}
+
 // PolicySourceRev records which assignment and profile versions compiled
 // the stored document.
 type PolicySourceRev struct {
@@ -239,8 +252,8 @@ type Policy struct {
 // AssignmentVars holds placeholder bindings for profile params.
 // Keys use CHILD_SID / EXE_SHA256 (no $ prefix).
 type AssignmentVars struct {
-	ChildSID   string // CHILD_SID
-	ExeSHA256  string // EXE_SHA256
+	ChildSID  string // CHILD_SID
+	ExeSHA256 string // EXE_SHA256
 }
 
 // Assignment is the blueprint assignment for one machine.

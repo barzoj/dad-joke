@@ -81,18 +81,6 @@ func (a *AgentAPI) PostHeartbeat(ctx context.Context, req agentapi.PostHeartbeat
 	}
 	now := a.now()
 
-	desired := int32(0)
-	pol, err := a.Store.Policies().Get(ctx, tenantID, machineID)
-	if err == nil {
-		desired = pol.Version
-	} else if !errors.Is(err, store.ErrNotFound) {
-		return agentapi.PostHeartbeat500JSONResponse{
-			Code:      "internal_error",
-			Message:   "policy lookup failed",
-			RequestId: uuid.NewString(),
-		}, nil
-	}
-
 	mach := &store.Machine{
 		ID:                   machineID,
 		TenantID:             tenantID,
@@ -101,13 +89,30 @@ func (a *AgentAPI) PostHeartbeat(ctx context.Context, req agentapi.PostHeartbeat
 		AgentVersion:         body.AgentVersion,
 		LastSeenAt:           now,
 		AppliedPolicyVersion: body.AppliedPolicyVersion,
-		DesiredPolicyVersion: desired,
+		DesiredPolicyVersion: 0,
 		TimeZone:             body.TimeZone,
 	}
 	if err := a.Store.Machines().Upsert(ctx, mach); err != nil {
 		return agentapi.PostHeartbeat500JSONResponse{
 			Code:      "internal_error",
 			Message:   "machine upsert failed",
+			RequestId: uuid.NewString(),
+		}, nil
+	}
+
+	// Date-rollover clear of quota stamps (uses heartbeat time_zone).
+	_ = a.evaluateDailyQuotas(ctx, tenantID, machineID, body.TimeZone, now)
+
+	desired := int32(0)
+	pol, err := a.Store.Policies().Get(ctx, tenantID, machineID)
+	if err == nil {
+		desired = pol.Version
+		mach.DesiredPolicyVersion = desired
+		_ = a.Store.Machines().Upsert(ctx, mach)
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return agentapi.PostHeartbeat500JSONResponse{
+			Code:      "internal_error",
+			Message:   "policy lookup failed",
 			RequestId: uuid.NewString(),
 		}, nil
 	}

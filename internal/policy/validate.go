@@ -208,7 +208,7 @@ func checkExtras(raw json.RawMessage) error {
 	}
 	for k := range probe {
 		switch k {
-		case "logon_hours", "scheduled_app_blocks":
+		case "logon_hours", "scheduled_app_blocks", "daily_app_quotas":
 		default:
 			return fail("document.extras", "unknown field")
 		}
@@ -237,6 +237,35 @@ func checkExtras(raw json.RawMessage) error {
 	}
 	if blocksRaw, ok := probe["scheduled_app_blocks"]; ok {
 		if err := checkScheduledAppBlocks(blocksRaw); err != nil {
+			return err
+		}
+	}
+	if quotasRaw, ok := probe["daily_app_quotas"]; ok {
+		if err := checkDailyAppQuotas(quotasRaw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkDailyAppQuotas(raw json.RawMessage) error {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '[' {
+		return fail("document.extras.daily_app_quotas", "must be an array")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var entries []dailyAppQuotaJSON
+	if err := dec.Decode(&entries); err != nil {
+		return fail("document.extras.daily_app_quotas", "invalid JSON")
+	}
+	for i, e := range entries {
+		field := fmt.Sprintf("document.extras.daily_app_quotas[%d]", i)
+		q, err := parseDailyAppQuotaJSON(e, field)
+		if err != nil {
+			return err
+		}
+		if err := CheckDailyAppQuota(q, field); err != nil {
 			return err
 		}
 	}
