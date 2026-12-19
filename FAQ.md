@@ -28,6 +28,10 @@ Walkthroughs: [self-host quickstart](docs/SELF_HOST_QUICKSTART.md), [hosted gett
 
 `builtin:applocker.block_apps_scheduled` emits `extras.scheduled_app_blocks` only. The Windows **service** evaluates the weekly local-wall-clock schedule from the last applied policy document **without needing the control plane online** (apply tick and a one-minute enforce tick; reconverges after restart/sleep/clock jump). While a window is active it synthesizes the same AppLocker Exe path as `builtin:applocker.block_exe` (allow baseline + deny rules), can warn in-session `warn_minutes` before start, and after confirmed AppLocker enforcement may terminate matching processes in that SID’s session. `get_policy_status` reports whether a scheduled block is active and the next transition when assigned.
 
+## Offline daily app quotas
+
+`builtin:applocker.daily_app_quota` accounts foreground usage on the **server** and stamps `blocked_date` / `warn_date` into `extras.daily_app_quotas`. The Windows **service** does not count usage locally: it only compares those stamps to the machine-local calendar day (same apply / one-minute enforce ticks as scheduled blocks). While `blocked_date` is today it synthesizes the same AppLocker Exe path, can show a one-time session warning on `warn_date`, and after confirmed enforcement may terminate matching processes for that SID. When the local date advances past `blocked_date` with the server offline, the next tick drops the AppLocker denies automatically. `get_policy_status` reports `daily_app_quotas[]` (used/remaining/state) from the control plane.
+
 Because enforcement uses the AppLocker Exe path, **Pro/Server** is required for the deny to take effect; see [Windows edition differences](#windows-edition-differences-applocker).
 
 ## Signup and password reset

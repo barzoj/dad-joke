@@ -67,11 +67,11 @@ func (l *Loop) reconcileDrift(ctx context.Context) error {
 	applied := l.Applied.Get()
 	if desired > applied {
 		// Desired bump wins this tick: one serialized apply of the new document.
-		now, evals, err := l.applyDesiredLocked(ctx)
-		doc, runEdges := l.scheduledDocLocked()
+		now, evals, quotas, err := l.applyDesiredLocked(ctx)
+		doc, runEdges := l.appBlockDocLocked()
 		l.mu.Unlock()
 		if err == nil && runEdges {
-			if e := l.scheduledEdges(ctx, doc, now, evals); e != nil {
+			if e := l.scheduledEdges(ctx, doc, now, evals, quotas); e != nil {
 				l.logf("policyapply: scheduled edges after desired apply: %v", e)
 			}
 		}
@@ -134,22 +134,23 @@ func (l *Loop) reconcileDrift(ctx context.Context) error {
 		l.mu.Unlock()
 		return fmt.Errorf("drift persist document: %w", err)
 	}
-	// One Evaluate(now) for expand + edges — never strip active scheduled rules
-	// when the window is still active; converge from actual vs desired.
+	// One Evaluate(now) for expand + edges — never strip active scheduled/quota
+	// rules when still active; converge from actual vs desired.
 	now := l.now()
 	evals, err := evaluateAllScheduled(doc, now)
 	if err != nil {
 		l.mu.Unlock()
 		return err
 	}
-	expanded, err := expandFromEvals(doc, evals)
+	quotas := evaluateAllQuotas(doc, now)
+	expanded, err := expandActiveAppLocker(doc, evals, quotas)
 	if err != nil {
 		l.mu.Unlock()
 		return err
 	}
-	// Stamp only when this apply writes scheduled block rules; never on inactive
-	// install/drift (that must not let a converter 8001 satisfy confirm later).
-	if anyScheduledActive(evals) {
+	// Stamp only when this apply writes scheduled/quota block rules; never on
+	// inactive install/drift (that must not let a converter 8001 satisfy confirm).
+	if anyScheduledActive(evals) || anyQuotaActive(quotas) {
 		l.markScheduledRulesApplied(time.Now())
 	}
 	if errs := l.applyDocument(ctx, version, expanded); len(errs) > 0 {
@@ -159,10 +160,10 @@ func (l *Loop) reconcileDrift(ctx context.Context) error {
 	l.Applied.Set(version)
 	l.emitDrift(cfg, version, reasons)
 	l.logf("policyapply: drift restored version %d (%s)", version, strings.Join(reasons, "; "))
-	runEdges := len(doc.ScheduledAppBlocks) > 0
+	runEdges := len(doc.ScheduledAppBlocks) > 0 || len(doc.DailyAppQuotas) > 0
 	l.mu.Unlock()
 	if runEdges {
-		if e := l.scheduledEdges(ctx, doc, now, evals); e != nil {
+		if e := l.scheduledEdges(ctx, doc, now, evals, quotas); e != nil {
 			l.logf("policyapply: scheduled edges after drift restore: %v", e)
 		}
 	}
@@ -171,45 +172,44 @@ func (l *Loop) reconcileDrift(ctx context.Context) error {
 
 // applyDesiredLocked fetches and applies desired policy when desired > applied.
 // Uses a single Evaluate(now) for expand; returns that snapshot for edges.
-// When desired <= applied, returns a fresh eval snapshot for scheduled edges.
+// When desired <= applied, returns a fresh eval snapshot for scheduled/quota edges.
 // Caller holds Loop.mu.
-func (l *Loop) applyDesiredLocked(ctx context.Context) (time.Time, []scheduledBlockEval, error) {
+func (l *Loop) applyDesiredLocked(ctx context.Context) (time.Time, []scheduledBlockEval, []quotaEval, error) {
 	desired := l.desired.Load()
 	applied := l.Applied.Get()
 	if desired <= applied {
-		now, evals, err := l.scheduledEvalSnapshotLocked()
-		return now, evals, err
+		return l.appBlockEvalSnapshotLocked()
 	}
 	cfg, err := l.loadConfig()
 	if err != nil {
-		return time.Time{}, nil, err
+		return time.Time{}, nil, nil, err
 	}
 	backend := strings.TrimSpace(cfg.BackendURL)
 	if backend == "" {
-		return time.Time{}, nil, nil
+		return time.Time{}, nil, nil, nil
 	}
 	client, err := l.NewClient(backend)
 	if err != nil {
 		l.emitResult(cfg, applied, false, "client: "+redactErr(err, cfg.Token))
-		return time.Time{}, nil, err
+		return time.Time{}, nil, nil, err
 	}
 	raw, version, status, err := fetchPolicy(ctx, client, cfg)
 	if err != nil {
 		l.emitResult(cfg, applied, false, redactErr(err, cfg.Token))
-		return time.Time{}, nil, err
+		return time.Time{}, nil, nil, err
 	}
 	if status == http.StatusNotFound {
 		l.emitResult(cfg, applied, false, "GET /v1/policy: 404")
-		return time.Time{}, nil, nil
+		return time.Time{}, nil, nil, nil
 	}
 	if status != http.StatusOK {
 		l.emitResult(cfg, applied, false, fmt.Sprintf("GET /v1/policy: HTTP %d", status))
-		return time.Time{}, nil, nil
+		return time.Time{}, nil, nil, nil
 	}
 	doc, err := policy.Decode(raw)
 	if err != nil {
 		l.emitResult(cfg, applied, false, err.Error())
-		return time.Time{}, nil, nil
+		return time.Time{}, nil, nil, nil
 	}
 	if version <= 0 {
 		version = desired
@@ -217,34 +217,35 @@ func (l *Loop) applyDesiredLocked(ctx context.Context) (time.Time, []scheduledBl
 	l.rememberDocument(doc, raw)
 	if err := l.saveAppliedDocument(raw); err != nil {
 		l.emitResult(cfg, applied, false, "persist document: "+err.Error())
-		return time.Time{}, nil, nil
+		return time.Time{}, nil, nil, nil
 	}
 	now := l.now()
 	evals, err := evaluateAllScheduled(doc, now)
 	if err != nil {
 		l.emitResult(cfg, applied, false, err.Error())
-		return time.Time{}, nil, nil
+		return time.Time{}, nil, nil, nil
 	}
-	expanded, err := expandFromEvals(doc, evals)
+	quotas := evaluateAllQuotas(doc, now)
+	expanded, err := expandActiveAppLocker(doc, evals, quotas)
 	if err != nil {
 		l.emitResult(cfg, applied, false, err.Error())
-		return time.Time{}, nil, nil
+		return time.Time{}, nil, nil, nil
 	}
-	// Stamp only when this apply writes scheduled block rules (active window).
+	// Stamp only when this apply writes scheduled/quota block rules (active).
 	// Inactive install must not stamp — converter 8001s then must not confirm.
-	if anyScheduledActive(evals) {
+	if anyScheduledActive(evals) || anyQuotaActive(quotas) {
 		l.markScheduledRulesApplied(time.Now())
 	}
 	errs := l.applyDocument(ctx, version, expanded)
 	if len(errs) > 0 {
 		l.emitResult(cfg, applied, false, formatElementErrors(errs))
-		return time.Time{}, nil, nil
+		return time.Time{}, nil, nil, nil
 	}
 	l.Applied.Set(version)
 	// Warn/terminate run outside Loop.mu (see reconcile / safeEnforcePolicy).
 	l.emitResult(cfg, version, true, "")
 	l.logf("policyapply: applied version %d", version)
-	return now, evals, nil
+	return now, evals, quotas, nil
 }
 
 func (l *Loop) detectDrift(ctx context.Context, man Manifest) []string {

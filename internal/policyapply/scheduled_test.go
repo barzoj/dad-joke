@@ -883,7 +883,7 @@ func TestScheduledSync_StaleLastActiveHealed(t *testing.T) {
 		l.mu.Unlock()
 		t.Fatal(err)
 	}
-	if err := l.syncScheduledAppLockerLocked(context.Background(), pol, evals); err != nil {
+	if err := l.syncScheduledAppLockerLocked(context.Background(), pol, evals, nil); err != nil {
 		l.mu.Unlock()
 		t.Fatal(err)
 	}
@@ -974,7 +974,7 @@ func callScheduledEdgesCtx(t *testing.T, loop *Loop, doc policy.Document, ctx co
 	if err != nil {
 		return err
 	}
-	return loop.scheduledEdges(ctx, doc, now, evals)
+	return loop.scheduledEdges(ctx, doc, now, evals, evaluateAllQuotas(doc, now))
 }
 
 func truncate(s string, n int) string {

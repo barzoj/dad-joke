@@ -26,15 +26,15 @@ const (
 // across PowerShell hash/publisher work or the AppLocker 8001 confirm wait.
 type scheduledRuntime struct {
 	mu sync.Mutex
-	// warnFired keys: kind|sid|unix(transition) (kind = sched|logon)
+	// warnFired keys: kind|sid|unix(transition) (kind = sched|logon|quota)
 	warnFired map[string]struct{}
-	// lastActive per sid
+	// lastActive per sid (scheduled blocks only; not used to gate AppLocker sync)
 	lastActive map[string]bool
 	// identCache keys: lower(clean path) → cached AppLocker hash/publisher
 	identCache map[string]cachedFileIdent
 	// rulesAppliedAt is wall-clock time stamped immediately before the apply
-	// that writes scheduled block rules for this activation. Zero means no such
-	// apply yet — confirm must not fall back to a lookback (stale install 8001).
+	// that writes scheduled/quota block rules for this activation. Zero means no
+	// such apply yet — confirm must not fall back to a lookback (stale install 8001).
 	rulesAppliedAt time.Time
 	// enforceConfirmed is true once ApplyConfirmed succeeded (8001 and
 	// Exe.AppLocker newer than rulesAppliedAt, plus effective deny rules).
@@ -127,6 +127,15 @@ func expandScheduled(doc policy.Document, now time.Time) (policy.Document, error
 	return expandFromEvals(doc, evals)
 }
 
+// expandScheduledAndQuotas merges active scheduled blocks and daily quotas.
+func expandScheduledAndQuotas(doc policy.Document, now time.Time) (policy.Document, error) {
+	sched, err := evaluateAllScheduled(doc, now)
+	if err != nil {
+		return doc, err
+	}
+	return expandActiveAppLocker(doc, sched, evaluateAllQuotas(doc, now))
+}
+
 func (l *Loop) saveAppliedDocument(raw json.RawMessage) error {
 	h := l.host()
 	path := l.paths().DocumentPath()
@@ -170,7 +179,7 @@ func (l *Loop) ensureSched() *scheduledRuntime {
 }
 
 // safeEnforcePolicy runs the 1-minute product-logic tick: logon-hours logoff
-// and scheduled app-block warn / activate / terminate / deactivate.
+// and scheduled / daily-quota app-block warn / activate / terminate / deactivate.
 // One Evaluate(now) feeds both AppLocker sync and edges. AppLocker sync holds
 // the apply mutex; warn/terminate (PowerShell identity) run outside it.
 func (l *Loop) safeEnforcePolicy(ctx context.Context) {
@@ -179,26 +188,30 @@ func (l *Loop) safeEnforcePolicy(ctx context.Context) {
 	}
 	l.mu.Lock()
 	l.safeEnforceLogonHoursLocked(ctx)
-	doc, ok := l.scheduledDocLocked()
+	doc, ok := l.appBlockDocLocked()
 	var (
-		now   time.Time
-		evals []scheduledBlockEval
-		err   error
+		now    time.Time
+		evals  []scheduledBlockEval
+		quotas []quotaEval
+		err    error
 	)
 	if ok {
 		now = l.now()
 		evals, err = evaluateAllScheduled(doc, now)
 		if err != nil {
 			l.logf("policyapply: scheduled evaluate: %v", err)
-		} else if err = l.syncScheduledAppLockerLocked(ctx, doc, evals); err != nil {
-			l.logf("policyapply: scheduled enforce: %v", err)
+		} else {
+			quotas = evaluateAllQuotas(doc, now)
+			if err = l.syncScheduledAppLockerLocked(ctx, doc, evals, quotas); err != nil {
+				l.logf("policyapply: scheduled enforce: %v", err)
+			}
 		}
 	}
 	l.mu.Unlock()
 	if !ok || err != nil {
 		return
 	}
-	if err := l.scheduledEdges(ctx, doc, now, evals); err != nil {
+	if err := l.scheduledEdges(ctx, doc, now, evals, quotas); err != nil {
 		l.logf("policyapply: scheduled edges: %v", err)
 	}
 }
@@ -236,15 +249,25 @@ func (l *Loop) scheduledDocLocked() (policy.Document, bool) {
 	return doc, true
 }
 
-// syncScheduledAppLockerLocked converges owned SrpV2 Exe to expandFromEvals(evals).
-// Idempotent: inactive desired with scheduled denies still owned ⇒ remove them.
+// appBlockDocLocked returns the last applied document when it carries scheduled
+// app blocks and/or daily app quotas (anything that synthesizes AppLocker + edges).
+func (l *Loop) appBlockDocLocked() (policy.Document, bool) {
+	doc, ok := l.appliedDocLocked()
+	if !ok || (len(doc.ScheduledAppBlocks) == 0 && len(doc.DailyAppQuotas) == 0) {
+		return policy.Document{}, false
+	}
+	return doc, true
+}
+
+// syncScheduledAppLockerLocked converges owned SrpV2 Exe to expandActiveAppLocker.
+// Idempotent: inactive desired with scheduled/quota denies still owned ⇒ remove them.
 // Does not use lastActive. Caller holds Loop.mu. Does not run warn/terminate.
 //
-// When the window is active but this process has no activation stamp yet (restart
+// When a block is active but this process has no activation stamp yet (restart
 // inside a window / equal desired), forces a re-apply so confirmation can wait on
 // an 8001 strictly after that write — never a lookback over install-time events.
-func (l *Loop) syncScheduledAppLockerLocked(ctx context.Context, doc policy.Document, evals []scheduledBlockEval) error {
-	expanded, err := expandFromEvals(doc, evals)
+func (l *Loop) syncScheduledAppLockerLocked(ctx context.Context, doc policy.Document, evals []scheduledBlockEval, quotas []quotaEval) error {
+	expanded, err := expandActiveAppLocker(doc, evals, quotas)
 	if err != nil {
 		return err
 	}
@@ -257,12 +280,12 @@ func (l *Loop) syncScheduledAppLockerLocked(ctx context.Context, doc policy.Docu
 		return err
 	}
 	prevExe := ExtractExePolicyFromOwned(man.machineOwned())
-	active := anyScheduledActive(evals)
+	active := anyScheduledActive(evals) || anyQuotaActive(quotas)
 	force := active && !l.hasActivationStamp()
 	if exePolicyEqual(desiredExe, prevExe) && !force {
 		return nil
 	}
-	// Stamp immediately before the write that adds/refreshes scheduled block rules.
+	// Stamp immediately before the write that adds/refreshes block rules.
 	// Wall clock (not Loop.Now) so Event Log TimeCreated compares correctly.
 	if active {
 		l.markScheduledRulesApplied(time.Now())
@@ -306,20 +329,21 @@ func anyScheduledActive(evals []scheduledBlockEval) bool {
 	return false
 }
 
-// scheduledEdges handles warn + terminate using a precomputed eval snapshot.
-// lastActive only drives warn/terminate edge behavior — not AppLocker sync.
+// scheduledEdges handles warn + terminate using precomputed eval snapshots.
+// lastActive only drives scheduled warn/terminate edge behavior — not AppLocker sync.
 // Must not run under Loop.mu (PowerShell identity / ApplyConfirmed wait).
 // Order: confirm AppLocker enforcement (8001 and fresh Exe.AppLocker after
 // apply), then terminate.
-func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.Time, evals []scheduledBlockEval) error {
+func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.Time, evals []scheduledBlockEval, quotas []quotaEval) error {
 	rt := l.ensureSched()
 	agentSID, _ := l.host().CurrentProcessSID()
 
 	// Terminate only after confirm success or the documented timeout (nil error).
 	// Any other ensure error (e.g. ctx cancel, missing activation stamp) skips terminate.
 	canTerminate := true
-	if anyScheduledActive(evals) {
-		if err := l.ensureEnforcementBeforeTerminate(ctx, evals); err != nil {
+	blocking := anyScheduledActive(evals) || anyQuotaActive(quotas)
+	if blocking {
+		if err := l.ensureEnforcementBeforeTerminate(ctx, evals, quotas); err != nil {
 			l.logf("policyapply: scheduled enforce confirm: %v", err)
 			canTerminate = false
 		}
@@ -359,7 +383,7 @@ func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.T
 		// While active, terminate matching processes every tick (idempotent).
 		// Only after ensureEnforcementBeforeTerminate succeeded or timed out.
 		if ev.Active && canTerminate {
-			if err := l.terminateMatching(ctx, rt, block, agentSID); err != nil {
+			if err := l.terminateMatchingRules(ctx, rt, block.SID, block.Rules, agentSID, "scheduled_block"); err != nil {
 				l.logf("policyapply: scheduled terminate: %v", err)
 			}
 		}
@@ -367,17 +391,54 @@ func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.T
 		rt.lastActive[block.SID] = ev.Active
 		rt.mu.Unlock()
 	}
+
+	dayStart := localDayStart(now)
+	for _, qe := range quotas {
+		key := warnKey("quota", qe.Quota.SID, dayStart)
+		if !qe.Warn {
+			// Clear so a mid-day re-arm (server clears then re-stamps warn_date)
+			// can fire again for the same local day.
+			rt.mu.Lock()
+			delete(rt.warnFired, key)
+			rt.mu.Unlock()
+		} else {
+			rt.mu.Lock()
+			_, fired := rt.warnFired[key]
+			rt.mu.Unlock()
+			if !fired {
+				title := "Dad Joke"
+				body := "Daily app time is almost used up"
+				if qe.Quota.WarnMinutes > 0 {
+					body = fmt.Sprintf("Daily app time almost used up (%d min left)", qe.Quota.WarnMinutes)
+				}
+				shown, err := l.warnSessions(ctx, qe.Quota.SID, title, body)
+				if err != nil {
+					l.logf("policyapply: daily_quota warn: %v", err)
+				}
+				if shown {
+					rt.mu.Lock()
+					rt.warnFired[key] = struct{}{}
+					rt.mu.Unlock()
+				}
+			}
+		}
+		if qe.Active && canTerminate {
+			if err := l.terminateMatchingRules(ctx, rt, qe.Quota.SID, qe.Quota.Rules, agentSID, "daily_quota"); err != nil {
+				l.logf("policyapply: daily_quota terminate: %v", err)
+			}
+		}
+	}
 	return nil
 }
 
 // ensureEnforcementBeforeTerminate waits until ApplyConfirmed (8001 and
 // Exe.AppLocker newer than the activation-apply stamp, plus effective XML
-// still containing the scheduled deny rules). On timeout it still returns
+// still containing the active deny rules). On timeout it still returns
 // nil (caller terminates), emits one unconfirmed fact, and leaves
 // enforceConfirmed false so the next tick retries confirmation. Missing
 // activation stamp or ctx cancel → error (caller skips terminate). Must not
 // run under Loop.mu.
-func (l *Loop) ensureEnforcementBeforeTerminate(ctx context.Context, evals []scheduledBlockEval) error {
+func (l *Loop) ensureEnforcementBeforeTerminate(ctx context.Context, evals []scheduledBlockEval, quotas []quotaEval) error {
 	rt := l.ensureSched()
 	rt.mu.Lock()
 	if rt.enforceConfirmed {
@@ -400,13 +461,18 @@ func (l *Loop) ensureEnforcementBeforeTerminate(ctx context.Context, evals []sch
 		poll = defaultEnforceConfirmPoll
 	}
 
+	factLabel := "scheduled_block"
+	if !anyScheduledActive(evals) && anyQuotaActive(quotas) {
+		factLabel = "daily_quota"
+	}
+
 	// Wall clock: Loop.Now is policy/schedule time and may be frozen in tests.
 	deadline := time.Now().Add(timeout)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ok, err := l.enforcementConfirmsNewRules(ctx, since, evals)
+		ok, err := l.enforcementConfirmsNewRules(ctx, since, evals, quotas)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -417,9 +483,9 @@ func (l *Loop) ensureEnforcementBeforeTerminate(ctx context.Context, evals []sch
 			rt.mu.Lock()
 			rt.enforceConfirmed = true
 			rt.mu.Unlock()
-			l.emitEnforcementConfirmedFact(since, confirmedAt)
-			l.logf("policyapply: scheduled enforcement confirmed since=%s at=%s",
-				since.UTC().Format(time.RFC3339Nano), confirmedAt.UTC().Format(time.RFC3339Nano))
+			l.emitEnforcementConfirmedFact(factLabel, since, confirmedAt)
+			l.logf("policyapply: %s enforcement confirmed since=%s at=%s",
+				factLabel, since.UTC().Format(time.RFC3339Nano), confirmedAt.UTC().Format(time.RFC3339Nano))
 			return nil
 		}
 		if !time.Now().Before(deadline) {
@@ -441,7 +507,7 @@ func (l *Loop) ensureEnforcementBeforeTerminate(ctx context.Context, evals []sch
 	}
 	rt.mu.Unlock()
 	if emit {
-		l.emitEnforcementUnconfirmedFact(since)
+		l.emitEnforcementUnconfirmedFact(factLabel, since)
 	}
 	return nil
 }
@@ -450,6 +516,11 @@ func (l *Loop) ensureEnforcementBeforeTerminate(ctx context.Context, evals []sch
 // Exe.AppLocker after since) and effective AppLocker XML still contains the
 // active scheduled deny rules. 8001 alone is not confirmation (issue #70).
 func (l *Loop) ApplyConfirmed(ctx context.Context, since time.Time, evals []scheduledBlockEval) (bool, error) {
+	return l.ApplyConfirmedWithQuotas(ctx, since, evals, nil)
+}
+
+// ApplyConfirmedWithQuotas is ApplyConfirmed including active daily quota rules.
+func (l *Loop) ApplyConfirmedWithQuotas(ctx context.Context, since time.Time, evals []scheduledBlockEval, quotas []quotaEval) (bool, error) {
 	ok, err := l.host().AppLockerPolicyAppliedSince(ctx, since)
 	if err != nil || !ok {
 		return false, err
@@ -458,55 +529,81 @@ func (l *Loop) ApplyConfirmed(ctx context.Context, since time.Time, evals []sche
 	if err != nil {
 		return false, err
 	}
-	if !xmlContainsScheduledRules(xml, evals) {
+	if !xmlContainsActiveRules(xml, evals, quotas) {
 		return false, nil
 	}
 	return true, nil
 }
 
-// enforcementConfirmsNewRules is the scheduled-block confirm predicate.
-func (l *Loop) enforcementConfirmsNewRules(ctx context.Context, since time.Time, evals []scheduledBlockEval) (bool, error) {
-	return l.ApplyConfirmed(ctx, since, evals)
+// enforcementConfirmsNewRules is the scheduled/quota confirm predicate.
+func (l *Loop) enforcementConfirmsNewRules(ctx context.Context, since time.Time, evals []scheduledBlockEval, quotas []quotaEval) (bool, error) {
+	return l.ApplyConfirmedWithQuotas(ctx, since, evals, quotas)
 }
 
 // xmlContainsScheduledRules reports whether effective AppLocker XML includes
 // evidence of the active scheduled deny rules (hash / path / publisher).
 func xmlContainsScheduledRules(xml string, evals []scheduledBlockEval) bool {
+	return xmlContainsActiveRules(xml, evals, nil)
+}
+
+// xmlContainsActiveRules reports whether effective AppLocker XML includes
+// evidence of active scheduled or daily-quota deny rules.
+func xmlContainsActiveRules(xml string, evals []scheduledBlockEval, quotas []quotaEval) bool {
 	lower := strings.ToLower(xml)
+	ruleHit := func(r policy.AppLockerRule) bool {
+		if h := strings.TrimSpace(r.SHA256); h != "" {
+			norm := strings.ToLower(strings.TrimPrefix(h, "0x"))
+			if norm != "" && strings.Contains(lower, norm) {
+				return true
+			}
+		}
+		if p := strings.TrimSpace(r.Path); p != "" {
+			if strings.Contains(lower, strings.ToLower(p)) {
+				return true
+			}
+		}
+		if pub := strings.TrimSpace(r.Publisher); pub != "" {
+			if strings.Contains(lower, strings.ToLower(pub)) {
+				return true
+			}
+		}
+		return false
+	}
 	for _, be := range evals {
 		if !be.Ev.Active {
 			continue
 		}
 		for _, r := range be.Block.Rules {
-			if h := strings.TrimSpace(r.SHA256); h != "" {
-				norm := strings.ToLower(strings.TrimPrefix(h, "0x"))
-				if norm != "" && strings.Contains(lower, norm) {
-					return true
-				}
+			if ruleHit(r) {
+				return true
 			}
-			if p := strings.TrimSpace(r.Path); p != "" {
-				if strings.Contains(lower, strings.ToLower(p)) {
-					return true
-				}
-			}
-			if pub := strings.TrimSpace(r.Publisher); pub != "" {
-				if strings.Contains(lower, strings.ToLower(pub)) {
-					return true
-				}
+		}
+	}
+	for _, qe := range quotas {
+		if !qe.Active {
+			continue
+		}
+		for _, r := range qe.Quota.Rules {
+			if ruleHit(r) {
+				return true
 			}
 		}
 	}
 	return false
 }
 
-func (l *Loop) emitEnforcementConfirmedFact(since, confirmedAt time.Time) {
+func (l *Loop) emitEnforcementConfirmedFact(label string, since, confirmedAt time.Time) {
 	cfg, err := l.loadConfig()
 	if err != nil {
 		l.logf("policyapply: skip confirmed fact (config): %v", err)
 		return
 	}
+	if label == "" {
+		label = "scheduled_block"
+	}
 	title := truncateRunes(fmt.Sprintf(
-		"scheduled_block enforcement confirmed since=%s at=%s",
+		"%s enforcement confirmed since=%s at=%s",
+		label,
 		since.UTC().Format(time.RFC3339Nano),
 		confirmedAt.UTC().Format(time.RFC3339Nano),
 	), 256)
@@ -523,14 +620,18 @@ func (l *Loop) emitEnforcementConfirmedFact(since, confirmedAt time.Time) {
 	})
 }
 
-func (l *Loop) emitEnforcementUnconfirmedFact(since time.Time) {
+func (l *Loop) emitEnforcementUnconfirmedFact(label string, since time.Time) {
 	cfg, err := l.loadConfig()
 	if err != nil {
 		l.logf("policyapply: skip unconfirmed fact (config): %v", err)
 		return
 	}
+	if label == "" {
+		label = "scheduled_block"
+	}
 	title := truncateRunes(fmt.Sprintf(
-		"scheduled_block enforcement unconfirmed; terminated anyway since=%s at=%s",
+		"%s enforcement unconfirmed; terminated anyway since=%s at=%s",
+		label,
 		since.UTC().Format(time.RFC3339Nano),
 		time.Now().UTC().Format(time.RFC3339Nano),
 	), 256)
@@ -548,15 +649,25 @@ func (l *Loop) emitEnforcementUnconfirmedFact(since time.Time) {
 }
 
 // scheduledEvalSnapshotLocked evaluates all scheduled blocks at l.now().
-// Caller holds Loop.mu.
+// Caller holds Loop.mu. Prefer appBlockEvalSnapshotLocked when quotas matter.
 func (l *Loop) scheduledEvalSnapshotLocked() (time.Time, []scheduledBlockEval, error) {
-	doc, ok := l.scheduledDocLocked()
+	now, evals, _, err := l.appBlockEvalSnapshotLocked()
+	return now, evals, err
+}
+
+// appBlockEvalSnapshotLocked evaluates scheduled blocks and daily quotas at l.now().
+// Caller holds Loop.mu.
+func (l *Loop) appBlockEvalSnapshotLocked() (time.Time, []scheduledBlockEval, []quotaEval, error) {
+	doc, ok := l.appBlockDocLocked()
 	if !ok {
-		return time.Time{}, nil, nil
+		return time.Time{}, nil, nil, nil
 	}
 	now := l.now()
 	evals, err := evaluateAllScheduled(doc, now)
-	return now, evals, err
+	if err != nil {
+		return now, nil, nil, err
+	}
+	return now, evals, evaluateAllQuotas(doc, now), nil
 }
 
 // warnSessions shows a toast in Active/Locked sessions for userSID.
@@ -589,6 +700,10 @@ func (l *Loop) warnSessions(ctx context.Context, userSID, title, body string) (s
 }
 
 func (l *Loop) terminateMatching(ctx context.Context, rt *scheduledRuntime, block policy.ScheduledAppBlock, agentSID string) error {
+	return l.terminateMatchingRules(ctx, rt, block.SID, block.Rules, agentSID, "scheduled_block")
+}
+
+func (l *Loop) terminateMatchingRules(ctx context.Context, rt *scheduledRuntime, sid string, rules []policy.AppLockerRule, agentSID, factLabel string) error {
 	procs, err := l.host().EnumerateProcesses(ctx)
 	if err != nil {
 		return err
@@ -599,7 +714,7 @@ func (l *Loop) terminateMatching(ctx context.Context, rt *scheduledRuntime, bloc
 		if p.Protected || p.PID == 0 {
 			continue
 		}
-		if !strings.EqualFold(p.OwnerSID, block.SID) {
+		if !strings.EqualFold(p.OwnerSID, sid) {
 			continue
 		}
 		if agentSID != "" && strings.EqualFold(p.OwnerSID, agentSID) {
@@ -609,10 +724,10 @@ func (l *Loop) terminateMatching(ctx context.Context, rt *scheduledRuntime, bloc
 			continue
 		}
 		path := strings.TrimSpace(p.Path)
-		if path == "" || !processMayMatchRules(path, block.Rules) {
+		if path == "" || !processMayMatchRules(path, rules) {
 			continue
 		}
-		if !processMatchesRulesCached(h, rt, p, block.Rules) {
+		if !processMatchesRulesCached(h, rt, p, rules) {
 			continue
 		}
 		if err := h.TerminateProcess(ctx, p.PID); err != nil {
@@ -621,7 +736,7 @@ func (l *Loop) terminateMatching(ctx context.Context, rt *scheduledRuntime, bloc
 			}
 			continue
 		}
-		l.emitTerminateFact(block.SID, p)
+		l.emitTerminateFact(factLabel, sid, p)
 	}
 	return first
 }
@@ -819,15 +934,18 @@ func hashesEqual(a, b string) bool {
 	return norm(a) == norm(b)
 }
 
-func (l *Loop) emitTerminateFact(userSID string, p HostProcess) {
+func (l *Loop) emitTerminateFact(factLabel, userSID string, p HostProcess) {
 	cfg, err := l.loadConfig()
 	if err != nil {
 		l.logf("policyapply: skip terminate fact (config): %v", err)
 		return
 	}
+	if factLabel == "" {
+		factLabel = "scheduled_block"
+	}
 	title := truncateRunes(fmt.Sprintf(
-		"scheduled_block terminate pid=%d path=%s at=%s",
-		p.PID, p.Path, l.now().UTC().Format(time.RFC3339Nano),
+		"%s terminate pid=%d path=%s at=%s",
+		factLabel, p.PID, p.Path, l.now().UTC().Format(time.RFC3339Nano),
 	), 256)
 	l.logf("policyapply: %s", title)
 	ok := true

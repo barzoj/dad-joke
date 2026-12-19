@@ -13,8 +13,9 @@ import (
 )
 
 // e2eLastNotifyFile is written under ProgramData when NotifySession succeeds
-// (e2ediag builds only). Win11 Pro scheduled-block E2E asserts the warn toast
-// was launched into the console session without adding production facts.
+// (e2ediag builds only). Win11 Pro scheduled-block / daily-quota E2E asserts
+// the warn toast was launched into the console session without adding
+// production facts.
 const e2eLastNotifyFile = "e2e-last-notify.json"
 
 type e2eLastNotify struct {
