@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/barzoj/dad-joke/gen/go/agentapi"
 	"github.com/barzoj/dad-joke/internal/policy"
 	"github.com/barzoj/dad-joke/internal/policycatalog"
+	"github.com/barzoj/dad-joke/internal/schedule"
 )
 
 func TestLocalTodayAndDayStart(t *testing.T) {
@@ -306,6 +308,120 @@ func TestDailyQuota_RemovedQuotaRearmsOnReapply(t *testing.T) {
 	if len(host.notifications) != 2 {
 		t.Fatalf("re-assign after quota removal must toast again; notifications=%d", len(host.notifications))
 	}
+}
+
+func TestExpandActiveAppLocker_UniqueRuleIDsAcrossSources(t *testing.T) {
+	t.Parallel()
+	// Same deny hash from scheduled + quota (deterministic ruleGUID collision)
+	// plus permanent block_exe — all three emit the shared T-27 allow baseline.
+	sharedHash := "0x" + strings.Repeat("aa", 32)
+	permHash := "0x" + strings.Repeat("bb", 32)
+
+	perm, err := policycatalog.AppLockerEnforceMachineEntries(testChildSID, []policy.AppLockerRule{{
+		SHA256: permHash, SourceFileName: "perm.exe",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := policy.Document{Machine: perm}
+	sched := []scheduledBlockEval{{
+		Block: policy.ScheduledAppBlock{
+			SID: testChildSID,
+			Rules: []policy.AppLockerRule{{
+				SHA256: sharedHash, SourceFileName: "shared.exe",
+			}},
+		},
+		Ev: schedule.Eval{Active: true},
+	}}
+	quotas := []quotaEval{{
+		Quota: policy.DailyAppQuota{
+			SID: testChildSID,
+			Rules: []policy.AppLockerRule{{
+				SHA256: sharedHash, SourceFileName: "shared.exe",
+			}},
+			BlockedDate: "2026-03-02",
+		},
+		Active: true,
+	}}
+	expanded, err := expandActiveAppLocker(doc, sched, quotas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := ExtractExePolicy(expanded.Machine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateExePolicy(exe); err != nil {
+		t.Fatalf("ValidateExePolicy: %v", err)
+	}
+	xmlDoc, err := BuildAppLockerPolicyXML(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := collectAppLockerRuleIDs(t, xmlDoc)
+	if len(ids) < 3 {
+		t.Fatalf("expected allow baseline + ≥2 deny rules; ids=%v xml=%s", ids, truncate(xmlDoc, 400))
+	}
+	seen := map[string]struct{}{}
+	for _, id := range ids {
+		low := strings.ToLower(strings.Trim(id, "{}"))
+		if !validAppLockerRuleGUID(low) {
+			t.Fatalf("invalid AppLocker rule Id %q in xml=%s", id, truncate(xmlDoc, 400))
+		}
+		if _, dup := seen[low]; dup {
+			t.Fatalf("duplicate AppLocker rule Id %q (UniqueRuleIdConstraint); ids=%v", id, ids)
+		}
+		seen[low] = struct{}{}
+	}
+	if _, ok := seen["00000000-0000-4000-8000-0000000000a1"]; !ok {
+		t.Fatalf("missing shared T-27 allow baseline Id; ids=%v", ids)
+	}
+	// Shared hash must appear once (not twice from sched+quota).
+	normShared := strings.TrimPrefix(strings.ToLower(sharedHash), "0x")
+	normPerm := strings.TrimPrefix(strings.ToLower(permHash), "0x")
+	lowXML := strings.ToLower(xmlDoc)
+	if !strings.Contains(lowXML, normShared) || !strings.Contains(lowXML, normPerm) {
+		t.Fatalf("xml missing expected hashes; xml=%s", truncate(xmlDoc, 400))
+	}
+	if strings.Count(lowXML, normShared) != 1 {
+		t.Fatalf("shared deny hash must appear once after merge; count=%d xml=%s",
+			strings.Count(lowXML, normShared), truncate(xmlDoc, 400))
+	}
+}
+
+var appLockerRuleIDAttr = regexp.MustCompile(`(?i)\sId="([^"]+)"`)
+
+func collectAppLockerRuleIDs(t *testing.T, xmlDoc string) []string {
+	t.Helper()
+	matches := appLockerRuleIDAttr.FindAllStringSubmatch(xmlDoc, -1)
+	ids := make([]string, 0, len(matches))
+	for _, m := range matches {
+		ids = append(ids, m[1])
+	}
+	if len(ids) == 0 {
+		t.Fatalf("no Id attributes in xml=%s", truncate(xmlDoc, 200))
+	}
+	return ids
+}
+
+func validAppLockerRuleGUID(id string) bool {
+	id = strings.Trim(id, "{}")
+	if len(id) != 36 {
+		return false
+	}
+	for i, r := range id {
+		switch i {
+		case 8, 13, 18, 23:
+			if r != '-' {
+				return false
+			}
+		default:
+			if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func TestDailyQuota_CoexistsWithBlockExeAndScheduled(t *testing.T) {

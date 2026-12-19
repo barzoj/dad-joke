@@ -171,6 +171,8 @@ func TestDailyQuotaPro_NonTargetUserNotKilled(t *testing.T) {
 
 	backupLocalGPO(t)
 	backupAppLocker(t)
+	// Register clear first so LIFO cleanup stops the agent (install cleanup)
+	// before AppLocker restore — avoids stale PolicyConverter races after fail.
 	t.Cleanup(func() {
 		killProbeLeftovers(t)
 		clearAppLockerE2E(t)
@@ -179,6 +181,14 @@ func TestDailyQuotaPro_NonTargetUserNotKilled(t *testing.T) {
 	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
 	hash := extractAppLockerHashData(t, denyXML)
 	today := time.Now().Format("2006-01-02")
+
+	// e2eLaunchInSessionAsync talks to e2ediag via ipc-control.json under the
+	// installed agent — install an empty document first, then launch probes,
+	// then bump to blocked_date.
+	mock := startMockPolicyAPI(t)
+	mock.SetDocument(1, e2eEmptyDoc())
+	installPolicyAgent(t, mock)
+	mock.waitApplied(t, 1, 180*time.Second)
 
 	otherUser, otherPass := createStandardUser(t, "djqbg_")
 	otherPID, err := startAsUserAsync(t, otherUser, otherPass, probe, []string{"-n", "300", "127.0.0.1"})
@@ -199,10 +209,8 @@ func TestDailyQuotaPro_NonTargetUserNotKilled(t *testing.T) {
 		t.Fatal("console probe exited before quota apply")
 	}
 
-	mock := startMockPolicyAPI(t)
-	mock.SetDocument(1, dailyQuotaDoc(sid, hash, probe, today, ""))
-	installPolicyAgent(t, mock)
-	mock.waitApplied(t, 1, 180*time.Second)
+	mock.SetDocument(2, dailyQuotaDoc(sid, hash, probe, today, ""))
+	mock.waitApplied(t, 2, 180*time.Second)
 
 	deadline := time.Now().Add(90 * time.Second)
 	for processAlive(t, consolePID) {

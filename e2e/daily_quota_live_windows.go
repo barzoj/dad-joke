@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -313,12 +312,13 @@ func waitMachineRegistered(t *testing.T, cp *liveControlPlane, machineID string,
 	}
 }
 
-// signedForegroundExe copies a resident signed Win32 GUI into Program Files.
-// Windows 11 Paint/WordPad/Calculator paths are often stubs that exit or hand
-// off to a Store app with a different path and hash, so those are not used.
+// signedForegroundExe returns a resident signed Win32 GUI path that stays open
+// in an interactive session until terminated. Launch in place from System32 —
+// copying charmap/osk/magnify out of System32 without MUI/SXS resources makes
+// them exit immediately (breaking quota foreground accounting). Paint/WordPad/
+// Calculator are often Store stubs with a different path/hash, so unused here.
 func signedForegroundExe(t *testing.T) string {
 	t.Helper()
-	var src string
 	for _, p := range []string{
 		`C:\Windows\System32\charmap.exe`,
 		`C:\Windows\System32\osk.exe`,
@@ -328,24 +328,11 @@ func signedForegroundExe(t *testing.T) string {
 		if err != nil || info.Size() < 50*1024 {
 			continue
 		}
-		src = p
-		break
+		t.Cleanup(func() { killProcessesAtPath(t, p) })
+		return p
 	}
-	if src == "" {
-		t.Fatal("no resident signed GUI executable found for foreground quota telemetry (charmap/osk/magnify)")
-	}
-	dir := probeExeDir()
-	dst := filepath.Join(dir, "quota-gui.exe")
-	mustPowershell(t, fmt.Sprintf(`
-$ErrorActionPreference='Stop'
-New-Item -ItemType Directory -Force -Path %s | Out-Null
-Copy-Item -Force -Path %s -Destination %s
-`, quotePS(dir), quotePS(src), quotePS(dst)))
-	t.Cleanup(func() {
-		killProcessesAtPath(t, dst)
-		_, _ = powershell(t, fmt.Sprintf(`Remove-Item -LiteralPath %s -Force -ErrorAction SilentlyContinue`, quotePS(dst)))
-	})
-	return dst
+	t.Fatal("no resident signed GUI executable found for foreground quota telemetry (charmap/osk/magnify)")
+	return ""
 }
 
 func appLockerHashForPath(t *testing.T, exePath, userSID string) string {

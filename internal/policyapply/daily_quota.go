@@ -2,6 +2,7 @@ package policyapply
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/barzoj/dad-joke/internal/policy"
@@ -72,16 +73,41 @@ func expandFromQuotaEvals(doc policy.Document, evals []quotaEval) (policy.Docume
 		return doc, nil
 	}
 	out := doc
-	out.Machine = append(append([]policy.RegistryEntry{}, doc.Machine...), extra...)
+	out.Machine = mergeMachineEntriesByKey(doc.Machine, extra)
 	return out, nil
 }
 
 // expandActiveAppLocker merges permanent machine[] with active scheduled blocks
 // and active daily quotas (shared T-27 allow baseline via AppLockerEnforceMachineEntries).
+// Identical SrpV2 keys (shared allow baseline, same deny GUID) are merged once so
+// Set-AppLockerPolicy never sees duplicate UniqueRuleIdConstraint IDs.
 func expandActiveAppLocker(doc policy.Document, sched []scheduledBlockEval, quotas []quotaEval) (policy.Document, error) {
 	expanded, err := expandFromEvals(doc, sched)
 	if err != nil {
 		return doc, err
 	}
 	return expandFromQuotaEvals(expanded, quotas)
+}
+
+// mergeMachineEntriesByKey appends add onto base, keeping a single entry per
+// (key, value) slot. Later identical AppLocker allow-baseline / deny GUIDs from
+// overlapping block_exe + scheduled + quota expands are dropped.
+func mergeMachineEntriesByKey(base, add []policy.RegistryEntry) []policy.RegistryEntry {
+	out := make([]policy.RegistryEntry, 0, len(base)+len(add))
+	seen := make(map[string]struct{}, len(base)+len(add))
+	appendOne := func(e policy.RegistryEntry) {
+		k := strings.ToLower(e.Key) + "\x00" + strings.ToLower(e.Value)
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, e)
+	}
+	for _, e := range base {
+		appendOne(e)
+	}
+	for _, e := range add {
+		appendOne(e)
+	}
+	return out
 }

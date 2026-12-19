@@ -113,7 +113,7 @@ func expandFromEvals(doc policy.Document, evals []scheduledBlockEval) (policy.Do
 		return doc, nil
 	}
 	out := doc
-	out.Machine = append(append([]policy.RegistryEntry{}, doc.Machine...), extra...)
+	out.Machine = mergeMachineEntriesByKey(doc.Machine, extra)
 	return out, nil
 }
 
