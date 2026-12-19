@@ -33,6 +33,13 @@ func fail(field, msg string) *Error {
 	return &Error{Field: field, Msg: msg}
 }
 
+// QuotaStamp is the durable runtime stamp for one SID's daily app quota.
+// Fed into Resolve so ReconcileAll / fan-out preserve blocked_date / warn_date.
+type QuotaStamp struct {
+	BlockedDate string // YYYY-MM-DD or ""
+	WarnDate    string // YYYY-MM-DD or ""
+}
+
 // Input is everything the pure resolver needs (no store, no clock).
 type Input struct {
 	ProfileIDs []string
@@ -40,6 +47,8 @@ type Input struct {
 	Vars       store.AssignmentVars
 	// Profiles is keyed by profile id. Missing ids → error.
 	Profiles map[string]store.Profile
+	// QuotaStamps is keyed by child SID. Empty/nil means no stamps.
+	QuotaStamps map[string]QuotaStamp
 }
 
 // Result is a compiled T-25 document plus provenance.
@@ -141,6 +150,7 @@ func Resolve(in Input) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
+		params = overlayQuotaStamps(it.setting.DefinitionID, params, in.QuotaStamps)
 		raw, err := emitSetting(it.setting.DefinitionID, it.setting.State, params)
 		if err != nil {
 			return nil, mapEmit(err, it.src)
@@ -324,11 +334,11 @@ func mapEmit(err error, src string) error {
 }
 
 type slotEntry struct {
-	side    string // machine | user | logon_hours | scheduled_app_block
+	side    string // machine | user | logon_hours | scheduled_app_block | daily_app_quota
 	sid     string
 	key     string
 	value   string
-	payload any // registry entry map, hours string, or scheduled block map
+	payload any // registry entry map, hours string, scheduled block, or daily quota map
 	from    string
 }
 
@@ -337,6 +347,7 @@ type fragment struct {
 	users     map[string][]map[string]any
 	hours     map[string]map[string]any // sid → logon_hours object (hours + warn_minutes)
 	scheduled map[string]map[string]any // sid → scheduled_app_block object
+	quotas    map[string]map[string]any // sid → daily_app_quota object
 }
 
 func parseFragment(raw json.RawMessage) (fragment, error) {
@@ -346,6 +357,7 @@ func parseFragment(raw json.RawMessage) (fragment, error) {
 		Extras  *struct {
 			LogonHours         []map[string]any `json:"logon_hours"`
 			ScheduledAppBlocks []map[string]any `json:"scheduled_app_blocks"`
+			DailyAppQuotas     []map[string]any `json:"daily_app_quotas"`
 		} `json:"extras"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
@@ -356,6 +368,7 @@ func parseFragment(raw json.RawMessage) (fragment, error) {
 		users:     doc.Users,
 		hours:     map[string]map[string]any{},
 		scheduled: map[string]map[string]any{},
+		quotas:    map[string]map[string]any{},
 	}
 	if out.machine == nil {
 		out.machine = []map[string]any{}
@@ -378,8 +391,41 @@ func parseFragment(raw json.RawMessage) (fragment, error) {
 			}
 			out.scheduled[sid] = e
 		}
+		for _, e := range doc.Extras.DailyAppQuotas {
+			sid, _ := e["sid"].(string)
+			if sid == "" {
+				continue
+			}
+			out.quotas[sid] = e
+		}
 	}
 	return out, nil
+}
+
+// overlayQuotaStamps injects durable blocked_date / warn_date into daily
+// quota emit params so ReconcileAll preserves active stamps.
+func overlayQuotaStamps(definitionID string, params map[string]any, stamps map[string]QuotaStamp) map[string]any {
+	if definitionID != policycatalog.IDAppLockerDailyAppQuota {
+		return params
+	}
+	// blocked_date / warn_date are server-owned. Strip any assignment-supplied
+	// values, then overlay durable quota_states stamps for this SID.
+	out := cloneParams(params)
+	delete(out, "blocked_date")
+	delete(out, "warn_date")
+	sid, _ := params["sid"].(string)
+	sid = strings.TrimSpace(sid)
+	st, ok := stamps[sid]
+	if !ok {
+		return out
+	}
+	if st.BlockedDate != "" {
+		out["blocked_date"] = st.BlockedDate
+	}
+	if st.WarnDate != "" {
+		out["warn_date"] = st.WarnDate
+	}
+	return out
 }
 
 func mergeFragment(slots map[string]slotEntry, frag fragment, override bool, src string) error {
@@ -430,6 +476,18 @@ func mergeFragment(slots map[string]slotEntry, frag fragment, override bool, src
 			return err
 		}
 	}
+	qs := make([]string, 0, len(frag.quotas))
+	for sid := range frag.quotas {
+		qs = append(qs, sid)
+	}
+	sort.Strings(qs)
+	for _, sid := range qs {
+		if err := claimSlot(slots, slotEntry{
+			side: "daily_app_quota", sid: sid, payload: frag.quotas[sid], from: src,
+		}, override); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -460,6 +518,8 @@ func slotID(e slotEntry) string {
 		return "logon_hours|" + e.sid
 	case "scheduled_app_block":
 		return "scheduled_app_block|" + e.sid
+	case "daily_app_quota":
+		return "daily_app_quota|" + e.sid
 	case "user":
 		return "user|" + e.sid + "|" + strings.ToLower(e.key) + "|" + e.value
 	default:
@@ -489,6 +549,7 @@ func buildDocument(slots map[string]slotEntry) map[string]any {
 	users := map[string][]any{}
 	var hours []any
 	var scheduled []any
+	var quotas []any
 
 	ids := make([]string, 0, len(slots))
 	for id := range slots {
@@ -506,6 +567,8 @@ func buildDocument(slots map[string]slotEntry) map[string]any {
 			hours = append(hours, e.payload)
 		case "scheduled_app_block":
 			scheduled = append(scheduled, e.payload)
+		case "daily_app_quota":
+			quotas = append(quotas, e.payload)
 		}
 	}
 	doc["machine"] = machine
@@ -520,6 +583,9 @@ func buildDocument(slots map[string]slotEntry) map[string]any {
 	}
 	if len(scheduled) > 0 {
 		extras["scheduled_app_blocks"] = scheduled
+	}
+	if len(quotas) > 0 {
+		extras["daily_app_quotas"] = quotas
 	}
 	if len(extras) > 0 {
 		doc["extras"] = extras

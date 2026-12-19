@@ -106,8 +106,8 @@ func TestControlAPI_Healthz_EndToEnd(t *testing.T) {
 		if resp.JSON200 == nil {
 			t.Fatalf("JSON200 is nil; body=%s", resp.Body)
 		}
-		if resp.JSON200.Status != controlapi.Ok {
-			t.Fatalf("status field = %q, want %q", resp.JSON200.Status, controlapi.Ok)
+		if resp.JSON200.Status != controlapi.HealthResponseStatusOk {
+			t.Fatalf("status field = %q, want %q", resp.JSON200.Status, controlapi.HealthResponseStatusOk)
 		}
 		var raw map[string]string
 		if err := json.Unmarshal(resp.Body, &raw); err != nil {

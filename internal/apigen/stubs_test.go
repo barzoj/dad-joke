@@ -169,7 +169,7 @@ type controlStub struct {
 }
 
 func (s controlStub) GetHealthz(context.Context, controlapi.GetHealthzRequestObject) (controlapi.GetHealthzResponseObject, error) {
-	return controlapi.GetHealthz200JSONResponse{Status: controlapi.Ok}, nil
+	return controlapi.GetHealthz200JSONResponse{Status: controlapi.HealthResponseStatusOk}, nil
 }
 
 func (s controlStub) CreateAgentToken(_ context.Context, req controlapi.CreateAgentTokenRequestObject) (controlapi.CreateAgentTokenResponseObject, error) {

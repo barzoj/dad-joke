@@ -12,6 +12,7 @@ type Document struct {
 	Users              map[string][]RegistryEntry
 	LogonHours         []LogonHoursEntry
 	ScheduledAppBlocks []ScheduledAppBlock
+	DailyAppQuotas     []DailyAppQuota
 }
 
 // RegistryEntry is one MS-GPREG instruction from the document.
@@ -52,48 +53,50 @@ func Decode(raw json.RawMessage) (Document, error) {
 		Users:              make(map[string][]RegistryEntry, len(users)),
 		LogonHours:         nil,
 		ScheduledAppBlocks: nil,
+		DailyAppQuotas:     nil,
 	}
 	for sid, entries := range users {
 		out.Users[sid] = toExported(entries)
 	}
 	if extrasRaw, ok := probe["extras"]; ok {
-		hours, blocks, err := decodeExtras(extrasRaw)
+		hours, blocks, quotas, err := decodeExtras(extrasRaw)
 		if err != nil {
 			return Document{}, err
 		}
 		out.LogonHours = hours
 		out.ScheduledAppBlocks = blocks
+		out.DailyAppQuotas = quotas
 	}
 	return out, nil
 }
 
-func decodeExtras(extrasRaw json.RawMessage) ([]LogonHoursEntry, []ScheduledAppBlock, error) {
+func decodeExtras(extrasRaw json.RawMessage) ([]LogonHoursEntry, []ScheduledAppBlock, []DailyAppQuota, error) {
 	extrasRaw = bytes.TrimSpace(extrasRaw)
 	if len(extrasRaw) == 0 || string(extrasRaw) == "null" {
-		return nil, nil, fail("document.extras", "must be an object")
+		return nil, nil, nil, fail("document.extras", "must be an object")
 	}
 	var probe map[string]json.RawMessage
 	if err := json.Unmarshal(extrasRaw, &probe); err != nil {
-		return nil, nil, fail("document.extras", "must be an object")
+		return nil, nil, nil, fail("document.extras", "must be an object")
 	}
 	var hours []LogonHoursEntry
 	if hoursRaw, ok := probe["logon_hours"]; ok {
 		hoursRaw = bytes.TrimSpace(hoursRaw)
 		if len(hoursRaw) == 0 || hoursRaw[0] != '[' {
-			return nil, nil, fail("document.extras.logon_hours", "must be an array")
+			return nil, nil, nil, fail("document.extras.logon_hours", "must be an array")
 		}
 		dec := json.NewDecoder(bytes.NewReader(hoursRaw))
 		dec.DisallowUnknownFields()
 		var entries []logonHoursEntry
 		if err := dec.Decode(&entries); err != nil {
-			return nil, nil, fail("document.extras.logon_hours", "invalid JSON")
+			return nil, nil, nil, fail("document.extras.logon_hours", "invalid JSON")
 		}
 		hours = make([]LogonHoursEntry, 0, len(entries))
 		for i, e := range entries {
 			field := "document.extras.logon_hours[" + strconv.Itoa(i) + "]"
 			entry, err := parseLogonHoursEntryJSON(e, field)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			hours = append(hours, entry)
 		}
@@ -102,25 +105,47 @@ func decodeExtras(extrasRaw json.RawMessage) ([]LogonHoursEntry, []ScheduledAppB
 	if blocksRaw, ok := probe["scheduled_app_blocks"]; ok {
 		blocksRaw = bytes.TrimSpace(blocksRaw)
 		if len(blocksRaw) == 0 || blocksRaw[0] != '[' {
-			return nil, nil, fail("document.extras.scheduled_app_blocks", "must be an array")
+			return nil, nil, nil, fail("document.extras.scheduled_app_blocks", "must be an array")
 		}
 		dec := json.NewDecoder(bytes.NewReader(blocksRaw))
 		dec.DisallowUnknownFields()
 		var entries []scheduledAppBlockJSON
 		if err := dec.Decode(&entries); err != nil {
-			return nil, nil, fail("document.extras.scheduled_app_blocks", "invalid JSON")
+			return nil, nil, nil, fail("document.extras.scheduled_app_blocks", "invalid JSON")
 		}
 		blocks = make([]ScheduledAppBlock, 0, len(entries))
 		for i, e := range entries {
 			field := "document.extras.scheduled_app_blocks[" + strconv.Itoa(i) + "]"
 			b, err := parseScheduledAppBlockJSON(e, field)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			blocks = append(blocks, b)
 		}
 	}
-	return hours, blocks, nil
+	var quotas []DailyAppQuota
+	if quotasRaw, ok := probe["daily_app_quotas"]; ok {
+		quotasRaw = bytes.TrimSpace(quotasRaw)
+		if len(quotasRaw) == 0 || quotasRaw[0] != '[' {
+			return nil, nil, nil, fail("document.extras.daily_app_quotas", "must be an array")
+		}
+		dec := json.NewDecoder(bytes.NewReader(quotasRaw))
+		dec.DisallowUnknownFields()
+		var entries []dailyAppQuotaJSON
+		if err := dec.Decode(&entries); err != nil {
+			return nil, nil, nil, fail("document.extras.daily_app_quotas", "invalid JSON")
+		}
+		quotas = make([]DailyAppQuota, 0, len(entries))
+		for i, e := range entries {
+			field := "document.extras.daily_app_quotas[" + strconv.Itoa(i) + "]"
+			q, err := parseDailyAppQuotaJSON(e, field)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			quotas = append(quotas, q)
+		}
+	}
+	return hours, blocks, quotas, nil
 }
 
 func toExported(in []registryEntry) []RegistryEntry {

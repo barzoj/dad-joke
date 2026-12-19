@@ -152,6 +152,59 @@ func Builtins() []store.PolicyDefinition {
 			ImportRev: ImportRev,
 		},
 		{
+			ID:          IDAppLockerDailyAppQuota,
+			Source:      store.PolicyDefinitionSourceBuiltin,
+			Class:       store.PolicyDefinitionClassBoth,
+			DisplayName: "Daily AppLocker app quota",
+			Explain:     "Limit foreground time for listed executables to limit_minutes per machine-local calendar day. The server accounts fg_seconds only, stamps blocked_date / warn_date into the compiled extras.daily_app_quotas entry, and the agent enforces the stamp offline. Optional days filter (su–sa); warn_minutes before exhaustion shows a one-time session warning (default 10; 0 = off). Coexists with block_exe and block_apps_scheduled on the same SID.",
+			ParamsSchema: mustJSON(map[string]any{
+				"type":                 "object",
+				"required":             []string{"sid", "rules", "limit_minutes"},
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"sid": map[string]any{"type": "string", "description": "Target user SID (non-privileged)"},
+					"rules": map[string]any{
+						"type":     "array",
+						"minItems": 1,
+						"items": map[string]any{
+							"type":                 "object",
+							"additionalProperties": false,
+							"properties": map[string]any{
+								"sha256":           map[string]any{"type": "string"},
+								"publisher":        map[string]any{"type": "string"},
+								"binary_name":      map[string]any{"type": "string", "description": "Optional AppLocker BinaryName (default \"*\"; requires publisher)"},
+								"path":             map[string]any{"type": "string"},
+								"source_file_name": map[string]any{"type": "string"},
+							},
+						},
+					},
+					"limit_minutes": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"description": "Daily foreground minutes shared across matching rules",
+					},
+					"days": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "string",
+							"enum": []string{"su", "mo", "tu", "we", "th", "fr", "sa"},
+						},
+						"minItems":    1,
+						"description": "Optional day-of-week filter; omitted means every day",
+					},
+					"warn_minutes": map[string]any{
+						"type":        "integer",
+						"minimum":     0,
+						"maximum":     60,
+						"default":     10,
+						"description": "Minutes before exhaustion to warn once (default 10; 0 = off)",
+					},
+				},
+			}),
+			Emits:     []string{"extras.daily_app_quotas"},
+			ImportRev: ImportRev,
+		},
+		{
 			ID:          IDDisableTaskMgr,
 			Source:      store.PolicyDefinitionSourceBuiltin,
 			Class:       store.PolicyDefinitionClassUser,

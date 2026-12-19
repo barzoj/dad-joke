@@ -14,8 +14,9 @@ using TypeSpec.OpenAPI;
  * Placeholder values for `$CHILD_SID` / `$EXE_SHA256` live in `vars`.
  * Overrides use the same `{definition_id, state, params}` shape as profile
  * settings — never raw registry keys. Weekly app-block schedules ride in
- * compiled `extras.scheduled_app_blocks` (agent-local evaluation). Quotas
- * and plugin gates are out of scope.
+ * compiled `extras.scheduled_app_blocks` (agent-local evaluation). Daily
+ * app quotas ride in `extras.daily_app_quotas` with server-stamped
+ * `blocked_date` / `warn_date`. Plugin gates are out of scope.
  */
 namespace DadJoke.Common;
 
@@ -155,6 +156,53 @@ model PolicyStatus {
    * machine's latest heartbeat time zone (empty when no scheduled blocks).
    */
   scheduled_blocks?: ScheduledBlockStatus[];
+
+  /**
+   * Daily app-quota status from assignment params, today's fg usage, and
+   * durable quota stamps (empty when no daily quotas are assigned).
+   */
+  daily_app_quotas?: DailyAppQuotaStatus[];
+}
+
+/**
+ * One daily app quota's usage/status view for policy-status / MCP.
+ */
+@friendlyName("DailyAppQuotaStatus")
+model DailyAppQuotaStatus {
+  /** Target child SID. */
+  sid: string;
+
+  /** Configured daily limit in minutes. */
+  @minValue(1)
+  limit_minutes: int32;
+
+  /** Foreground seconds consumed today against this quota's rules. */
+  @minValue(0)
+  used_seconds: int64;
+
+  /** Seconds remaining before exhaustion (0 when exhausted). */
+  @minValue(0)
+  remaining_seconds: int64;
+
+  /**
+   * Optional day-of-week filter (su|mo|…|sa). Omitted means every day.
+   */
+  days?: string[];
+
+  /** Warning threshold in minutes (0 = off). */
+  @minValue(0)
+  warn_minutes: int32;
+
+  /** ok | warning | exhausted | inactive_day */
+  state: "ok" | "warning" | "exhausted" | "inactive_day";
+
+  /** Machine-local blocked day (YYYY-MM-DD) when exhausted; omitted otherwise. */
+  @pattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+  blocked_date?: string;
+
+  /** Machine-local calendar date used for evaluation (YYYY-MM-DD). */
+  @pattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+  local_date: string;
 }
 
 /**

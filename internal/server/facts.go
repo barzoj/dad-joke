@@ -185,6 +185,13 @@ func (a *AgentAPI) PostFacts(ctx context.Context, req agentapi.PostFactsRequestO
 		}, nil
 	}
 
+	// Best-effort daily-quota re-eval after usage updates. Failures must not
+	// reject an already-accepted facts batch (usage/facts are durable).
+	if err := a.evaluateDailyQuotas(ctx, tenantID, machineID, body.TimeZone, now); err != nil {
+		// Logged via assign service; facts ack still succeeds.
+		_ = err
+	}
+
 	duplicate := inserted == 0 && updated == 0
 	return agentapi.PostFacts200JSONResponse{
 		AcceptedSeq: body.Seq,
