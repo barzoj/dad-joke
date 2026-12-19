@@ -538,6 +538,7 @@ func TestHandler_EnrichSanitizesAndTimeout(t *testing.T) {
 	_ = q.Ack(seq)
 
 	slow := &slowLookup{hash: "0x" + strings.Repeat("ef", 32), pub: "CN=Slow"}
+	h = newHandler(t, q, clock, identityOK("S-1-5-21-1"))
 	h.Ident = &fileident.Cache{Lookup: slow}
 	h.EnrichTimeout = 40 * time.Millisecond
 	clock.advance(15 * time.Second)
@@ -560,7 +561,9 @@ func TestHandler_EnrichSanitizesAndTimeout(t *testing.T) {
 
 	hang := &hangIdentLookup{block: make(chan struct{})}
 	t.Cleanup(func() { close(hang.block) })
+	h = newHandler(t, q, clock, identityOK("S-1-5-21-1"))
 	h.Ident = &fileident.Cache{Lookup: hang}
+	h.EnrichTimeout = 40 * time.Millisecond
 	clock.advance(15 * time.Second)
 	start = time.Now()
 	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
@@ -575,6 +578,24 @@ func TestHandler_EnrichSanitizesAndTimeout(t *testing.T) {
 	}
 	if f.Data.Publisher == nil || *f.Data.Publisher != "" || f.Data.Sha256 == nil || *f.Data.Sha256 != "" {
 		t.Fatalf("hung ident enrichment=%+v", f.Data)
+	}
+	seq, _, _, _ = q.Peek()
+	_ = q.Ack(seq)
+
+	partial := &partialLookup{hash: "0x" + strings.Repeat("aa", 32), pub: "CN=Ready"}
+	h = newHandler(t, q, clock, identityOK("S-1-5-21-1"))
+	h.Ident = &fileident.Cache{Lookup: partial}
+	h.EnrichTimeout = 40 * time.Millisecond
+	clock.advance(15 * time.Second)
+	_ = h.OnMessage(context.Background(), 1, fgMsg(map[string]any{
+		"exe": "app.exe", "path": path, "pid": 1, "title": "a", "idle_s": 0,
+	}))
+	f = peekFact(t, q)
+	if f.Data.Publisher == nil || *f.Data.Publisher != "CN=Ready" {
+		t.Fatalf("completed publisher must be kept on hash timeout: %+v", f.Data)
+	}
+	if f.Data.Sha256 == nil || *f.Data.Sha256 != "" {
+		t.Fatalf("timed-out hash must be empty: %+v", f.Data)
 	}
 }
 
@@ -616,4 +637,26 @@ func (h *hangIdentLookup) FileSHA256(context.Context, string) (string, error) {
 
 func (h *hangIdentLookup) FilePublisher(context.Context, string) (string, error) {
 	return "", os.ErrNotExist
+}
+
+type partialLookup struct {
+	hash string
+	pub  string
+}
+
+func (p *partialLookup) FileIdent(path string) (fileident.Ident, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return fileident.Ident{}, err
+	}
+	return fileident.Ident{Size: st.Size(), ModTime: st.ModTime()}, nil
+}
+
+func (p *partialLookup) FileSHA256(ctx context.Context, _ string) (string, error) {
+	<-ctx.Done()
+	return p.hash, ctx.Err()
+}
+
+func (p *partialLookup) FilePublisher(context.Context, string) (string, error) {
+	return p.pub, nil
 }

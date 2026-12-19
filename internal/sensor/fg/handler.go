@@ -479,7 +479,8 @@ func (h *Handler) loadConfig() (config.Config, error) {
 // yield empty strings — never drop the sample.
 func (h *Handler) enrich(ctx context.Context, path string) (publisher, sha256 string) {
 	path = strings.TrimSpace(path)
-	if path == "" || h.Ident == nil {
+	ident := h.Ident
+	if path == "" || ident == nil {
 		return "", ""
 	}
 	if ctx == nil {
@@ -492,33 +493,38 @@ func (h *Handler) enrich(ctx context.Context, path string) (publisher, sha256 st
 	enrichCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	type ident struct{ publisher, sha256 string }
-	ch := make(chan ident, 1)
+	var mu sync.Mutex
+	var gotPub, gotHash string
+	done := make(chan struct{})
 	go func() {
-		var publisher, sha256 string
+		defer close(done)
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			if pub, err := h.Ident.Publisher(enrichCtx, path); err == nil {
-				publisher = sanitizePublisher(pub)
+			if pub, err := ident.Publisher(enrichCtx, path); err == nil {
+				mu.Lock()
+				gotPub = sanitizePublisher(pub)
+				mu.Unlock()
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			if hash, err := h.Ident.SHA256(enrichCtx, path); err == nil {
-				sha256 = sanitizeSHA256(hash)
+			if hash, err := ident.SHA256(enrichCtx, path); err == nil {
+				mu.Lock()
+				gotHash = sanitizeSHA256(hash)
+				mu.Unlock()
 			}
 		}()
 		wg.Wait()
-		ch <- ident{publisher, sha256}
 	}()
 	select {
-	case got := <-ch:
-		return got.publisher, got.sha256
+	case <-done:
 	case <-enrichCtx.Done():
-		return "", ""
 	}
+	mu.Lock()
+	defer mu.Unlock()
+	return gotPub, gotHash
 }
 
 func sanitizeSHA256(hash string) string {
