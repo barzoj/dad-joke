@@ -1119,6 +1119,9 @@ func TestUsageBinaryMetadata_Issue139(t *testing.T) {
 		t.Fatalf("replay must be idempotent: %v", ack)
 	}
 
+	unsignedPath := `C:\Apps\chat.exe`
+	unsignedHash := "0x" + strings.Repeat("33", 32)
+
 	code, raw = postJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/usage?date="+usageDate, patA, nil)
 	if code != http.StatusOK {
 		t.Fatalf("GET usage: %d %s", code, raw)
@@ -1127,63 +1130,12 @@ func TestUsageBinaryMetadata_Issue139(t *testing.T) {
 	if err := json.Unmarshal(raw, &usage); err != nil {
 		t.Fatal(err)
 	}
-	apps, _ := usage["apps"].([]any)
-	byExe := map[string]map[string]any{}
-	for _, a := range apps {
-		m := a.(map[string]any)
-		byExe[m["exe"].(string)] = m
-	}
-	game := byExe["game.exe"]
-	if game == nil || int(game["seconds"].(float64)) != 60 || int(game["fg_seconds"].(float64)) != 70 {
-		t.Fatalf("game usage=%v", game)
-	}
-	obs, _ := game["observations"].([]any)
-	if len(obs) != 2 {
-		t.Fatalf("game observations=%v", game["observations"])
-	}
-	obsHashes := map[string]int{}
-	for _, o := range obs {
-		om := o.(map[string]any)
-		if om["path"] != path || om["publisher"] != pub {
-			t.Fatalf("obs=%v", om)
-		}
-		obsHashes[om["sha256"].(string)] = int(om["fg_seconds"].(float64))
-	}
-	if obsHashes[hash1] != 30 || obsHashes[hash2] != 40 {
-		t.Fatalf("obsHashes=%v", obsHashes)
-	}
-	chat := byExe["chat.exe"]
-	if chat == nil || int(chat["fg_seconds"].(float64)) != 15 {
-		t.Fatalf("chat=%v", chat)
-	}
-	chatObs, _ := chat["observations"].([]any)
-	if len(chatObs) != 1 {
-		t.Fatalf("chat obs=%v", chat["observations"])
-	}
-	if chatObs[0].(map[string]any)["publisher"] != "" {
-		t.Fatalf("unsigned publisher must be empty string: %v", chatObs[0])
-	}
-	legacy := byExe["legacy.exe"]
-	if legacy == nil || int(legacy["fg_seconds"].(float64)) != 10 {
-		t.Fatalf("legacy=%v", legacy)
-	}
-	if _, hasObs := legacy["observations"]; hasObs {
-		if arr, _ := legacy["observations"].([]any); len(arr) != 0 {
-			t.Fatalf("legacy must not invent observations: %v", legacy)
-		}
-	}
-	// proc.sample must not inflate fg_seconds beyond the fg.sample totals above.
-	if int(game["seconds"].(float64)) != 60 {
-		t.Fatalf("proc seconds leaked into wrong field: %v", game)
-	}
+	assertIssue139Usage(t, usage, path, pub, hash1, hash2, unsignedPath, unsignedHash)
 
 	usageTool := decodeToolJSON(t, callTool(t, mcpA, "get_usage", map[string]any{
 		"machine_id": machineID, "date": usageDate,
 	})).(map[string]any)
-	toolApps, _ := usageTool["apps"].([]any)
-	if len(toolApps) != 3 {
-		t.Fatalf("get_usage apps=%v", usageTool)
-	}
+	assertIssue139Usage(t, usageTool, path, pub, hash1, hash2, unsignedPath, unsignedHash)
 
 	code, raw = postJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/facts?from="+url.QueryEscape(fromQ)+"&to="+url.QueryEscape(toQ)+"&kind=fg.sample", patA, nil)
 	if code != http.StatusOK {
@@ -1191,40 +1143,12 @@ func TestUsageBinaryMetadata_Issue139(t *testing.T) {
 	}
 	var factPage map[string]any
 	_ = json.Unmarshal(raw, &factPage)
-	factRows, _ := factPage["facts"].([]any)
-	if len(factRows) != 4 {
-		t.Fatalf("fg facts=%v", factPage)
-	}
-	var sawSigned, sawUnsigned, sawLegacy bool
-	for _, row := range factRows {
-		m := row.(map[string]any)
-		switch m["exe"] {
-		case "game.exe":
-			if m["path"] != path || m["publisher"] != pub {
-				t.Fatalf("signed fact=%v", m)
-			}
-			sawSigned = true
-		case "chat.exe":
-			if m["publisher"] != "" {
-				t.Fatalf("unsigned fact publisher=%v", m)
-			}
-			sawUnsigned = true
-		case "legacy.exe":
-			if _, ok := m["path"]; ok {
-				t.Fatalf("legacy fact should omit path: %v", m)
-			}
-			sawLegacy = true
-		}
-	}
-	if !sawSigned || !sawUnsigned || !sawLegacy {
-		t.Fatalf("missing fact kinds signed=%v unsigned=%v legacy=%v", sawSigned, sawUnsigned, sawLegacy)
-	}
+	assertIssue139Facts(t, factPage, path, pub, hash1, hash2, unsignedPath, unsignedHash)
+
 	factsTool := decodeToolJSON(t, callTool(t, mcpA, "list_facts", map[string]any{
 		"machine_id": machineID, "from": fromQ, "to": toQ, "kind": "fg.sample",
 	})).(map[string]any)
-	if rows, _ := factsTool["facts"].([]any); len(rows) != 4 {
-		t.Fatalf("list_facts=%v", factsTool)
-	}
+	assertIssue139Facts(t, factsTool, path, pub, hash1, hash2, unsignedPath, unsignedHash)
 
 	// Cross-tenant isolation.
 	code, raw = postJSON(t, http.MethodGet, base+"/v1/machines/"+machineID+"/usage?date="+usageDate, patB, nil)
@@ -1311,5 +1235,119 @@ func TestUsageBinaryMetadata_Issue139(t *testing.T) {
 				t.Fatalf("HTTP negative[%d] preview=%v want 400, got %d %s", i, preview, code, raw)
 			}
 		}
+	}
+}
+
+func jsonInt(t *testing.T, v any) int {
+	t.Helper()
+	n, ok := v.(float64)
+	if !ok {
+		t.Fatalf("want JSON number, got %T %v", v, v)
+	}
+	return int(n)
+}
+
+// assertIssue139Usage checks HTTP and MCP usage payloads for signed hashes,
+// unsigned identity, and legacy basename-only rows.
+func assertIssue139Usage(t *testing.T, usage map[string]any, path, pub, hash1, hash2, unsignedPath, unsignedHash string) {
+	t.Helper()
+	apps, _ := usage["apps"].([]any)
+	if len(apps) != 3 {
+		t.Fatalf("usage apps=%v", usage)
+	}
+	byExe := map[string]map[string]any{}
+	for _, a := range apps {
+		m := a.(map[string]any)
+		byExe[m["exe"].(string)] = m
+	}
+	game := byExe["game.exe"]
+	if game == nil || jsonInt(t, game["seconds"]) != 60 || jsonInt(t, game["fg_seconds"]) != 70 {
+		t.Fatalf("game usage=%v", game)
+	}
+	obs, _ := game["observations"].([]any)
+	if len(obs) != 2 {
+		t.Fatalf("game observations=%v", game["observations"])
+	}
+	obsHashes := map[string]int{}
+	for _, o := range obs {
+		om := o.(map[string]any)
+		if om["path"] != path || om["publisher"] != pub {
+			t.Fatalf("obs=%v", om)
+		}
+		sha, _ := om["sha256"].(string)
+		if sha == "" {
+			t.Fatalf("obs missing sha256: %v", om)
+		}
+		obsHashes[sha] = jsonInt(t, om["fg_seconds"])
+	}
+	if obsHashes[hash1] != 30 || obsHashes[hash2] != 40 {
+		t.Fatalf("obsHashes=%v", obsHashes)
+	}
+	chat := byExe["chat.exe"]
+	if chat == nil || jsonInt(t, chat["fg_seconds"]) != 15 {
+		t.Fatalf("chat=%v", chat)
+	}
+	chatObs, _ := chat["observations"].([]any)
+	if len(chatObs) != 1 {
+		t.Fatalf("chat obs=%v", chat["observations"])
+	}
+	chatID := chatObs[0].(map[string]any)
+	if chatID["path"] != unsignedPath || chatID["publisher"] != "" || chatID["sha256"] != unsignedHash {
+		t.Fatalf("unsigned observation identity=%v", chatID)
+	}
+	legacy := byExe["legacy.exe"]
+	if legacy == nil || jsonInt(t, legacy["fg_seconds"]) != 10 {
+		t.Fatalf("legacy=%v", legacy)
+	}
+	if _, hasObs := legacy["observations"]; hasObs {
+		if arr, _ := legacy["observations"].([]any); len(arr) != 0 {
+			t.Fatalf("legacy must not invent observations: %v", legacy)
+		}
+	}
+	// proc.sample must not inflate fg_seconds beyond the fg.sample totals above.
+	if jsonInt(t, game["seconds"]) != 60 {
+		t.Fatalf("proc seconds leaked into wrong field: %v", game)
+	}
+}
+
+// assertIssue139Facts checks HTTP and MCP fact listings for path/publisher/sha256.
+func assertIssue139Facts(t *testing.T, factPage map[string]any, path, pub, hash1, hash2, unsignedPath, unsignedHash string) {
+	t.Helper()
+	factRows, _ := factPage["facts"].([]any)
+	if len(factRows) != 4 {
+		t.Fatalf("fg facts=%v", factPage)
+	}
+	seenHash := map[string]bool{}
+	var sawUnsigned, sawLegacy bool
+	for _, row := range factRows {
+		m := row.(map[string]any)
+		exe, _ := m["exe"].(string)
+		switch exe {
+		case "game.exe":
+			if m["path"] != path || m["publisher"] != pub {
+				t.Fatalf("signed fact=%v", m)
+			}
+			sha, _ := m["sha256"].(string)
+			if sha != hash1 && sha != hash2 {
+				t.Fatalf("signed fact sha256=%v want %s or %s: %v", m["sha256"], hash1, hash2, m)
+			}
+			seenHash[sha] = true
+		case "chat.exe":
+			if m["path"] != unsignedPath || m["publisher"] != "" || m["sha256"] != unsignedHash {
+				t.Fatalf("unsigned fact identity=%v", m)
+			}
+			sawUnsigned = true
+		case "legacy.exe":
+			if _, ok := m["path"]; ok {
+				t.Fatalf("legacy fact should omit path: %v", m)
+			}
+			if _, ok := m["sha256"]; ok {
+				t.Fatalf("legacy fact should omit sha256: %v", m)
+			}
+			sawLegacy = true
+		}
+	}
+	if !seenHash[hash1] || !seenHash[hash2] || !sawUnsigned || !sawLegacy {
+		t.Fatalf("missing fact kinds hash1=%v hash2=%v unsigned=%v legacy=%v", seenHash[hash1], seenHash[hash2], sawUnsigned, sawLegacy)
 	}
 }
