@@ -387,6 +387,33 @@ func TestExpandActiveAppLocker_UniqueRuleIDsAcrossSources(t *testing.T) {
 		t.Fatalf("shared deny hash must appear once after merge; count=%d xml=%s",
 			strings.Count(lowXML, normShared), truncate(xmlDoc, 400))
 	}
+
+	// Permanent block_exe in AuditOnly (EnforcementMode=0) must not suppress
+	// Enabled (1) from an active scheduled block or daily quota.
+	for i := range perm {
+		if strings.EqualFold(perm[i].Value, "EnforcementMode") {
+			perm[i].Data = json.RawMessage("0")
+		}
+	}
+	docAudit := policy.Document{Machine: perm}
+	expandedAudit, err := expandActiveAppLocker(docAudit, sched, quotas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exeAudit, err := ExtractExePolicy(expandedAudit.Machine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exeAudit.Mode != srpModeEnabled {
+		t.Fatalf("active scheduled/quota must force EnforcementMode=Enabled over permanent AuditOnly; got %q", exeAudit.Mode)
+	}
+	xmlAudit, err := BuildAppLockerPolicyXML(exeAudit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(xmlAudit, `EnforcementMode="Enabled"`) {
+		t.Fatalf("xml must be Enabled after merge; xml=%s", truncate(xmlAudit, 300))
+	}
 }
 
 var appLockerRuleIDAttr = regexp.MustCompile(`(?i)\sId="([^"]+)"`)

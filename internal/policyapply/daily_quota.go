@@ -90,17 +90,20 @@ func expandActiveAppLocker(doc policy.Document, sched []scheduledBlockEval, quot
 }
 
 // mergeMachineEntriesByKey appends add onto base, keeping a single entry per
-// (key, value) slot. Later identical AppLocker allow-baseline / deny GUIDs from
-// overlapping block_exe + scheduled + quota expands are dropped.
+// (key, value) slot. Later sources replace earlier ones so an active scheduled
+// block or daily quota (EnforcementMode=1) is not stuck on a permanent
+// block_exe AuditOnly/disabled mode, while shared allow-baseline / deny GUIDs
+// still appear once in the AppLocker XML.
 func mergeMachineEntriesByKey(base, add []policy.RegistryEntry) []policy.RegistryEntry {
 	out := make([]policy.RegistryEntry, 0, len(base)+len(add))
-	seen := make(map[string]struct{}, len(base)+len(add))
+	index := make(map[string]int, len(base)+len(add))
 	appendOne := func(e policy.RegistryEntry) {
 		k := strings.ToLower(e.Key) + "\x00" + strings.ToLower(e.Value)
-		if _, ok := seen[k]; ok {
+		if i, ok := index[k]; ok {
+			out[i] = e
 			return
 		}
-		seen[k] = struct{}{}
+		index[k] = len(out)
 		out = append(out, e)
 	}
 	for _, e := range base {
