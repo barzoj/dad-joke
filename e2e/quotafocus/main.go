@@ -39,6 +39,25 @@ var (
 	procGetCurrentThreadId       = modKernel32.NewProc("GetCurrentThreadId")
 	procOpenProcess              = modKernel32.NewProc("OpenProcess")
 	procCloseHandle              = modKernel32.NewProc("CloseHandle")
+
+	// EnumWindows callbacks are never released and the runtime caps them.
+	// Reuse one callback for the helper's lifetime so a long quota wait
+	// that repeatedly loses foreground cannot exhaust the table.
+	enumPID   uint32
+	enumFound uintptr
+	enumCB    = windows.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+		vis, _, _ := procIsWindowVisible.Call(hwnd)
+		if vis == 0 {
+			return 1
+		}
+		var wpid uint32
+		procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&wpid)))
+		if wpid == enumPID {
+			enumFound = hwnd
+			return 0
+		}
+		return 1
+	})
 )
 
 func main() {
@@ -89,22 +108,10 @@ func alreadyForeground(pid uint32) bool {
 }
 
 func findVisibleWindow(pid uint32) uintptr {
-	var found uintptr
-	cb := windows.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
-		vis, _, _ := procIsWindowVisible.Call(hwnd)
-		if vis == 0 {
-			return 1
-		}
-		var wpid uint32
-		procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&wpid)))
-		if wpid == pid {
-			found = hwnd
-			return 0
-		}
-		return 1
-	})
-	procEnumWindows.Call(cb, 0)
-	return found
+	enumPID = pid
+	enumFound = 0
+	procEnumWindows.Call(enumCB, 0)
+	return enumFound
 }
 
 func focus(hwnd uintptr) {

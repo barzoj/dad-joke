@@ -372,6 +372,23 @@ func startQuotaFocusHelper(t *testing.T, sessionID, pid uint32) {
 	quit := filepath.Join(dir, "quota-focus.quit")
 	_ = os.Remove(quit)
 	mustPowershell(t, fmt.Sprintf(`New-Item -ItemType Directory -Force -Path %s | Out-Null`, quotePS(dir)))
+	// A leftover helper from an interrupted run keeps quota-focus.exe locked on Windows.
+	_ = os.WriteFile(quit, []byte("1"), 0o644)
+	killProcessesAtPath(t, exe)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(exe); os.IsNotExist(err) {
+			break
+		}
+		if err := os.Remove(exe); err == nil || os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("leftover quota focus helper still locks %s", exe)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	_ = os.Remove(quit)
 	cmd := exec.Command("go", "build", "-ldflags", "-H=windowsgui", "-o", exe, "./e2e/quotafocus")
 	cmd.Dir = e2eRepoRoot(t)
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
