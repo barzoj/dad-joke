@@ -111,6 +111,7 @@ type Loop struct {
 	desired atomic.Int32
 	wake    chan struct{}
 	logoffs *logoffOnce
+	schedMu sync.Mutex
 	sched   *scheduledRuntime
 
 	lastDoc    policy.Document
@@ -245,14 +246,16 @@ func (l *Loop) safeReconcile(ctx context.Context) {
 
 func (l *Loop) reconcile(ctx context.Context) error {
 	l.mu.Lock()
-	now, evals, err := l.applyDesiredLocked(ctx)
-	doc, runEdges := l.scheduledDocLocked()
+	now, evals, quotas, err := l.applyDesiredLocked(ctx)
+	doc, lastOK := l.appliedDocLocked()
 	l.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	if runEdges {
-		if e := l.scheduledEdges(ctx, doc, now, evals); e != nil {
+	// Failed apply returns a zero snapshot with a nil error. Do not run edges
+	// then: pruneQuotaWarnKeys would treat nil quotas as disarmed and re-toast.
+	if lastOK && !now.IsZero() {
+		if e := l.scheduledEdges(ctx, doc, now, evals, quotas); e != nil {
 			l.logf("policyapply: scheduled edges after apply: %v", e)
 		}
 	}

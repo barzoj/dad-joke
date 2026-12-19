@@ -10,7 +10,7 @@ import (
 // AppLockerEnforceMachineEntries builds the same SrpV2 Exe machine[] entries
 // that builtin:applocker.block_exe emit produces (EnforcementMode=1, T-27 allow
 // baseline, one deny rule per condition). Used by the agent when a scheduled
-// app block window is active.
+// app block window or a daily app quota blocked_date is active.
 func AppLockerEnforceMachineEntries(sid string, rules []policy.AppLockerRule) ([]policy.RegistryEntry, error) {
 	if err := policy.CheckSID(sid, "sid"); err != nil {
 		return nil, err

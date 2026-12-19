@@ -120,6 +120,19 @@ func extractExePolicy(entries []srpEntry) (ExePolicy, error) {
 			if err != nil {
 				return ExePolicy{}, fmt.Errorf("machine[%d]: %w", i, err)
 			}
+			// Keep one rule per UniqueRuleIdConstraint Id (shared T-27 allow
+			// baseline and overlapping scheduled/quota denies share GUIDs).
+			dup := false
+			low := strings.ToLower(strings.Trim(rule.ID, "{}"))
+			for _, existing := range out.Rules {
+				if strings.ToLower(strings.Trim(existing.ID, "{}")) == low {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
 			out.Rules = append(out.Rules, rule)
 		}
 	}
