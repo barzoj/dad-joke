@@ -54,7 +54,7 @@ func (Platform) FileSHA256(ctx context.Context, path string) (string, error) {
 // FilePublisher returns Authenticode SignerCertificate.Subject, or "".
 func (Platform) FilePublisher(ctx context.Context, path string) (string, error) {
 	script := fmt.Sprintf(
-		`$ErrorActionPreference='SilentlyContinue'; try { $s=Get-AuthenticodeSignature -FilePath %s; if($s -and $s.SignerCertificate -and $s.SignerCertificate.Subject){ [string]$s.SignerCertificate.Subject } } catch {}; exit 0`,
+		`$ErrorActionPreference='SilentlyContinue'; $s=Get-AuthenticodeSignature -FilePath %s; if($s -and $s.SignerCertificate){ $s.SignerCertificate.Subject }`,
 		powershellQuote(path),
 	)
 	ctx, cancel := withLookupTimeout(ctx)

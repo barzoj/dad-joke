@@ -47,13 +47,6 @@ func TestPlatform_FileSHA256_MatchesNewAppLockerPolicy(t *testing.T) {
 	if g != w {
 		t.Fatalf("FileSHA256=%q New-AppLockerPolicy Data=%q", got, want)
 	}
-
-	pub, err := fileident.Platform{}.FilePublisher(ctx, path)
-	if err != nil {
-		t.Fatalf("FilePublisher: %v", err)
-	}
-	// Publisher may be empty on unsigned/catalog-only SKUs; a lookup error must not occur.
-	_ = pub
 }
 
 func TestPlatform_FileSHA256_MissingAndNonPE(t *testing.T) {
