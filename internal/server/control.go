@@ -55,7 +55,7 @@ func (c *ControlAPI) onlineWindow() time.Duration {
 
 func (c *ControlAPI) GetHealthz(context.Context, controlapi.GetHealthzRequestObject) (controlapi.GetHealthzResponseObject, error) {
 	// Authoritative healthz is mounted on the root mux; this satisfies the interface.
-	return controlapi.GetHealthz200JSONResponse{Status: controlapi.Ok}, nil
+	return controlapi.GetHealthz200JSONResponse{Status: controlapi.HealthResponseStatusOk}, nil
 }
 
 func (c *ControlAPI) CreateAgentToken(ctx context.Context, req controlapi.CreateAgentTokenRequestObject) (controlapi.CreateAgentTokenResponseObject, error) {

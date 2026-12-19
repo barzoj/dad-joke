@@ -43,13 +43,7 @@ func TestPolicyDefinitions_ListGetSearchAuth(t *testing.T) {
 		gotIDs[i] = id
 	}
 	sort.Strings(gotIDs)
-	wantIDs := []string{
-		"builtin:applocker.block_apps_scheduled",
-		"builtin:applocker.block_exe",
-		"builtin:disable_taskmgr",
-		"builtin:logon_hours",
-		"builtin:no_control_panel",
-	}
+	wantIDs := append([]string(nil), policycatalog.ExpectedBuiltinIDs...)
 	if !reflect.DeepEqual(gotIDs, wantIDs) {
 		t.Fatalf("list ids=%v want %v", gotIDs, wantIDs)
 	}

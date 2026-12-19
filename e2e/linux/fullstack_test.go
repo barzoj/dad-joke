@@ -72,14 +72,21 @@ func openStore(t *testing.T) *mongostore.Store {
 
 func startLiveServer(t *testing.T, st *mongostore.Store) string {
 	t.Helper()
+	return startLiveServerWithClock(t, st, nil)
+}
+
+func startLiveServerWithClock(t *testing.T, st *mongostore.Store, clock func() time.Time) string {
+	t.Helper()
 	secure := false
 	allow := true
-	srv, err := server.New(server.Config{
+	cfg := server.Config{
 		Addr:         "127.0.0.1:0",
 		Store:        st,
 		CookieSecure: &secure,
 		AllowSignup:  &allow,
-	})
+		Clock:        clock,
+	}
+	srv, err := server.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -986,13 +993,7 @@ func assertExactCatalogIDs(t *testing.T, defs []any) {
 		got = append(got, id)
 	}
 	sort.Strings(got)
-	want := []string{
-		"builtin:applocker.block_apps_scheduled",
-		"builtin:applocker.block_exe",
-		"builtin:disable_taskmgr",
-		"builtin:logon_hours",
-		"builtin:no_control_panel",
-	}
+	want := append([]string(nil), policycatalog.ExpectedBuiltinIDs...)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("catalog ids=%v want %v", got, want)
 	}

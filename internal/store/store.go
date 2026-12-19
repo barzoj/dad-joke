@@ -329,6 +329,18 @@ type UsageStore interface {
 	ListByMachine(ctx context.Context, tenantID, machineID, date string) ([]UsageDaily, error)
 }
 
+// QuotaStateStore persists durable daily-app-quota runtime stamps.
+// Keyed by (tenant_id, machine_id, sid). Never bumps assignment version.
+type QuotaStateStore interface {
+	Get(ctx context.Context, tenantID, machineID, sid string) (*QuotaState, error)
+	// ListByMachine returns every quota state for the machine (may be empty).
+	ListByMachine(ctx context.Context, tenantID, machineID string) ([]QuotaState, error)
+	// Put upserts the stamp row for (tenant, machine, sid).
+	Put(ctx context.Context, q *QuotaState) error
+	// Delete removes the stamp row. Missing → nil (idempotent).
+	Delete(ctx context.Context, tenantID, machineID, sid string) error
+}
+
 // AuditStore appends sensitive-action audit records.
 type AuditStore interface {
 	Append(ctx context.Context, e *AuditEntry) error
@@ -358,6 +370,7 @@ type Store interface {
 	Events() EventStore
 	Facts() FactStore
 	Usage() UsageStore
+	QuotaStates() QuotaStateStore
 	Audits() AuditStore
 
 	// ConfirmPasswordReset claims the reset token (conditional unused→used), then

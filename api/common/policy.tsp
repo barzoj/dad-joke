@@ -9,9 +9,10 @@ using TypeSpec.OpenAPI;
  * Each service imports this file; OpenAPI outputs remain independent.
  *
  * The document is desired state for the agent: registry policy entries, SAM
- * logon hours, and optional scheduled AppLocker block contracts the agent
- * evaluates locally. Quotas and interactive product flows stay out of it.
- * Additional properties are forbidden on every object.
+ * logon hours, optional scheduled AppLocker block contracts the agent
+ * evaluates locally, and server-stamped daily app quotas (`blocked_date` /
+ * `warn_date`) the agent enforces offline. Interactive product flows stay
+ * out of it. Additional properties are forbidden on every object.
  *
  * Registry keys use backslash separators only (not forward slashes). Matching
  * against the allowlist is case-insensitive; keys are stored as sent.
@@ -170,9 +171,43 @@ model ScheduledAppBlock {
 }
 
 /**
+ * Server-computed daily AppLocker quota contract. The control plane accounts
+ * usage and stamps `blocked_date` / `warn_date` (YYYY-MM-DD, machine-local);
+ * the agent enforces the stamp offline and auto-expires it at local midnight.
+ * Limit minutes and day-of-week filters stay in the assignment — not here.
+ */
+@friendlyName("DailyAppQuota")
+model DailyAppQuota {
+  /** Target standard-user SID. */
+  sid: string;
+
+  /** AppLocker Exe conditions that share one daily quota pool. */
+  rules: AppLockerExeRule[];
+
+  /** Minutes before exhaustion to show a one-time session warning (default 10). */
+  @minValue(0)
+  warn_minutes?: int32;
+
+  /**
+   * Machine-local calendar day (YYYY-MM-DD) when the quota is exhausted.
+   * Omitted when not exhausted for the current local day.
+   */
+  @pattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+  blocked_date?: string;
+
+  /**
+   * Machine-local calendar day (YYYY-MM-DD) when a warning was triggered.
+   * Omitted when no warning is active for the current local day.
+   */
+  @pattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+  warn_date?: string;
+}
+
+/**
  * Extra desired-state that is not a Policies registry key.
  * `logon_hours` is a SAM attribute; `scheduled_app_blocks` is an agent-local
- * schedule contract that synthesizes AppLocker Exe while active.
+ * schedule contract that synthesizes AppLocker Exe while active;
+ * `daily_app_quotas` carries server-stamped daily quota blocks for the agent.
  */
 @friendlyName("PolicyExtras")
 model PolicyExtras {
@@ -181,6 +216,9 @@ model PolicyExtras {
 
   /** Scheduled AppLocker Exe blocks (evaluated on the agent). */
   scheduled_app_blocks?: ScheduledAppBlock[];
+
+  /** Daily AppLocker quotas (server-accounted; agent enforces blocked_date). */
+  daily_app_quotas?: DailyAppQuota[];
 }
 
 /** Registry instructions for one user SID. */
@@ -202,13 +240,12 @@ model PolicyDocument {
   /** Per-user (HKU SID) registry instructions, keyed by SID. */
   users: Record<PolicyUserEntries>;
 
-  /** Non-registry extras (logon hours and scheduled app blocks). */
+  /** Non-registry extras (logon hours, scheduled app blocks, daily quotas). */
   extras?: PolicyExtras;
 }
 
 /**
  * Versioned low-level desired-state policy for one machine.
- * Product-level quotas are out of scope.
  */
 @friendlyName("MachinePolicy")
 model MachinePolicy {

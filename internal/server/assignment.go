@@ -166,10 +166,49 @@ func (c *ControlAPI) GetMachinePolicyStatus(ctx context.Context, req controlapi.
 
 	out.LastResult = c.latestPolicyFact(ctx, tenantID, machineID, "policy.result")
 	out.LastDrift = c.latestPolicyFact(ctx, tenantID, machineID, "policy.drift")
+	loc := machineZone(m)
+	now := c.now()
+	// Clear stale quota stamps on date rollover before reporting status.
+	_ = c.evaluateDailyQuotas(ctx, tenantID, machineID, loc, now)
 	if pol != nil {
-		out.ScheduledBlocks = scheduledBlockStatus(pol.Document, machineZone(m), c.now())
+		// Re-read policy after possible quota recompile.
+		if fresh, err := c.Store.Policies().Get(ctx, tenantID, machineID); err == nil {
+			pol = fresh
+			out.DesiredVersion = pol.Version
+		}
+		out.ScheduledBlocks = scheduledBlockStatus(pol.Document, loc, now)
 	}
+	out.DailyAppQuotas = c.dailyAppQuotaStatus(ctx, tenantID, machineID, loc, now)
 	return controlapi.GetMachinePolicyStatus200JSONResponse(out), nil
+}
+
+func (c *ControlAPI) dailyAppQuotaStatus(ctx context.Context, tenantID, machineID string, loc *time.Location, now time.Time) *[]controlapi.DailyAppQuotaStatus {
+	rows, err := c.assignService().QuotaStatuses(ctx, tenantID, machineID, loc, now)
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	out := make([]controlapi.DailyAppQuotaStatus, 0, len(rows))
+	for _, r := range rows {
+		item := controlapi.DailyAppQuotaStatus{
+			Sid:              r.SID,
+			LimitMinutes:     int32(r.LimitMinutes),
+			UsedSeconds:      r.UsedSeconds,
+			RemainingSeconds: r.RemainingSeconds,
+			WarnMinutes:      int32(r.WarnMinutes),
+			State:            controlapi.DailyAppQuotaStatusState(r.State),
+			LocalDate:        r.LocalDate,
+		}
+		if len(r.Days) > 0 {
+			days := append([]string(nil), r.Days...)
+			item.Days = &days
+		}
+		if r.BlockedDate != "" {
+			bd := r.BlockedDate
+			item.BlockedDate = &bd
+		}
+		out = append(out, item)
+	}
+	return &out
 }
 
 func machineZone(m *store.Machine) *time.Location {

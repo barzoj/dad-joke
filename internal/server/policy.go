@@ -43,6 +43,12 @@ func (a *AgentAPI) GetPolicy(ctx context.Context, req agentapi.GetPolicyRequestO
 	if err := config.ValidateMachineID(machineID); err != nil {
 		return agentapi.GetPolicy400JSONResponse{Code: "bad_request", Message: "machine_id must be a UUIDv4", RequestId: uuid.NewString()}, nil
 	}
+	// Clear stale blocked_date / warn_date on date rollover before serving.
+	tz := ""
+	if m, mErr := a.Store.Machines().Get(ctx, tenantID, machineID); mErr == nil && m != nil {
+		tz = m.TimeZone
+	}
+	_ = a.evaluateDailyQuotas(ctx, tenantID, machineID, tz, a.now())
 	pol, err := a.Store.Policies().Get(ctx, tenantID, machineID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {

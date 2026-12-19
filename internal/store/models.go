@@ -218,6 +218,18 @@ type UsageDaily struct {
 	Seconds   int64
 }
 
+// QuotaState holds durable daily-app-quota runtime stamps for one
+// (tenant, machine, sid). Assignment version is never bumped when these change;
+// stamps feed Resolve so ReconcileAll preserves blocked_date / warn_date.
+type QuotaState struct {
+	TenantID    string
+	MachineID   string
+	SID         string
+	BlockedDate string // YYYY-MM-DD or ""
+	WarnDate    string // YYYY-MM-DD or ""
+	UpdatedAt   time.Time
+}
+
 // PolicySourceRev records which assignment and profile versions compiled
 // the stored document.
 type PolicySourceRev struct {

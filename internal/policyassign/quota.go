@@ -67,6 +67,7 @@ func (s *Service) EvaluateAndRecompile(ctx context.Context, tenantID, machineID 
 		prevBySID[row.SID] = row
 	}
 
+	stampDirty := false
 	active := make(map[string]struct{}, len(cfgs))
 	for _, cfg := range cfgs {
 		active[cfg.SID] = struct{}{}
@@ -76,8 +77,11 @@ func (s *Service) EvaluateAndRecompile(ctx context.Context, tenantID, machineID 
 			prev = appquota.Stamp{BlockedDate: row.BlockedDate, WarnDate: row.WarnDate}
 		}
 		res := appquota.Evaluate(cfg, used, localDate, weekday, prev)
-		if err := s.persistStamp(ctx, tenantID, machineID, cfg.SID, res.Stamp, now); err != nil {
-			return err
+		if res.StampChanged {
+			stampDirty = true
+			if err := s.persistStamp(ctx, tenantID, machineID, cfg.SID, res.Stamp, now); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -85,11 +89,15 @@ func (s *Service) EvaluateAndRecompile(ctx context.Context, tenantID, machineID 
 		if _, ok := active[row.SID]; ok {
 			continue
 		}
+		stampDirty = true
 		if err := s.Store.QuotaStates().Delete(ctx, tenantID, machineID, row.SID); err != nil {
 			return err
 		}
 	}
 
+	if !stampDirty {
+		return nil
+	}
 	rev := &store.PolicySourceRev{AssignmentVersion: as.Version}
 	_, _, err = s.writePolicyWithRetry(ctx, tenantID, machineID, as.ProfileIDs, as.Overrides, as.Vars, rev)
 	return err

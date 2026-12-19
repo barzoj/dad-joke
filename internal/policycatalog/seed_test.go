@@ -59,14 +59,14 @@ func TestListSearch_UnknownID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hits) != 2 {
+	if len(hits) != 3 {
 		t.Fatalf("search applocker = %+v", hits)
 	}
 	ids := map[string]bool{}
 	for _, h := range hits {
 		ids[h.ID] = true
 	}
-	if !ids[policycatalog.IDAppLockerBlockExe] || !ids[policycatalog.IDAppLockerBlockAppsScheduled] {
+	if !ids[policycatalog.IDAppLockerBlockExe] || !ids[policycatalog.IDAppLockerBlockAppsScheduled] || !ids[policycatalog.IDAppLockerDailyAppQuota] {
 		t.Fatalf("search applocker missing ids: %+v", hits)
 	}
 	_, err = st.PolicyDefinitions().Get(ctx, "builtin:nope")
@@ -87,13 +87,7 @@ func assertExactBuiltinIDs(t *testing.T, got []string) {
 	t.Helper()
 	sorted := append([]string(nil), got...)
 	sort.Strings(sorted)
-	want := []string{
-		"builtin:applocker.block_apps_scheduled",
-		"builtin:applocker.block_exe",
-		"builtin:disable_taskmgr",
-		"builtin:logon_hours",
-		"builtin:no_control_panel",
-	}
+	want := append([]string(nil), policycatalog.ExpectedBuiltinIDs...)
 	if !reflect.DeepEqual(sorted, want) {
 		t.Fatalf("builtin ids = %v want %v", sorted, want)
 	}

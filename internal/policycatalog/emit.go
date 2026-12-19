@@ -46,6 +46,8 @@ func Emit(definitionID string, params map[string]any) (json.RawMessage, error) {
 		raw, err = emitAppLockerBlockExe(params)
 	case IDAppLockerBlockAppsScheduled:
 		raw, err = emitAppLockerBlockAppsScheduled(params)
+	case IDAppLockerDailyAppQuota:
+		raw, err = emitAppLockerDailyAppQuota(params)
 	case IDDisableTaskMgr:
 		raw, err = emitDisableTaskMgr(params)
 	case IDNoControlPanel:
@@ -81,6 +83,8 @@ func EmitDisabled(definitionID string, params map[string]any) (json.RawMessage, 
 		raw, err = emitAppLockerDisabled(params)
 	case IDAppLockerBlockAppsScheduled:
 		raw, err = emitAppLockerBlockAppsScheduledDisabled(params)
+	case IDAppLockerDailyAppQuota:
+		raw, err = emitAppLockerDailyAppQuotaDisabled(params)
 	case IDDisableTaskMgr:
 		raw, err = emitUserDWORDDisabled(params, disableTaskMgrKey, disableTaskMgrValue)
 	case IDNoControlPanel:
