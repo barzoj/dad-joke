@@ -26,6 +26,8 @@ type StoreWriter interface {
 	Policies() store.PolicyStore
 	Profiles() store.ProfileStore
 	Machines() store.MachineStore
+	QuotaStates() store.QuotaStateStore
+	Usage() store.UsageStore
 }
 
 // Service compiles and persists assignments. policies is a derived document:
@@ -96,11 +98,17 @@ func (s *Service) Put(ctx context.Context, in PutInput) (*PutResult, error) {
 		return nil, err
 	}
 
+	stamps, err := s.loadQuotaStamps(ctx, in.TenantID, in.MachineID)
+	if err != nil {
+		return nil, err
+	}
+
 	resolved, err := policyresolve.Resolve(policyresolve.Input{
-		ProfileIDs: in.ProfileIDs,
-		Overrides:  in.Overrides,
-		Vars:       in.Vars,
-		Profiles:   profiles,
+		ProfileIDs:  in.ProfileIDs,
+		Overrides:   in.Overrides,
+		Vars:        in.Vars,
+		Profiles:    profiles,
+		QuotaStamps: stamps,
 	})
 	if err != nil {
 		return nil, err
@@ -158,6 +166,19 @@ func (s *Service) Put(ctx context.Context, in PutInput) (*PutResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPolicyWrite, err)
 	}
+
+	beforeVer := pol.Version
+	if err := s.EvaluateAndRecompile(ctx, in.TenantID, in.MachineID, s.locationForMachine(ctx, in.TenantID, in.MachineID), s.now()); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPolicyWrite, err)
+	}
+	if cur, err := s.Store.Policies().Get(ctx, in.TenantID, in.MachineID); err == nil {
+		pol = cur
+		if cur.Version != beforeVer {
+			written = true
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, fmt.Errorf("%w: %v", ErrPolicyWrite, err)
+	}
 	return &PutResult{Assignment: assign, Policy: *pol, PolicyWritten: written}, nil
 }
 
@@ -168,11 +189,16 @@ func (s *Service) writePolicyWithRetry(ctx context.Context, tenantID, machineID 
 		if err != nil {
 			return nil, false, err
 		}
+		stamps, err := s.loadQuotaStamps(ctx, tenantID, machineID)
+		if err != nil {
+			return nil, false, err
+		}
 		resolved, err := policyresolve.Resolve(policyresolve.Input{
-			ProfileIDs: profileIDs,
-			Overrides:  overrides,
-			Vars:       vars,
-			Profiles:   profiles,
+			ProfileIDs:  profileIDs,
+			Overrides:   overrides,
+			Vars:        vars,
+			Profiles:    profiles,
+			QuotaStamps: stamps,
 		})
 		if err != nil {
 			return nil, false, err

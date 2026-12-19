@@ -268,6 +268,26 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 			}},
 		},
 		{
+			coll: collQuotaStates,
+			models: []mongo.IndexModel{
+				{
+					Keys: bson.D{
+						{Key: "tenant_id", Value: 1},
+						{Key: "machine_id", Value: 1},
+						{Key: "sid", Value: 1},
+					},
+					Options: options.Index().SetUnique(true).SetName("uniq_quota_state_tenant_machine_sid"),
+				},
+				{
+					Keys: bson.D{
+						{Key: "tenant_id", Value: 1},
+						{Key: "machine_id", Value: 1},
+					},
+					Options: options.Index().SetName("idx_quota_state_tenant_machine"),
+				},
+			},
+		},
+		{
 			coll: collAuditLogs,
 			models: []mongo.IndexModel{{
 				Keys: bson.D{

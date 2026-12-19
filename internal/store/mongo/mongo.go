@@ -36,6 +36,7 @@ const (
 	collEvents            = "events"
 	collFacts             = "facts"
 	collUsageDaily        = "usage_daily"
+	collQuotaStates       = "quota_states"
 	collAuditLogs         = "audit_logs"
 )
 
@@ -138,6 +139,7 @@ func (s *Store) Jobs() store.JobStore                           { return jobStor
 func (s *Store) Events() store.EventStore                       { return eventStore{s} }
 func (s *Store) Facts() store.FactStore                         { return factStore{s} }
 func (s *Store) Usage() store.UsageStore                        { return usageStore{s} }
+func (s *Store) QuotaStates() store.QuotaStateStore             { return quotaStateStore{s} }
 func (s *Store) Audits() store.AuditStore                       { return auditStore{s} }
 
 func (s *Store) coll(name string) *mongo.Collection {
