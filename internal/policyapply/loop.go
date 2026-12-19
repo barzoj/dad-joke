@@ -246,12 +246,12 @@ func (l *Loop) safeReconcile(ctx context.Context) {
 func (l *Loop) reconcile(ctx context.Context) error {
 	l.mu.Lock()
 	now, evals, quotas, err := l.applyDesiredLocked(ctx)
-	doc, runEdges := l.appBlockDocLocked()
+	doc, lastOK := l.appliedDocLocked()
 	l.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	if runEdges {
+	if lastOK {
 		if e := l.scheduledEdges(ctx, doc, now, evals, quotas); e != nil {
 			l.logf("policyapply: scheduled edges after apply: %v", e)
 		}

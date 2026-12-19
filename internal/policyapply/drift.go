@@ -68,9 +68,9 @@ func (l *Loop) reconcileDrift(ctx context.Context) error {
 	if desired > applied {
 		// Desired bump wins this tick: one serialized apply of the new document.
 		now, evals, quotas, err := l.applyDesiredLocked(ctx)
-		doc, runEdges := l.appBlockDocLocked()
+		doc, lastOK := l.appliedDocLocked()
 		l.mu.Unlock()
-		if err == nil && runEdges {
+		if err == nil && lastOK {
 			if e := l.scheduledEdges(ctx, doc, now, evals, quotas); e != nil {
 				l.logf("policyapply: scheduled edges after desired apply: %v", e)
 			}
@@ -160,12 +160,9 @@ func (l *Loop) reconcileDrift(ctx context.Context) error {
 	l.Applied.Set(version)
 	l.emitDrift(cfg, version, reasons)
 	l.logf("policyapply: drift restored version %d (%s)", version, strings.Join(reasons, "; "))
-	runEdges := len(doc.ScheduledAppBlocks) > 0 || len(doc.DailyAppQuotas) > 0
 	l.mu.Unlock()
-	if runEdges {
-		if e := l.scheduledEdges(ctx, doc, now, evals, quotas); e != nil {
-			l.logf("policyapply: scheduled edges after drift restore: %v", e)
-		}
+	if e := l.scheduledEdges(ctx, doc, now, evals, quotas); e != nil {
+		l.logf("policyapply: scheduled edges after drift restore: %v", e)
 	}
 	return nil
 }

@@ -214,6 +214,18 @@ func TestDailyQuota_WarnToastOnceAndRearm(t *testing.T) {
 		t.Fatalf("re-arm must fire again; notifications=%d", len(host.notifications))
 	}
 
+	// Removing the quota must re-arm; re-assigning the same SID later that day
+	// with warn_date today must toast again.
+	if err := callScheduledEdges(t, loop, policy.Document{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := callScheduledEdges(t, loop, doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(host.notifications) != 3 {
+		t.Fatalf("removed quota must re-arm; notifications=%d", len(host.notifications))
+	}
+
 	key := warnKey("quota", testChildSID, localDayStart(loop.now()))
 	if !strings.HasPrefix(key, "quota|") {
 		t.Fatalf("key=%q", key)
@@ -223,6 +235,42 @@ func TestDailyQuota_WarnToastOnceAndRearm(t *testing.T) {
 	}
 	if key == warnKey("logon", testChildSID, localDayStart(loop.now())) {
 		t.Fatal("quota warn key must not collide with logon")
+	}
+}
+
+func TestDailyQuota_RemovedQuotaRearmsOnReapply(t *testing.T) {
+	t.Parallel()
+	host := newFakeHost()
+	host.processSID = "S-1-5-18"
+	host.sessions = []HostSession{{ID: 4, UserSID: testChildSID, State: "active"}}
+	hash := "0x" + strings.Repeat("ee", 32)
+	warnDoc := dailyQuotaPolicyDoc(t, hash, "", "2026-03-02")
+	api := &fakeAPI{body: policyBody(1, warnDoc)}
+	l, _ := testLoop(t, host, api)
+	l.Now = func() time.Time {
+		return time.Date(2026, time.March, 2, 15, 0, 0, 0, time.UTC)
+	}
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(host.notifications) != 1 {
+		t.Fatalf("notifications=%v want 1 after warn_date apply", host.notifications)
+	}
+
+	api.body = policyBody(2, emptyPolicyDoc())
+	l.desired.Store(2)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	api.body = policyBody(3, warnDoc)
+	l.desired.Store(3)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(host.notifications) != 2 {
+		t.Fatalf("re-assign after quota removal must toast again; notifications=%d", len(host.notifications))
 	}
 }
 

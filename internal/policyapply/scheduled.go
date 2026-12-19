@@ -179,15 +179,18 @@ func (l *Loop) safeEnforcePolicy(ctx context.Context) {
 	}
 	l.mu.Lock()
 	l.safeEnforceLogonHoursLocked(ctx)
-	doc, ok := l.appBlockDocLocked()
+	doc, lastOK := l.appliedDocLocked()
+	blockOK := lastOK && (len(doc.ScheduledAppBlocks) > 0 || len(doc.DailyAppQuotas) > 0)
 	var (
 		now    time.Time
 		evals  []scheduledBlockEval
 		quotas []quotaEval
 		err    error
 	)
-	if ok {
+	if lastOK {
 		now = l.now()
+	}
+	if blockOK {
 		evals, err = evaluateAllScheduled(doc, now)
 		if err != nil {
 			l.logf("policyapply: scheduled evaluate: %v", err)
@@ -199,9 +202,11 @@ func (l *Loop) safeEnforcePolicy(ctx context.Context) {
 		}
 	}
 	l.mu.Unlock()
-	if !ok || err != nil {
+	if !lastOK || err != nil {
 		return
 	}
+	// Always run edges when a document is applied so quota warn keys can re-arm
+	// after the quota is removed from the document.
 	if err := l.scheduledEdges(ctx, doc, now, evals, quotas); err != nil {
 		l.logf("policyapply: scheduled edges: %v", err)
 	}
@@ -235,16 +240,6 @@ func (l *Loop) appliedDocLocked() (policy.Document, bool) {
 func (l *Loop) scheduledDocLocked() (policy.Document, bool) {
 	doc, ok := l.appliedDocLocked()
 	if !ok || len(doc.ScheduledAppBlocks) == 0 {
-		return policy.Document{}, false
-	}
-	return doc, true
-}
-
-// appBlockDocLocked returns the last applied document when it carries scheduled
-// app blocks and/or daily app quotas (anything that synthesizes AppLocker + edges).
-func (l *Loop) appBlockDocLocked() (policy.Document, bool) {
-	doc, ok := l.appliedDocLocked()
-	if !ok || (len(doc.ScheduledAppBlocks) == 0 && len(doc.DailyAppQuotas) == 0) {
 		return policy.Document{}, false
 	}
 	return doc, true
@@ -384,15 +379,11 @@ func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.T
 	}
 
 	dayStart := localDayStart(now)
+	keepWarn := map[string]struct{}{}
 	for _, qe := range quotas {
 		key := warnKey("quota", qe.Quota.SID, dayStart)
-		if !qe.Warn {
-			// Clear so a mid-day re-arm (server clears then re-stamps warn_date)
-			// can fire again for the same local day.
-			rt.mu.Lock()
-			delete(rt.warnFired, key)
-			rt.mu.Unlock()
-		} else {
+		if qe.Warn {
+			keepWarn[key] = struct{}{}
 			rt.mu.Lock()
 			_, fired := rt.warnFired[key]
 			rt.mu.Unlock()
@@ -419,7 +410,24 @@ func (l *Loop) scheduledEdges(ctx context.Context, _ policy.Document, now time.T
 			}
 		}
 	}
+	// Drop quota warn keys that are no longer armed (cleared warn_date, removed
+	// quota, or a different SID) so a later re-assign the same day can toast again.
+	rt.pruneQuotaWarnKeys(keepWarn)
 	return nil
+}
+
+func (r *scheduledRuntime) pruneQuotaWarnKeys(keep map[string]struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ensureLocked()
+	for k := range r.warnFired {
+		if !strings.HasPrefix(k, "quota|") {
+			continue
+		}
+		if _, ok := keep[k]; !ok {
+			delete(r.warnFired, k)
+		}
+	}
 }
 
 // ensureEnforcementBeforeTerminate waits until ApplyConfirmed (8001 and
@@ -636,7 +644,7 @@ func (l *Loop) emitEnforcementUnconfirmedFact(label string, since time.Time) {
 // appBlockEvalSnapshotLocked evaluates scheduled blocks and daily quotas at l.now().
 // Caller holds Loop.mu.
 func (l *Loop) appBlockEvalSnapshotLocked() (time.Time, []scheduledBlockEval, []quotaEval, error) {
-	doc, ok := l.appBlockDocLocked()
+	doc, ok := l.appliedDocLocked()
 	if !ok {
 		return time.Time{}, nil, nil, nil
 	}
