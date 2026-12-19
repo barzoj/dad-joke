@@ -162,11 +162,14 @@ func (l *Loop) rememberDocument(doc policy.Document, raw json.RawMessage) {
 }
 
 func (l *Loop) ensureSched() *scheduledRuntime {
+	l.schedMu.Lock()
+	defer l.schedMu.Unlock()
 	if l.sched == nil {
 		l.sched = &scheduledRuntime{}
 	}
-	l.sched.ensure()
-	return l.sched
+	rt := l.sched
+	rt.ensure()
+	return rt
 }
 
 // safeEnforcePolicy runs the 1-minute product-logic tick: logon-hours logoff

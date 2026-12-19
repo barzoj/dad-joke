@@ -3,6 +3,7 @@ package policyapply
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -235,6 +236,39 @@ func TestDailyQuota_WarnToastOnceAndRearm(t *testing.T) {
 	}
 	if key == warnKey("logon", testChildSID, localDayStart(loop.now())) {
 		t.Fatal("quota warn key must not collide with logon")
+	}
+}
+
+func TestDailyQuota_FailedApplyDoesNotRearmWarn(t *testing.T) {
+	t.Parallel()
+	host := newFakeHost()
+	host.processSID = "S-1-5-18"
+	host.sessions = []HostSession{{ID: 4, UserSID: testChildSID, State: "active"}}
+	hash := "0x" + strings.Repeat("ee", 32)
+	warnDoc := dailyQuotaPolicyDoc(t, hash, "", "2026-03-02")
+	api := &fakeAPI{body: policyBody(1, warnDoc)}
+	l, _ := testLoop(t, host, api)
+	l.Now = func() time.Time {
+		return time.Date(2026, time.March, 2, 15, 0, 0, 0, time.UTC)
+	}
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(host.notifications) != 1 {
+		t.Fatalf("notifications=%v want 1 after warn_date apply", host.notifications)
+	}
+
+	api.mu.Lock()
+	api.status = http.StatusInternalServerError
+	api.mu.Unlock()
+	l.desired.Store(2)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	l.safeEnforcePolicy(context.Background())
+	if len(host.notifications) != 1 {
+		t.Fatalf("failed apply must keep quota warn dedupe; notifications=%d", len(host.notifications))
 	}
 }
 

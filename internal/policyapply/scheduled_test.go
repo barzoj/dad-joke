@@ -588,7 +588,9 @@ func TestScheduledEdges_WarnAndTerminate(t *testing.T) {
 
 	// Warn path: 10 minutes before start (toast goes to the child's session).
 	host.terminated = nil
+	loop.schedMu.Lock()
 	loop.sched = nil
+	loop.schedMu.Unlock()
 	loop.Now = func() time.Time {
 		return time.Date(2026, time.March, 2, 19, 50, 0, 0, time.FixedZone("test", 0))
 	}

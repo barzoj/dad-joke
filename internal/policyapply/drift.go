@@ -70,7 +70,7 @@ func (l *Loop) reconcileDrift(ctx context.Context) error {
 		now, evals, quotas, err := l.applyDesiredLocked(ctx)
 		doc, lastOK := l.appliedDocLocked()
 		l.mu.Unlock()
-		if err == nil && lastOK {
+		if err == nil && lastOK && !now.IsZero() {
 			if e := l.scheduledEdges(ctx, doc, now, evals, quotas); e != nil {
 				l.logf("policyapply: scheduled edges after desired apply: %v", e)
 			}

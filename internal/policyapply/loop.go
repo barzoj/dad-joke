@@ -111,6 +111,7 @@ type Loop struct {
 	desired atomic.Int32
 	wake    chan struct{}
 	logoffs *logoffOnce
+	schedMu sync.Mutex
 	sched   *scheduledRuntime
 
 	lastDoc    policy.Document
@@ -251,7 +252,9 @@ func (l *Loop) reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if lastOK {
+	// Failed apply returns a zero snapshot with a nil error. Do not run edges
+	// then: pruneQuotaWarnKeys would treat nil quotas as disarmed and re-toast.
+	if lastOK && !now.IsZero() {
 		if e := l.scheduledEdges(ctx, doc, now, evals, quotas); e != nil {
 			l.logf("policyapply: scheduled edges after apply: %v", e)
 		}
