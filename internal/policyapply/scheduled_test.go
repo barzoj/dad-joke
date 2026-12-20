@@ -654,6 +654,24 @@ func TestRuleMatchesProcess_PathWildcardNested(t *testing.T) {
 	}
 }
 
+func TestRuleMatchesProcess_PathBasenameFallback(t *testing.T) {
+	t.Parallel()
+	host := newFakeHost()
+	rule := policy.AppLockerRule{Path: `C:\Program Files\Games\probe.exe`}
+	if !ruleMatchesProcess(host, HostProcess{Path: `probe.exe`}, rule) {
+		t.Fatal("basename-only enumeration must still match an exact path rule")
+	}
+	if !processMayMatchRules(`probe.exe`, []policy.AppLockerRule{rule}) {
+		t.Fatal("prefilter must keep basename-only image for exact path rule")
+	}
+	if ruleMatchesProcess(host, HostProcess{Path: `C:\Program Files\Other\probe.exe`}, rule) {
+		t.Fatal("full path with same basename in another directory must not match")
+	}
+	if processPathMatchesRule(`gmod.exe`, `C:\Program Files\Games\*`) {
+		t.Fatal("basename-only image must not match a directory wildcard without a full path")
+	}
+}
+
 func TestRuleMatchesProcess_PublisherBinaryName(t *testing.T) {
 	t.Parallel()
 	host := newFakeHost()

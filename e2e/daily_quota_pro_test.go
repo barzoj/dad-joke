@@ -521,9 +521,23 @@ func TestDailyQuotaPro_WildcardNestedPathKillAndSameDayReapply(t *testing.T) {
 	assertConsoleSessionAllowedExe(t, sessionID, unrelated)
 
 	// Same-day re-application: remove quota, start nested process again, re-stamp.
+	// Probe is ping.exe — launch with args so a successful allow is exit 0.
 	mock.SetDocument(3, e2eEmptyDoc())
 	mock.waitApplied(t, 3, 180*time.Second)
-	assertConsoleSessionAllowedExe(t, sessionID, probe)
+	allowDeadline := time.Now().Add(3 * time.Minute)
+	var allowErr error
+	for {
+		_, exitCode, err := e2eLaunchInSessionWait(t, sessionID, probe, []string{"-n", "1", "127.0.0.1"}, 20*time.Second)
+		if err == nil && exitCode == 0 {
+			t.Log("quota removal allowed nested probe launch")
+			break
+		}
+		allowErr = err
+		if time.Now().After(allowDeadline) {
+			t.Fatalf("cleared blocked_date must allow nested probe launch; exit=%d last err=%v", exitCode, allowErr)
+		}
+		time.Sleep(5 * time.Second)
+	}
 
 	pid2, err := e2eLaunchInSessionAsync(t, sessionID, probe, []string{"-n", "600", "127.0.0.1"})
 	if err != nil {

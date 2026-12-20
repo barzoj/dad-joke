@@ -745,7 +745,7 @@ func processMayMatchRules(path string, rules []policy.AppLockerRule) bool {
 	for _, r := range rules {
 		if rp := strings.TrimSpace(r.Path); rp != "" {
 			// AppLocker-style recursive `*` (not filepath.Match / exact equality).
-			if policy.PathMatches(path, rp) {
+			if processPathMatchesRule(path, rp) {
 				return true
 			}
 		}
@@ -792,7 +792,7 @@ func ruleMatchesProcessCached(h Host, rt *scheduledRuntime, p HostProcess, r pol
 	if rp := strings.TrimSpace(r.Path); rp != "" {
 		// Match AppLocker FilePathCondition / server usage accounting:
 		// `C:\dir\*` covers nested subdirectories (not exact equality).
-		if policy.PathMatches(path, rp) {
+		if processPathMatchesRule(path, rp) {
 			return true
 		}
 	}
@@ -897,6 +897,24 @@ func cachedFilePublisher(h Host, rt *scheduledRuntime, path string) (string, err
 	rt.identCache[key] = ent
 	rt.mu.Unlock()
 	return pub, nil
+}
+
+// processPathMatchesRule applies AppLocker-style PathMatches, then the
+// historical basename fallback when process enumeration only yielded an
+// image name (QueryFullProcessImageName unavailable). Basename fallback is
+// agent-only: server usage accounting must not treat a bare exe name as a
+// directory wildcard hit.
+func processPathMatchesRule(processPath, rulePath string) bool {
+	if policy.PathMatches(processPath, rulePath) {
+		return true
+	}
+	got := winCleanPath(strings.TrimSpace(processPath))
+	want := winCleanPath(strings.TrimSpace(rulePath))
+	if got == "" || want == "" {
+		return false
+	}
+	gb, wb := winImageBase(got), winImageBase(want)
+	return strings.EqualFold(gb, wb) && (strings.EqualFold(got, gb) || strings.EqualFold(want, wb))
 }
 
 func winCleanPath(p string) string {
