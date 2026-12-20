@@ -40,7 +40,15 @@ $env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
 go test -v -count=1 -tags=e2e -timeout 30m ./e2e -run 'TestPolicyApplyPro_LoggedOffThenLogonMaterializesHKU|TestPolicyApplyPro_TempAutoLogonScrubVerified|TestPolicyApplyPro_AutoLogonFailureOmitsPassword|TestPolicyApplyPro_AutoLogonPartialWriteScrubs|TestPolicyApplyPro_CreateUserFailureOmitsPassword'
 ```
 
-Full Pro suite (Active `consoleuser` on the console for cases that need it; run the LoggedOff command above separately, or re-log `consoleuser` after it before continuing):
+Fresh-logon AppLocker packaged-shell (same console-poison contract as LoggedOff: AutoLogon throwaway, log off Active console, leave login screen — run separately, then re-log `consoleuser`):
+
+```powershell
+$env:DAD_JOKE_E2E_WIN11_PRO='1'
+$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
+go test -v -count=1 -tags=e2e -timeout 30m ./e2e -run 'TestAppLockerFreshLogonPro_PackagedShellUnderEnforce'
+```
+
+Full Pro suite (Active `consoleuser` on the console for cases that need it; run the LoggedOff and FreshLogon commands above separately, or re-log `consoleuser` after either before continuing — neither matches `TestAppLockerPro_`, so `-run 'TestAppLockerPro_'` keeps an active console for `PackagedShellBaselineUnderEnforce` and other NEED_CONSOLE cases):
 
 ```powershell
 $env:DAD_JOKE_E2E_WIN11_PRO='1'

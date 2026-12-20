@@ -11,9 +11,11 @@ import (
 )
 
 const (
-	alAllowGUID         = "a61c8b2c-a319-4cd0-9690-d2177cad7b51" // Everyone
-	alAppPackagesGUID   = "a61c8b2c-a319-4cd0-9690-d2177cad7b52" // ALL APPLICATION PACKAGES
-	alRestrictedAppGUID = "a61c8b2c-a319-4cd0-9690-d2177cad7b53" // ALL RESTRICTED APPLICATION PACKAGES
+	// Product T-27 / ImportRev baseline GUIDs (same as policycatalog).
+	alAllowGUID         = "00000000-0000-4000-8000-0000000000a1" // Exe Everyone
+	alAppPackagesGUID   = "00000000-0000-4000-8000-0000000000a2" // Exe ALL APPLICATION PACKAGES
+	alRestrictedAppGUID = "00000000-0000-4000-8000-0000000000a3" // Exe ALL RESTRICTED APPLICATION PACKAGES
+	alAppxPackagedGUID  = "00000000-0000-4000-8000-0000000000b1" // Appx Everyone signed apps
 	alDenyGUID          = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	alPathGUID          = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 	alForeignGUID       = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -27,8 +29,12 @@ func allowAllRuleXML(id string) string {
 	return allowPathRuleXML(id, "S-1-1-0", "Allow All")
 }
 
-// e2eAllowBaselineRules is the product T-27 allow baseline used by E2E docs:
-// Everyone + AppContainer Path=* Allows (issue #147).
+func allowAppxPackagedRuleXML(id string) string {
+	return fmt.Sprintf(`<FilePublisherRule Id="%s" Name="Allow All signed packaged apps" Description="" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePublisherCondition PublisherName="*" ProductName="*" BinaryName="*"><BinaryVersionRange LowSection="0.0.0.0" HighSection="*" /></FilePublisherCondition></Conditions></FilePublisherRule>`, id)
+}
+
+// e2eAllowBaselineRules is the product T-27 Exe allow baseline used by E2E docs:
+// Everyone + AppContainer Path=* Allows. Appx is paired via srpExeDoc (issue #147 / Event 8027).
 func e2eAllowBaselineRules() map[string]string {
 	return map[string]string{
 		alAllowGUID:         allowPathRuleXML(alAllowGUID, "S-1-1-0", "Allow All"),
@@ -66,6 +72,17 @@ func srpExeDoc(mode int, rules map[string]string) map[string]any {
 			"value": "Value", "type": "REG_SZ", "data": xml, "op": "set",
 		})
 	}
+	// Pair Exe with SrpV2\Appx so hosted/Pro fixtures match product emit (Event 8027).
+	machine = append(machine,
+		map[string]any{
+			"key": `Software\Policies\Microsoft\Windows\SrpV2\Appx`, "value": "EnforcementMode",
+			"type": "REG_DWORD", "data": mode, "op": "set",
+		},
+		map[string]any{
+			"key":   `Software\Policies\Microsoft\Windows\SrpV2\Appx\` + alAppxPackagedGUID,
+			"value": "Value", "type": "REG_SZ", "data": allowAppxPackagedRuleXML(alAppxPackagedGUID), "op": "set",
+		},
+	)
 	doc := e2eEmptyDoc()
 	doc["machine"] = machine
 	return doc

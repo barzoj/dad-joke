@@ -8,6 +8,12 @@ import (
 	"testing"
 )
 
+const testAppxPackagedGUID = "00000000-0000-4000-8000-0000000000b1"
+
+func allowAppxPackagedXML(id string) string {
+	return `<FilePublisherRule Id="` + id + `" Name="Allow All signed packaged apps" Description="" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePublisherCondition PublisherName="*" ProductName="*" BinaryName="*"><BinaryVersionRange LowSection="0.0.0.0" HighSection="*" /></FilePublisherCondition></Conditions></FilePublisherRule>`
+}
+
 func srpMachineDoc(mode int, rules ...policyRule) map[string]any {
 	machine := []any{
 		map[string]any{
@@ -21,6 +27,17 @@ func srpMachineDoc(mode int, rules ...policyRule) map[string]any {
 			"value": "Value", "type": "REG_SZ", "data": r.xml, "op": "set",
 		})
 	}
+	// Pair Exe with SrpV2\Appx (Windows Event 8027).
+	machine = append(machine,
+		map[string]any{
+			"key": `Software\Policies\Microsoft\Windows\SrpV2\Appx`, "value": "EnforcementMode",
+			"type": "REG_DWORD", "data": mode, "op": "set",
+		},
+		map[string]any{
+			"key":   `Software\Policies\Microsoft\Windows\SrpV2\Appx\` + testAppxPackagedGUID,
+			"value": "Value", "type": "REG_SZ", "data": allowAppxPackagedXML(testAppxPackagedGUID), "op": "set",
+		},
+	)
 	doc := emptyPolicyDoc()
 	doc["machine"] = machine
 	return doc

@@ -373,10 +373,23 @@ func TestEmit_AppLocker_IncludesAllowBaseline(t *testing.T) {
 			foundEveryone, foundAppPackages, foundRestricted)
 	}
 	s := string(raw)
-	for _, id := range []string{allowBaselineGUIDLiteral, allowAppPackagesGUIDLiteral, allowRestrictedAppPackagesGUIDLiteral} {
+	for _, id := range []string{allowBaselineGUIDLiteral, allowAppPackagesGUIDLiteral, allowRestrictedAppPackagesGUIDLiteral, allowAppxPackagedGUIDLiteral} {
 		if !strings.Contains(s, id) {
 			t.Fatalf("allow baseline GUID %s missing from document", id)
 		}
+	}
+	appx, err := policyapply.ExtractAppxPolicy(doc.Machine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := policyapply.ValidateAppxPolicy(appx); err != nil {
+		t.Fatalf("ValidateAppxPolicy: %v", err)
+	}
+	if err := policyapply.ValidateAppLockerPair(exe, appx); err != nil {
+		t.Fatalf("ValidateAppLockerPair: %v", err)
+	}
+	if !strings.Contains(s, `SrpV2\\Appx`) || !strings.Contains(s, `PublisherName=\"*\"`) {
+		t.Fatal("emit must include SrpV2\\Appx Everyone signed-packaged Allow")
 	}
 }
 
@@ -400,13 +413,16 @@ func TestEmit_AppLocker_DisabledIncludesAppContainerAllows(t *testing.T) {
 		t.Fatalf("disabled emit EnforcementMode want AuditOnly, got %q", exe.Mode)
 	}
 	s := string(raw)
-	for _, id := range []string{allowBaselineGUIDLiteral, allowAppPackagesGUIDLiteral, allowRestrictedAppPackagesGUIDLiteral} {
+	for _, id := range []string{allowBaselineGUIDLiteral, allowAppPackagesGUIDLiteral, allowRestrictedAppPackagesGUIDLiteral, allowAppxPackagedGUIDLiteral} {
 		if !strings.Contains(s, id) {
 			t.Fatalf("disabled emit missing allow GUID %s", id)
 		}
 	}
 	if !strings.Contains(s, `S-1-15-2-1`) || !strings.Contains(s, `S-1-15-2-2`) {
 		t.Fatal("disabled emit must keep AppContainer Path=* Allows")
+	}
+	if !strings.Contains(s, `SrpV2\\Appx`) {
+		t.Fatal("disabled emit must keep SrpV2\\Appx baseline")
 	}
 	if err := policyapply.ValidateExePolicy(exe); err != nil {
 		t.Fatalf("ValidateExePolicy: %v", err)
@@ -422,12 +438,15 @@ func TestAppLockerEnforceMachineEntries_IncludesAppContainerAllows(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	exe, err := policyapply.ExtractExePolicy(ents)
+	exe, appx, err := policyapply.ExtractAppLockerPolicies(ents)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := policyapply.ValidateExePolicy(exe); err != nil {
 		t.Fatalf("ValidateExePolicy: %v", err)
+	}
+	if err := policyapply.ValidateAppLockerPair(exe, appx); err != nil {
+		t.Fatalf("ValidateAppLockerPair: %v", err)
 	}
 	ids := map[string]bool{}
 	for _, r := range exe.Rules {
@@ -454,12 +473,22 @@ func TestAppLockerEnforceMachineEntries_IncludesAppContainerAllows(t *testing.T)
 	if !foundApp || !foundRest {
 		t.Fatalf("AppContainer allows missing: app=%v restricted=%v", foundApp, foundRest)
 	}
+	foundAppx := false
+	for _, r := range appx.Rules {
+		if strings.EqualFold(r.ID, allowAppxPackagedGUIDLiteral) {
+			foundAppx = true
+		}
+	}
+	if !foundAppx || appx.Mode != "Enabled" {
+		t.Fatalf("AppLockerEnforceMachineEntries missing Appx baseline; mode=%q rules=%#v", appx.Mode, appx.Rules)
+	}
 }
 
 const (
 	allowBaselineGUIDLiteral              = "00000000-0000-4000-8000-0000000000a1"
 	allowAppPackagesGUIDLiteral           = "00000000-0000-4000-8000-0000000000a2"
 	allowRestrictedAppPackagesGUIDLiteral = "00000000-0000-4000-8000-0000000000a3"
+	allowAppxPackagedGUIDLiteral          = "00000000-0000-4000-8000-0000000000b1"
 )
 
 func TestEmit_AppLocker_PathOnlyLocalAppDataRejected(t *testing.T) {

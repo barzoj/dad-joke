@@ -306,27 +306,33 @@ func TestResolve_Table(t *testing.T) {
 					t.Fatal(err)
 				}
 				machine := asSlice(doc["machine"])
-				// EnforcementMode + 3 T-27 allow baselines + two distinct hash denies.
-				if len(machine) != 6 {
-					t.Fatalf("machine entries=%d want 6 (mode+3 baselines+2 denies)", len(machine))
+				// Exe EnforcementMode + 3 Exe baselines + Appx EnforcementMode + Appx
+				// signed-packaged Allow + two distinct hash denies.
+				if len(machine) != 8 {
+					t.Fatalf("machine entries=%d want 8 (exe mode+3 exe baselines+appx mode+appx allow+2 denies)", len(machine))
 				}
-				baseline := 0
+				everyoneAllows := 0
 				denies := 0
+				appxKeys := 0
 				for _, e := range machine {
 					m := asMap(e)
+					key, _ := m["key"].(string)
 					data, _ := m["data"].(string)
+					if strings.Contains(key, `SrpV2\Appx`) {
+						appxKeys++
+					}
 					if data == "" {
 						continue
 					}
 					if strings.Contains(data, `Action="Allow"`) && strings.Contains(data, "S-1-1-0") {
-						baseline++
+						everyoneAllows++
 					}
 					if strings.Contains(data, `Action="Deny"`) && strings.Contains(data, childSID) {
 						denies++
 					}
 				}
-				if baseline != 1 || denies != 2 {
-					t.Fatalf("baseline=%d denies=%d want 1/2", baseline, denies)
+				if everyoneAllows != 2 || denies != 2 || appxKeys != 2 {
+					t.Fatalf("everyoneAllows=%d denies=%d appxKeys=%d want 2/2/2", everyoneAllows, denies, appxKeys)
 				}
 			},
 		},
@@ -435,8 +441,9 @@ func asMap(v any) map[string]any {
 }
 
 // assertExactBlockExeMachine checks the resolved document's machine[] against
-// catalog Emit for applocker.block_exe: exact EnforcementMode, allow baseline
-// (action/SID/rule id), deny rule for sid+hash, and no other-user entries.
+// catalog Emit for applocker.block_exe: exact EnforcementMode, Exe allow
+// baseline, SrpV2\Appx signed-packaged Allow, deny rule for sid+hash, and no
+// other-user entries.
 func assertExactBlockExeMachine(t *testing.T, gotDoc json.RawMessage, sid, hash string) {
 	t.Helper()
 	wantRaw, err := policycatalog.Emit(policycatalog.IDAppLockerBlockExe, map[string]any{
@@ -468,6 +475,19 @@ func assertExactBlockExeMachine(t *testing.T, gotDoc json.RawMessage, sid, hash 
 				t.Fatalf("key %q field %s:\n got=%v\nwant=%v", k, field, gotE[field], want[field])
 			}
 		}
+	}
+	const appxRuleKey = `Software\Policies\Microsoft\Windows\SrpV2\Appx\00000000-0000-4000-8000-0000000000b1`
+	appx, ok := gotByKey[appxRuleKey]
+	if !ok {
+		t.Fatalf("resolved document missing Appx baseline key %q; keys=%v", appxRuleKey, keysOf(gotByKey))
+	}
+	data, _ := appx["data"].(string)
+	if !strings.Contains(data, `FilePublisherRule`) ||
+		!strings.Contains(data, `UserOrGroupSid="S-1-1-0"`) ||
+		!strings.Contains(data, `PublisherName="*"`) ||
+		!strings.Contains(data, `ProductName="*"`) ||
+		!strings.Contains(data, `BinaryName="*"`) {
+		t.Fatalf("Appx baseline rule malformed: %s", data)
 	}
 	if users := asMap(got["users"]); len(users) != 0 {
 		t.Fatalf("users must be empty (no other-user entries), got %#v", users)

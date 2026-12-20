@@ -56,15 +56,22 @@ func (l *Loop) applyDocument(ctx context.Context, version int32, doc policy.Docu
 		}
 	}
 
-	exePol, err := ExtractExePolicy(doc.Machine)
+	exePol, appxPol, err := ExtractAppLockerPolicies(doc.Machine)
 	if err != nil {
 		return []elementError{{Element: "applocker", Err: err}}
 	}
 	if err := ValidateExePolicy(exePol); err != nil {
 		return []elementError{{Element: "applocker", Err: err}}
 	}
+	if err := ValidateAppxPolicy(appxPol); err != nil {
+		return []elementError{{Element: "applocker", Err: err}}
+	}
+	if err := ValidateAppLockerPair(exePol, appxPol); err != nil {
+		return []elementError{{Element: "applocker", Err: err}}
+	}
 	prevExe := ExtractExePolicyFromOwned(man.machineOwned())
-	needAppLocker := !EmptyExePolicy(exePol) || OwnedSrpV2(man.machineOwned()) || !EmptyExePolicy(prevExe)
+	prevAppx := ExtractAppxPolicyFromOwned(man.machineOwned())
+	needAppLocker := !EmptyAppLocker(exePol, appxPol) || OwnedSrpV2(man.machineOwned()) || !EmptyAppLocker(prevExe, prevAppx)
 
 	var errs []elementError
 	machineEntries, err := instructions(doc.Machine)
@@ -87,7 +94,7 @@ func (l *Loop) applyDocument(ctx context.Context, version int32, doc policy.Docu
 	}
 
 	if needAppLocker && len(errs) == 0 {
-		if err := l.applyAppLockerExe(ctx, exePol, prevExe); err != nil {
+		if err := l.applyAppLocker(ctx, exePol, appxPol, prevExe, prevAppx); err != nil {
 			errs = append(errs, elementError{Element: "applocker", Err: err})
 		}
 	}
@@ -109,27 +116,27 @@ func (l *Loop) applyDocument(ctx context.Context, version int32, doc policy.Docu
 	return nil
 }
 
-func (l *Loop) applyAppLockerExe(ctx context.Context, desired, previous ExePolicy) error {
+func (l *Loop) applyAppLocker(ctx context.Context, desiredExe, desiredAppx, previousExe, previousAppx ExePolicy) error {
 	h := l.host()
 	if err := h.EnsureAppIDRunning(ctx); err != nil {
 		return err
 	}
 	existing, err := h.GetAppLockerPolicyXML(ctx)
 	if err != nil {
-		if !EmptyExePolicy(previous) {
+		if !EmptyAppLocker(previousExe, previousAppx) {
 			return fmt.Errorf("Get-AppLockerPolicy: %w", err)
 		}
 		// Empty local policy is fine on a clean machine.
 		existing = ""
 	}
-	xmlDoc, err := MergeAppLockerExeXML(existing, desired, OurExeRuleIDs(previous))
+	xmlDoc, err := MergeAppLockerXML(existing, desiredExe, desiredAppx, OurExeRuleIDs(previousExe), OurExeRuleIDs(previousAppx))
 	if err != nil {
 		return err
 	}
 	if err := h.SetAppLockerPolicyXML(ctx, xmlDoc); err != nil {
 		return err
 	}
-	if EmptyExePolicy(desired) {
+	if EmptyAppLocker(desiredExe, desiredAppx) {
 		// Teardown must flush AppIDSvc effective cache; clearing local store alone
 		// leaves denies in force (issue #62 / T-24). Flush is gpupdate /force plus
 		// policy conversion — not a Restart-Service of AppIDSvc (forbidden).
@@ -138,6 +145,11 @@ func (l *Loop) applyAppLockerExe(ctx context.Context, desired, previous ExePolic
 		}
 	}
 	return nil
+}
+
+// applyAppLockerExe is retained for call sites that only own Exe (tests).
+func (l *Loop) applyAppLockerExe(ctx context.Context, desired, previous ExePolicy) error {
+	return l.applyAppLocker(ctx, desired, ExePolicy{}, previous, ExePolicy{})
 }
 
 const (

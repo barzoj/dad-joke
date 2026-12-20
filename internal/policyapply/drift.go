@@ -311,17 +311,23 @@ func (l *Loop) detectRegistryDrift(scope LiveScope, sid string, owned []gpreg.Ow
 }
 
 func (l *Loop) detectAppLockerDrift(ctx context.Context, man Manifest) []string {
-	owned := ExtractExePolicyFromOwned(man.machineOwned())
-	if EmptyExePolicy(owned) {
+	ownedExe := ExtractExePolicyFromOwned(man.machineOwned())
+	ownedAppx := ExtractAppxPolicyFromOwned(man.machineOwned())
+	if EmptyAppLocker(ownedExe, ownedAppx) {
 		return nil
 	}
 	xml, err := l.host().GetAppLockerPolicyXML(ctx)
 	if err != nil {
 		return []string{"applocker (read error)"}
 	}
-	effectiveIDs := exeRuleIDsFromXML(xml)
+	effectiveIDs := appLockerRuleIDsFromXML(xml)
 	var missing []string
-	for _, id := range OurExeRuleIDs(owned) {
+	for _, id := range OurExeRuleIDs(ownedExe) {
+		if _, ok := effectiveIDs[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+	for _, id := range OurExeRuleIDs(ownedAppx) {
 		if _, ok := effectiveIDs[id]; !ok {
 			missing = append(missing, id)
 		}
@@ -392,11 +398,23 @@ func isDeleteInstruction(e gpreg.Entry) bool {
 }
 
 func exeRuleIDsFromXML(xmlDoc string) map[string]struct{} {
+	return collectionRuleIDsFromXML(xmlDoc, srpExeCol)
+}
+
+func appLockerRuleIDsFromXML(xmlDoc string) map[string]struct{} {
+	out := collectionRuleIDsFromXML(xmlDoc, srpExeCol)
+	for id := range collectionRuleIDsFromXML(xmlDoc, srpAppxCol) {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
+func collectionRuleIDsFromXML(xmlDoc, colType string) map[string]struct{} {
 	out := map[string]struct{}{}
 	if strings.TrimSpace(xmlDoc) == "" {
 		return out
 	}
-	for _, frag := range splitRuleFragments(extractExeInner(xmlDoc)) {
+	for _, frag := range splitRuleFragments(extractCollectionInner(xmlDoc, colType)) {
 		id := strings.ToLower(strings.Trim(ruleIDFromFragment(frag), "{}"))
 		if id != "" {
 			out[id] = struct{}{}
@@ -406,18 +424,24 @@ func exeRuleIDsFromXML(xmlDoc string) map[string]struct{} {
 }
 
 func extractExeInner(xmlDoc string) string {
-	// Prefer parsing via the same collection split as MergeAppLockerExeXML.
+	return extractCollectionInner(xmlDoc, srpExeCol)
+}
+
+func extractCollectionInner(xmlDoc, colType string) string {
 	low := strings.ToLower(xmlDoc)
-	const open = `<rulecollection type="exe"`
+	open := `<rulecollection type="` + strings.ToLower(colType) + `"`
 	i := strings.Index(low, open)
 	if i < 0 {
-		// Fallback: search any rule fragments in the whole document.
-		return xmlDoc
+		if strings.EqualFold(colType, srpExeCol) {
+			// Fallback for Exe-only callers: search any rule fragments.
+			return xmlDoc
+		}
+		return ""
 	}
 	rest := xmlDoc[i:]
 	gt := strings.Index(rest, ">")
 	if gt < 0 {
-		return xmlDoc
+		return ""
 	}
 	innerStart := gt + 1
 	closeTag := "</RuleCollection>"

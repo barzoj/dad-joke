@@ -59,7 +59,7 @@ func Builtins() []store.PolicyDefinition {
 			Source:      store.PolicyDefinitionSourceBuiltin,
 			Class:       store.PolicyDefinitionClassMachine,
 			DisplayName: "AppLocker block executable",
-			Explain:     "Deny an executable for a standard user via AppLocker Exe (hash and/or publisher and/or non-user-writable path). Always includes the T-27 allow baseline (Everyone Path=* plus AppContainer Path=* Allows for ALL APPLICATION PACKAGES / ALL RESTRICTED APPLICATION PACKAGES) so enforce cannot become deny-all and Windows 11 packaged shell hosts keep working.",
+			Explain:     "Deny an executable for a standard user via AppLocker Exe (hash and/or publisher and/or non-user-writable path). Always includes the T-27 Exe allow baseline (Everyone Path=* plus AppContainer Path=* Allows) and pairs Exe with SrpV2\\Appx Everyone Allow-all-signed-packaged-apps so enforce cannot become deny-all and Windows 11 packaged shell hosts keep working (Event 8027).",
 			ParamsSchema: mustJSON(map[string]any{
 				"type":                 "object",
 				"required":             []string{"sid", "mode"},

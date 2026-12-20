@@ -212,16 +212,47 @@ func TestBuildAndMergeAppLockerXML(t *testing.T) {
 
 func TestMergeAppLocker_EmptyClearsToNotConfigured(t *testing.T) {
 	t.Parallel()
-	existing := `<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode="Enabled"><FileHashRule Id="` + testDenyGUID + `" Name="Ours" Description="" UserOrGroupSid="` + testUserSID + `" Action="Deny"><Conditions><FileHashCondition><FileHash Type="SHA256" Data="0xAA" SourceFileName="a.exe" SourceFileLength="1" /></FileHashCondition></Conditions></FileHashRule></RuleCollection></AppLockerPolicy>`
-	out, err := MergeAppLockerExeXML(existing, ExePolicy{}, []string{testDenyGUID})
+	existing := `<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode="Enabled"><FileHashRule Id="` + testDenyGUID + `" Name="Ours" Description="" UserOrGroupSid="` + testUserSID + `" Action="Deny"><Conditions><FileHashCondition><FileHash Type="SHA256" Data="0xAA" SourceFileName="a.exe" SourceFileLength="1" /></FileHashCondition></Conditions></FileHashRule></RuleCollection><RuleCollection Type="Appx" EnforcementMode="Enabled"><FilePublisherRule Id="` + testAppxPackagedGUID + `" Name="Allow All signed packaged apps" Description="" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePublisherCondition PublisherName="*" ProductName="*" BinaryName="*"><BinaryVersionRange LowSection="0.0.0.0" HighSection="*" /></FilePublisherCondition></Conditions></FilePublisherRule></RuleCollection></AppLockerPolicy>`
+	out, err := MergeAppLockerXML(existing, ExePolicy{}, ExePolicy{}, []string{testDenyGUID}, []string{testAppxPackagedGUID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, `EnforcementMode="NotConfigured"`) {
-		t.Fatalf("want NotConfigured, got %s", out)
+	if !strings.Contains(out, `Type="Exe" EnforcementMode="NotConfigured"`) ||
+		!strings.Contains(out, `Type="Appx" EnforcementMode="NotConfigured"`) {
+		t.Fatalf("want Exe+Appx NotConfigured, got %s", out)
 	}
-	if strings.Contains(out, testDenyGUID) {
+	if strings.Contains(out, testDenyGUID) || strings.Contains(out, testAppxPackagedGUID) {
 		t.Fatal("ours still present")
+	}
+}
+
+func TestValidateAppLockerPair_ExeEnabledRequiresAppx(t *testing.T) {
+	t.Parallel()
+	exe := ExePolicy{Mode: srpModeEnabled, Rules: []ExeRule{{ID: testAllowGUID, XML: allowAllXML(testAllowGUID)}}}
+	if err := ValidateAppLockerPair(exe, ExePolicy{}); err == nil {
+		t.Fatal("expected refuse when Exe Enabled without Appx")
+	}
+	appx := ExePolicy{Mode: srpModeEnabled, Rules: []ExeRule{{ID: testAppxPackagedGUID, XML: allowAppxPackagedXML(testAppxPackagedGUID)}}}
+	if err := ValidateAppLockerPair(exe, appx); err != nil {
+		t.Fatalf("pair should accept: %v", err)
+	}
+}
+
+func TestMergeAppLockerXML_PreservesForeignAppx(t *testing.T) {
+	t.Parallel()
+	const foreignAppx = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+	existing := `<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode="Enabled"></RuleCollection><RuleCollection Type="Appx" EnforcementMode="Enabled"><FilePublisherRule Id="` + foreignAppx + `" Name="Foreign" Description="" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePublisherCondition PublisherName="CN=Other" ProductName="*" BinaryName="*"><BinaryVersionRange LowSection="*" HighSection="*" /></FilePublisherCondition></Conditions></FilePublisherRule></RuleCollection></AppLockerPolicy>`
+	desiredExe := ExePolicy{Mode: srpModeEnabled, Rules: []ExeRule{{ID: testAllowGUID, XML: allowAllXML(testAllowGUID)}}}
+	desiredAppx := ExePolicy{Mode: srpModeEnabled, Rules: []ExeRule{{ID: testAppxPackagedGUID, XML: allowAppxPackagedXML(testAppxPackagedGUID)}}}
+	merged, err := MergeAppLockerXML(existing, desiredExe, desiredAppx, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(merged, foreignAppx) {
+		t.Fatal("foreign Appx rule missing")
+	}
+	if !strings.Contains(merged, testAppxPackagedGUID) {
+		t.Fatal("our Appx rule missing")
 	}
 }
 

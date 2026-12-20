@@ -13,6 +13,7 @@ import (
 
 const (
 	srpExeKey                           = `Software\Policies\Microsoft\Windows\SrpV2\Exe`
+	srpAppxKey                          = `Software\Policies\Microsoft\Windows\SrpV2\Appx`
 	sidEveryone                         = "S-1-1-0"
 	sidAllApplicationPackages           = "S-1-15-2-1"
 	sidAllRestrictedApplicationPackages = "S-1-15-2-2"
@@ -100,6 +101,7 @@ func emitAppLockerBlockExe(params map[string]any) (json.RawMessage, error) {
 		},
 	}
 	machine = append(machine, allowBaselineMachineEntries()...)
+	machine = append(machine, appxBaselineMachineEntries(enforcement)...)
 
 	if hasHash {
 		id := ruleGUID("hash", sid, hash)
@@ -154,14 +156,16 @@ func emitAppLockerDisabled(params map[string]any) (json.RawMessage, error) {
 		},
 	}
 	machine = append(machine, allowBaselineMachineEntries()...)
+	machine = append(machine, appxBaselineMachineEntries(0)...)
 	doc := emptyDoc()
 	doc["machine"] = machine
 	return marshalDoc(doc)
 }
 
 // allowBaselineMachineEntries is the shared T-27 Exe allow baseline: Everyone
-// Path=* plus AppContainer Path=* Allows so Windows 11 packaged shell hosts
-// keep working under enforce.
+// Path=* plus AppContainer Path=* Allows (harmless extras for AppContainer-
+// hosted EXEs). Packaged-app execution under Exe enforce additionally requires
+// SrpV2\Appx rules — see appxBaselineMachineEntries (Windows Event 8027).
 func allowBaselineMachineEntries() []any {
 	return []any{
 		map[string]any{
@@ -179,8 +183,30 @@ func allowBaselineMachineEntries() []any {
 	}
 }
 
+// appxBaselineMachineEntries emits SrpV2\Appx EnforcementMode + the standard
+// Everyone Allow-all-signed-packaged-apps publisher rule. Required whenever
+// Exe is configured so Windows does not raise Event 8027 ("No packaged apps
+// can be executed while Exe rules are being enforced and no Packaged app
+// rules have been configured").
+func appxBaselineMachineEntries(enforcement int) []any {
+	return []any{
+		map[string]any{
+			"key": srpAppxKey, "value": "EnforcementMode", "type": "REG_DWORD",
+			"data": enforcement, "op": "set",
+		},
+		map[string]any{
+			"key": srpAppxKey + `\` + allowAppxPackagedGUID, "value": "Value", "type": "REG_SZ",
+			"data": allowAppxPackagedXML(allowAppxPackagedGUID), "op": "set",
+		},
+	}
+}
+
 func allowPathXML(id, sid, name string) string {
 	return `<FilePathRule Id="` + id + `" Name="` + xmlEscapeAttr(name) + `" Description="" UserOrGroupSid="` + sid + `" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>`
+}
+
+func allowAppxPackagedXML(id string) string {
+	return `<FilePublisherRule Id="` + id + `" Name="Allow All signed packaged apps" Description="" UserOrGroupSid="` + sidEveryone + `" Action="Allow"><Conditions><FilePublisherCondition PublisherName="*" ProductName="*" BinaryName="*"><BinaryVersionRange LowSection="0.0.0.0" HighSection="*" /></FilePublisherCondition></Conditions></FilePublisherRule>`
 }
 
 func hashDenyXML(id, sid, hash, srcName string) string {

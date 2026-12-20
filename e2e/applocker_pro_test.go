@@ -189,10 +189,11 @@ func TestAppLockerPro_AdminSessionUnaffected(t *testing.T) {
 	}
 }
 
-// TestAppLockerPro_PackagedShellBaselineUnderEnforce verifies the catalog T-27
-// baseline (Everyone + AppContainer Path=* Allows) is applied under enforce,
-// denied Win32 EXEs stay blocked (8004/1260), and StartMenuExperienceHost can
-// restart in an already-active console session without AppLocker 8004 (issue #147).
+// TestAppLockerPro_PackagedShellBaselineUnderEnforce verifies the catalog
+// baseline (Exe Everyone + AppContainer Path=* Allows + SrpV2\Appx signed
+// packaged Allow) is applied under enforce, denied Win32 EXEs stay blocked
+// (8004/1260), and StartMenuExperienceHost can restart in an already-active
+// console session without Event 8027 / Exe 8004 (issue #147).
 func TestAppLockerPro_PackagedShellBaselineUnderEnforce(t *testing.T) {
 	consoleUser, _, sessionID := requireActiveConsoleUser(t)
 	_ = consoleUser
@@ -259,16 +260,20 @@ Get-Process -Id %s -ErrorAction Stop | Stop-Process -Force
 		t.Fatalf("StartMenuExperienceHost pids did not change after stop; before=%v after=%v", beforePIDs, afterPIDs)
 	}
 	assertNoAppLocker8004ForImageSince(t, since, "StartMenuExperienceHost")
+	assertNoAppLocker8027Since(t, since)
 	// Denied Win32 probe must still be blocked after shell restart.
 	assertProUserDeniedByAppLocker(t, user, pass, probe)
 }
 
-// TestAppLockerPro_FreshLogonPackagedShellUnderEnforce applies catalog AppLocker
+// TestAppLockerFreshLogonPro_PackagedShellUnderEnforce applies catalog AppLocker
 // enforce, then harness-AutoLogons a throwaway user into a fresh session and
-// asserts StartMenuExperienceHost starts without AppLocker 8004 while the
-// denied probe remains blocked (issue #147). Leaves the console at the login
-// screen (same cleanup contract as TestPolicyApplyPro_LoggedOffThenLogonMaterializesHKU).
-func TestAppLockerPro_FreshLogonPackagedShellUnderEnforce(t *testing.T) {
+// asserts StartMenuExperienceHost starts without Event 8027 / Exe 8004 while
+// the denied probe remains blocked (issue #147).
+//
+// Isolated from TestAppLockerPro_* (like LoggedOff): it logs off the Active
+// console and leaves the login screen, so it must NOT run under
+// `-run 'TestAppLockerPro_'` / the full Pro suite recipe — see docs/DEVELOPMENT.md.
+func TestAppLockerFreshLogonPro_PackagedShellUnderEnforce(t *testing.T) {
 	win11ProInteractive(t)
 	backupLocalGPO(t)
 	backupAppLocker(t)
@@ -312,6 +317,7 @@ func TestAppLockerPro_FreshLogonPackagedShellUnderEnforce(t *testing.T) {
 	}
 	t.Logf("StartMenuExperienceHost pids after fresh logon: %v", pids)
 	assertNoAppLocker8004ForImageSince(t, since, "StartMenuExperienceHost")
+	assertNoAppLocker8027Since(t, since)
 	assertProUserDeniedByAppLocker(t, user, pass, probe)
 
 	logoffUserSession(t, user)
@@ -333,6 +339,9 @@ $ErrorActionPreference='Stop'
 		`Action="Allow"`,
 		"00000000-0000-4000-8000-0000000000a2",
 		"00000000-0000-4000-8000-0000000000a3",
+		"00000000-0000-4000-8000-0000000000b1",
+		`Type="Appx"`,
+		`PublisherName="*"`,
 	} {
 		if !strings.Contains(out, need) {
 			t.Fatalf("effective AppLocker missing %q; xml=%s", need, truncateAL(out, 1000))
@@ -398,6 +407,9 @@ func assertCompiledBlockExeHasAppContainerAllows(t *testing.T, doc map[string]an
 		"00000000-0000-4000-8000-0000000000a1": false,
 		"00000000-0000-4000-8000-0000000000a2": false,
 		"00000000-0000-4000-8000-0000000000a3": false,
+		"00000000-0000-4000-8000-0000000000b1": false,
+		`SrpV2\Appx`: false,
+		`PublisherName="*"`: false,
 	}
 	for _, e := range machine {
 		m, _ := e.(map[string]any)
@@ -432,5 +444,21 @@ if ($e) { $e.Message } else { 'none' }
 `, since.UTC().Format(time.RFC3339), quotePS(imageHint)))
 	if strings.TrimSpace(out) != "none" {
 		t.Fatalf("AppLocker 8004 must not fire for packaged shell %q under enforce; got %s", imageHint, truncateAL(out, 400))
+	}
+}
+
+func assertNoAppLocker8027Since(t *testing.T, since time.Time) {
+	t.Helper()
+	time.Sleep(2 * time.Second)
+	out, _ := powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='SilentlyContinue'
+$since = [datetime]'%s'
+$e = Get-WinEvent -LogName 'Microsoft-Windows-AppLocker/Packaged app-Execution' -MaxEvents 80 -ErrorAction SilentlyContinue |
+  Where-Object { $_.Id -eq 8027 -and $_.TimeCreated -ge $since } |
+  Select-Object -First 1
+if ($e) { $e.Message } else { 'none' }
+`, since.UTC().Format(time.RFC3339)))
+	if strings.TrimSpace(out) != "none" {
+		t.Fatalf("AppLocker Event 8027 must not fire under enforce with SrpV2\\Appx configured; got %s", truncateAL(out, 400))
 	}
 }

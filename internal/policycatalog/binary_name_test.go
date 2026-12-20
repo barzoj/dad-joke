@@ -151,6 +151,10 @@ func publisherRuleGUIDs(t *testing.T, raw json.RawMessage) []string {
 		m, _ := item.(map[string]any)
 		key, _ := m["key"].(string)
 		data, _ := m["data"].(string)
+		// Deny publisher rules live under Exe; skip Appx Allow-all publisher baseline.
+		if !strings.Contains(key, `\SrpV2\Exe\`) {
+			continue
+		}
 		if !strings.Contains(data, "FilePublisherRule") {
 			continue
 		}
