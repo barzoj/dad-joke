@@ -147,11 +147,6 @@ func (l *Loop) applyAppLocker(ctx context.Context, desiredExe, desiredAppx, prev
 	return nil
 }
 
-// applyAppLockerExe is retained for call sites that only own Exe (tests).
-func (l *Loop) applyAppLockerExe(ctx context.Context, desired, previous ExePolicy) error {
-	return l.applyAppLocker(ctx, desired, ExePolicy{}, previous, ExePolicy{})
-}
-
 const (
 	liveMachine = LiveMachine
 	liveUser    = LiveUser

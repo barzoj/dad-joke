@@ -397,10 +397,6 @@ func isDeleteInstruction(e gpreg.Entry) bool {
 		strings.HasPrefix(strings.ToLower(v), "**del.")
 }
 
-func exeRuleIDsFromXML(xmlDoc string) map[string]struct{} {
-	return collectionRuleIDsFromXML(xmlDoc, srpExeCol)
-}
-
 func appLockerRuleIDsFromXML(xmlDoc string) map[string]struct{} {
 	out := collectionRuleIDsFromXML(xmlDoc, srpExeCol)
 	for id := range collectionRuleIDsFromXML(xmlDoc, srpAppxCol) {
@@ -421,10 +417,6 @@ func collectionRuleIDsFromXML(xmlDoc, colType string) map[string]struct{} {
 		}
 	}
 	return out
-}
-
-func extractExeInner(xmlDoc string) string {
-	return extractCollectionInner(xmlDoc, srpExeCol)
 }
 
 func extractCollectionInner(xmlDoc, colType string) string {
