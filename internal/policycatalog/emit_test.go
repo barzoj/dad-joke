@@ -347,21 +347,120 @@ func TestEmit_AppLocker_IncludesAllowBaseline(t *testing.T) {
 		t.Fatal("missing allow baseline")
 	}
 	foundDeny := false
+	foundEveryone := false
+	foundAppPackages := false
+	foundRestricted := false
 	for _, r := range exe.Rules {
 		if strings.Contains(r.XML, `Action="Deny"`) && strings.Contains(r.XML, childSID) {
 			foundDeny = true
+		}
+		if strings.Contains(r.XML, `Action="Allow"`) && strings.Contains(r.XML, `Path="*"`) {
+			switch {
+			case strings.Contains(r.XML, `UserOrGroupSid="S-1-1-0"`):
+				foundEveryone = true
+			case strings.Contains(r.XML, `UserOrGroupSid="S-1-15-2-1"`):
+				foundAppPackages = true
+			case strings.Contains(r.XML, `UserOrGroupSid="S-1-15-2-2"`):
+				foundRestricted = true
+			}
 		}
 	}
 	if !foundDeny {
 		t.Fatal("missing SID-scoped deny")
 	}
+	if !foundEveryone || !foundAppPackages || !foundRestricted {
+		t.Fatalf("missing T-27 allow baseline SIDs: everyone=%v appPackages=%v restricted=%v",
+			foundEveryone, foundAppPackages, foundRestricted)
+	}
 	s := string(raw)
-	if !strings.Contains(s, allowBaselineGUIDLiteral) {
-		t.Fatal("allow baseline GUID missing from document")
+	for _, id := range []string{allowBaselineGUIDLiteral, allowAppPackagesGUIDLiteral, allowRestrictedAppPackagesGUIDLiteral} {
+		if !strings.Contains(s, id) {
+			t.Fatalf("allow baseline GUID %s missing from document", id)
+		}
 	}
 }
 
-const allowBaselineGUIDLiteral = "00000000-0000-4000-8000-0000000000a1"
+func TestEmit_AppLocker_DisabledIncludesAppContainerAllows(t *testing.T) {
+	t.Parallel()
+	raw, err := policycatalog.EmitDisabled(policycatalog.IDAppLockerBlockExe, map[string]any{
+		"sid": childSID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := policy.Decode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := policyapply.ExtractExePolicy(doc.Machine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exe.Mode != "AuditOnly" {
+		t.Fatalf("disabled emit EnforcementMode want AuditOnly, got %q", exe.Mode)
+	}
+	s := string(raw)
+	for _, id := range []string{allowBaselineGUIDLiteral, allowAppPackagesGUIDLiteral, allowRestrictedAppPackagesGUIDLiteral} {
+		if !strings.Contains(s, id) {
+			t.Fatalf("disabled emit missing allow GUID %s", id)
+		}
+	}
+	if !strings.Contains(s, `S-1-15-2-1`) || !strings.Contains(s, `S-1-15-2-2`) {
+		t.Fatal("disabled emit must keep AppContainer Path=* Allows")
+	}
+	if err := policyapply.ValidateExePolicy(exe); err != nil {
+		t.Fatalf("ValidateExePolicy: %v", err)
+	}
+}
+
+func TestAppLockerEnforceMachineEntries_IncludesAppContainerAllows(t *testing.T) {
+	t.Parallel()
+	validHash := "0x" + strings.Repeat("22", 32)
+	ents, err := policycatalog.AppLockerEnforceMachineEntries(childSID, []policy.AppLockerRule{{
+		SHA256: validHash, SourceFileName: "probe.exe",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := policyapply.ExtractExePolicy(ents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := policyapply.ValidateExePolicy(exe); err != nil {
+		t.Fatalf("ValidateExePolicy: %v", err)
+	}
+	ids := map[string]bool{}
+	for _, r := range exe.Rules {
+		ids[strings.ToLower(r.ID)] = true
+	}
+	for _, id := range []string{allowBaselineGUIDLiteral, allowAppPackagesGUIDLiteral, allowRestrictedAppPackagesGUIDLiteral} {
+		if !ids[id] {
+			t.Fatalf("AppLockerEnforceMachineEntries missing baseline GUID %s; got %#v", id, ids)
+		}
+	}
+	foundApp := false
+	foundRest := false
+	for _, r := range exe.Rules {
+		if !strings.Contains(r.XML, `Action="Allow"`) {
+			continue
+		}
+		if strings.Contains(r.XML, `S-1-15-2-1`) {
+			foundApp = true
+		}
+		if strings.Contains(r.XML, `S-1-15-2-2`) {
+			foundRest = true
+		}
+	}
+	if !foundApp || !foundRest {
+		t.Fatalf("AppContainer allows missing: app=%v restricted=%v", foundApp, foundRest)
+	}
+}
+
+const (
+	allowBaselineGUIDLiteral              = "00000000-0000-4000-8000-0000000000a1"
+	allowAppPackagesGUIDLiteral           = "00000000-0000-4000-8000-0000000000a2"
+	allowRestrictedAppPackagesGUIDLiteral = "00000000-0000-4000-8000-0000000000a3"
+)
 
 func TestEmit_AppLocker_PathOnlyLocalAppDataRejected(t *testing.T) {
 	t.Parallel()

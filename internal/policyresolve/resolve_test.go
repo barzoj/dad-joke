@@ -306,9 +306,9 @@ func TestResolve_Table(t *testing.T) {
 					t.Fatal(err)
 				}
 				machine := asSlice(doc["machine"])
-				// EnforcementMode + allow baseline + two distinct hash denies.
-				if len(machine) != 4 {
-					t.Fatalf("machine entries=%d want 4 (mode+baseline+2 denies)", len(machine))
+				// EnforcementMode + 3 T-27 allow baselines + two distinct hash denies.
+				if len(machine) != 6 {
+					t.Fatalf("machine entries=%d want 6 (mode+3 baselines+2 denies)", len(machine))
 				}
 				baseline := 0
 				denies := 0

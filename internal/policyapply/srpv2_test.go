@@ -251,6 +251,25 @@ func TestExtractExePolicyFromOwned(t *testing.T) {
 	}
 }
 
+func TestValidateExePolicy_EveryoneOnlyBaselineStillOK(t *testing.T) {
+	// Foreign / older docs with only Everyone Path=* remain valid; AppContainer
+	// Allows are required in catalog emit but are not a ValidateExePolicy gate.
+	t.Parallel()
+	p := ExePolicy{
+		Mode: srpModeEnabled,
+		Rules: []ExeRule{
+			{ID: testAllowGUID, XML: allowAllXML(testAllowGUID)},
+			{ID: testDenyGUID, XML: hashDenyXML(testDenyGUID, testUserSID, "0xABCD")},
+		},
+	}
+	if err := ValidateExePolicy(p); err != nil {
+		t.Fatalf("Everyone-only baseline must still validate: %v", err)
+	}
+	if !HasAllowBaseline(p) {
+		t.Fatal("HasAllowBaseline")
+	}
+}
+
 func TestHasAllowBaseline_AdminsStar(t *testing.T) {
 	t.Parallel()
 	const adminsID = "fd686d83-a493-436e-8f08-1a6fd3bf388d"

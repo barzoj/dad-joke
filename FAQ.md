@@ -20,7 +20,7 @@ Walkthroughs: [self-host quickstart](docs/SELF_HOST_QUICKSTART.md), [hosted gett
 ## Windows edition differences (AppLocker)
 
 - **Target:** Windows Home, compatible with Pro and Enterprise.
-- **AppLocker Exe** (block by hash/publisher/path, including rules synthesized from scheduled app blocks) is applied through ordinary `SrpV2` registry entries and `AppIDSvc` on **Pro/Server**. **Home-edition AppLocker emulation is out of scope** — those denies do not get a Home-only substitute in the current design.
+- **AppLocker Exe** (block by hash/publisher/path, including rules synthesized from scheduled app blocks and daily quotas) is applied through ordinary `SrpV2` registry entries and `AppIDSvc` on **Pro/Server**. The shared allow baseline includes Everyone `Path=*` plus AppContainer `Path=*` Allows (`ALL APPLICATION PACKAGES` / `ALL RESTRICTED APPLICATION PACKAGES`) so Windows 11 packaged shell hosts (Start Menu, Search, …) keep working under enforce, including after a fresh logon. **Home-edition AppLocker emulation is out of scope** — those denies do not get a Home-only substitute in the current design.
 - **Logon hours**, Administrative Templates (for example hide Task Manager / Control Panel), heartbeats, facts/usage, and one-shot jobs work on the supported Windows targets including Home.
 - Prefer a **Standard User** account for the limited person; do not run their day-to-day session as Administrator.
 

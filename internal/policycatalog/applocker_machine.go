@@ -29,11 +29,8 @@ func AppLockerEnforceMachineEntries(sid string, rules []policy.AppLockerRule) ([
 			"key": srpExeKey, "value": "EnforcementMode", "type": "REG_DWORD",
 			"data": 1, "op": "set",
 		},
-		map[string]any{
-			"key": srpExeKey + `\` + allowBaselineGUID, "value": "Value", "type": "REG_SZ",
-			"data": allowAllXML(allowBaselineGUID), "op": "set",
-		},
 	}
+	machine = append(machine, allowBaselineMachineEntries()...)
 	for _, r := range rules {
 		hash := strings.TrimSpace(r.SHA256)
 		pub := strings.TrimSpace(r.Publisher)

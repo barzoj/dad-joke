@@ -11,14 +11,38 @@ import (
 )
 
 const (
-	alAllowGUID   = "a61c8b2c-a319-4cd0-9690-d2177cad7b51"
-	alDenyGUID    = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-	alPathGUID    = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
-	alForeignGUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	alAllowGUID         = "a61c8b2c-a319-4cd0-9690-d2177cad7b51" // Everyone
+	alAppPackagesGUID   = "a61c8b2c-a319-4cd0-9690-d2177cad7b52" // ALL APPLICATION PACKAGES
+	alRestrictedAppGUID = "a61c8b2c-a319-4cd0-9690-d2177cad7b53" // ALL RESTRICTED APPLICATION PACKAGES
+	alDenyGUID          = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	alPathGUID          = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+	alForeignGUID       = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 )
 
+func allowPathRuleXML(id, sid, name string) string {
+	return fmt.Sprintf(`<FilePathRule Id="%s" Name="%s" Description="" UserOrGroupSid="%s" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>`, id, name, sid)
+}
+
 func allowAllRuleXML(id string) string {
-	return fmt.Sprintf(`<FilePathRule Id="%s" Name="Allow All" Description="" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>`, id)
+	return allowPathRuleXML(id, "S-1-1-0", "Allow All")
+}
+
+// e2eAllowBaselineRules is the product T-27 allow baseline used by E2E docs:
+// Everyone + AppContainer Path=* Allows (issue #147).
+func e2eAllowBaselineRules() map[string]string {
+	return map[string]string{
+		alAllowGUID:         allowPathRuleXML(alAllowGUID, "S-1-1-0", "Allow All"),
+		alAppPackagesGUID:   allowPathRuleXML(alAppPackagesGUID, "S-1-15-2-1", "Allow All Application Packages"),
+		alRestrictedAppGUID: allowPathRuleXML(alRestrictedAppGUID, "S-1-15-2-2", "Allow All Restricted Application Packages"),
+	}
+}
+
+func withE2EAllowBaseline(extra map[string]string) map[string]string {
+	out := e2eAllowBaselineRules()
+	for id, xml := range extra {
+		out[id] = xml
+	}
+	return out
 }
 
 func hashDenyRuleXML(id, sid, hash string, length int) string {
@@ -68,10 +92,9 @@ func TestAppLocker_HashDenyBlocksUserAllowsAdmin(t *testing.T) {
 	}
 
 	mock := startMockPolicyAPI(t)
-	doc := srpExeDoc(1, map[string]string{
-		alAllowGUID: allowAllRuleXML(alAllowGUID),
-		alDenyGUID:  denyXML,
-	})
+	doc := srpExeDoc(1, withE2EAllowBaseline(map[string]string{
+		alDenyGUID: denyXML,
+	}))
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
 	mock.waitApplied(t, 1, 180*time.Second)
@@ -137,10 +160,9 @@ Stop-Service -Name 'AppIDSvc' -Force
 	})
 
 	mock := startMockPolicyAPI(t)
-	doc := srpExeDoc(1, map[string]string{
-		alAllowGUID: allowAllRuleXML(alAllowGUID),
-		alDenyGUID:  denyXML,
-	})
+	doc := srpExeDoc(1, withE2EAllowBaseline(map[string]string{
+		alDenyGUID: denyXML,
+	}))
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
 	mock.waitApplied(t, 1, 180*time.Second)
@@ -179,10 +201,9 @@ if ($s.Status -ne 'Running') { throw "AppIDSvc not Running before apply" }
 	}
 
 	mock := startMockPolicyAPI(t)
-	doc := srpExeDoc(1, map[string]string{
-		alAllowGUID: allowAllRuleXML(alAllowGUID),
-		alDenyGUID:  denyXML,
-	})
+	doc := srpExeDoc(1, withE2EAllowBaseline(map[string]string{
+		alDenyGUID: denyXML,
+	}))
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
 	mock.waitApplied(t, 1, 180*time.Second)
@@ -239,10 +260,9 @@ Remove-Item $path -Force
 `, alForeignGUID))
 
 	mock := startMockPolicyAPI(t)
-	doc := srpExeDoc(1, map[string]string{
-		alAllowGUID: allowAllRuleXML(alAllowGUID),
-		alDenyGUID:  denyXML,
-	})
+	doc := srpExeDoc(1, withE2EAllowBaseline(map[string]string{
+		alDenyGUID: denyXML,
+	}))
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
 	mock.waitApplied(t, 1, 180*time.Second)
@@ -267,10 +287,9 @@ func TestAppLocker_UserWritablePathOnlyRefused(t *testing.T) {
 	backupLocalGPO(t)
 	backupAppLocker(t)
 	mock := startMockPolicyAPI(t)
-	doc := srpExeDoc(1, map[string]string{
-		alAllowGUID: allowAllRuleXML(alAllowGUID),
-		alPathGUID:  pathDenyRuleXML(alPathGUID, "S-1-5-21-1-2-3-1001", `%LOCALAPPDATA%\Games\cheat.exe`),
-	})
+	doc := srpExeDoc(1, withE2EAllowBaseline(map[string]string{
+		alPathGUID: pathDenyRuleXML(alPathGUID, "S-1-5-21-1-2-3-1001", `%LOCALAPPDATA%\Games\cheat.exe`),
+	}))
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
 	deadline := time.Now().Add(90 * time.Second)

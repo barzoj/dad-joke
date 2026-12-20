@@ -3,10 +3,15 @@
 package e2e_test
 
 import (
+	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/barzoj/dad-joke/internal/policyprofile"
+	"github.com/barzoj/dad-joke/internal/store"
 )
 
 // Windows 11 Pro interactive AppLocker cases. Off by default so hosted CI
@@ -37,10 +42,9 @@ func TestAppLockerPro_AlreadyRunningSurvivesDeny(t *testing.T) {
 	}
 
 	mock := startMockPolicyAPI(t)
-	doc := srpExeDoc(1, map[string]string{
-		alAllowGUID: allowAllRuleXML(alAllowGUID),
-		alDenyGUID:  denyXML,
-	})
+	doc := srpExeDoc(1, withE2EAllowBaseline(map[string]string{
+		alDenyGUID: denyXML,
+	}))
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
 	mock.waitApplied(t, 1, 180*time.Second)
@@ -88,10 +92,9 @@ func TestAppLockerPro_TeardownFlushRequired(t *testing.T) {
 	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
 
 	mock := startMockPolicyAPI(t)
-	doc := srpExeDoc(1, map[string]string{
-		alAllowGUID: allowAllRuleXML(alAllowGUID),
-		alDenyGUID:  denyXML,
-	})
+	doc := srpExeDoc(1, withE2EAllowBaseline(map[string]string{
+		alDenyGUID: denyXML,
+	}))
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
 	mock.waitApplied(t, 1, 180*time.Second)
@@ -172,10 +175,9 @@ func TestAppLockerPro_AdminSessionUnaffected(t *testing.T) {
 	sid := userSID(t, user)
 	_, denyXML := prepareProbeExe(t, alDenyGUID, sid)
 	mock := startMockPolicyAPI(t)
-	doc := srpExeDoc(1, map[string]string{
-		alAllowGUID: allowAllRuleXML(alAllowGUID),
-		alDenyGUID:  denyXML,
-	})
+	doc := srpExeDoc(1, withE2EAllowBaseline(map[string]string{
+		alDenyGUID: denyXML,
+	}))
 	mock.SetDocument(1, doc)
 	installPolicyAgent(t, mock)
 	mock.waitApplied(t, 1, 180*time.Second)
@@ -185,5 +187,261 @@ func TestAppLockerPro_AdminSessionUnaffected(t *testing.T) {
 	st, err := powershell(t, fmt.Sprintf(`(Get-Service -Name '%s').Status`, serviceName))
 	if err != nil || !strings.EqualFold(strings.TrimSpace(st), "Running") {
 		t.Fatalf("service status=%q err=%v", st, err)
+	}
+}
+
+// TestAppLockerPro_PackagedShellBaselineUnderEnforce verifies the catalog T-27
+// baseline (Everyone + AppContainer Path=* Allows) is applied under enforce,
+// denied Win32 EXEs stay blocked (8004/1260), and StartMenuExperienceHost can
+// restart in an already-active console session without AppLocker 8004 (issue #147).
+func TestAppLockerPro_PackagedShellBaselineUnderEnforce(t *testing.T) {
+	consoleUser, _, sessionID := requireActiveConsoleUser(t)
+	_ = consoleUser
+	backupLocalGPO(t)
+	backupAppLocker(t)
+
+	user, pass := createStandardUser(t, "djalu_")
+	sid := userSID(t, user)
+	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
+	hash := extractAppLockerHashData(t, denyXML)
+
+	blockDoc := resolveAssignmentDoc(t, []string{policyprofile.IDBlockExe}, store.AssignmentVars{
+		ChildSID:  sid,
+		ExeSHA256: hash,
+	})
+	rawMachine, _ := jsonMarshalDocMachine(t, blockDoc)
+	for _, need := range []string{
+		`UserOrGroupSid="S-1-1-0"`,
+		`UserOrGroupSid="S-1-15-2-1"`,
+		`UserOrGroupSid="S-1-15-2-2"`,
+		"00000000-0000-4000-8000-0000000000a1",
+		"00000000-0000-4000-8000-0000000000a2",
+		"00000000-0000-4000-8000-0000000000a3",
+	} {
+		if !strings.Contains(rawMachine, need) {
+			t.Fatalf("compiled block_exe document missing %q; machine=%s", need, truncateAL(rawMachine, 800))
+		}
+	}
+
+	mock := startMockPolicyAPI(t)
+	mock.SetDocument(1, blockDoc)
+	installPolicyAgent(t, mock)
+	mock.waitApplied(t, 1, 180*time.Second)
+
+	assertEffectiveAppLockerHasAppContainerAllows(t)
+	assertProUserDeniedByAppLocker(t, user, pass, probe)
+	assertAppLocker8004Since(t, time.Now().Add(-2*time.Minute), filepath.Base(probe))
+
+	_ = startMenuExperienceHostPath(t) // fail closed if inbox shell host is missing
+	beforePIDs := sessionProcessPIDs(t, sessionID, "StartMenuExperienceHost")
+	if len(beforePIDs) == 0 {
+		t.Fatal("StartMenuExperienceHost not running in console session before restart probe")
+	}
+	since := time.Now()
+	mustPowershell(t, fmt.Sprintf(`
+$ErrorActionPreference='Stop'
+Get-Process -Id %s -ErrorAction Stop | Stop-Process -Force
+`, joinInts(beforePIDs, ",")))
+	deadline := time.Now().Add(60 * time.Second)
+	var afterPIDs []int
+	for {
+		afterPIDs = sessionProcessPIDs(t, sessionID, "StartMenuExperienceHost")
+		if len(afterPIDs) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("StartMenuExperienceHost did not restart in console session under AppLocker enforce")
+		}
+		time.Sleep(time.Second)
+	}
+	restarted := false
+	for _, pid := range afterPIDs {
+		same := false
+		for _, old := range beforePIDs {
+			if pid == old {
+				same = true
+				break
+			}
+		}
+		if !same {
+			restarted = true
+			break
+		}
+	}
+	if !restarted {
+		t.Fatalf("StartMenuExperienceHost pids did not change after stop; before=%v after=%v", beforePIDs, afterPIDs)
+	}
+	assertNoAppLocker8004ForImageSince(t, since, "StartMenuExperienceHost")
+	// Denied Win32 probe must still be blocked after shell restart.
+	assertProUserDeniedByAppLocker(t, user, pass, probe)
+}
+
+// TestAppLockerPro_FreshLogonPackagedShellUnderEnforce applies catalog AppLocker
+// enforce, then harness-AutoLogons a throwaway user into a fresh session and
+// asserts StartMenuExperienceHost starts without AppLocker 8004 while the
+// denied probe remains blocked (issue #147). Leaves the console at the login
+// screen (same cleanup contract as TestPolicyApplyPro_LoggedOffThenLogonMaterializesHKU).
+func TestAppLockerPro_FreshLogonPackagedShellUnderEnforce(t *testing.T) {
+	win11ProInteractive(t)
+	backupLocalGPO(t)
+	backupAppLocker(t)
+
+	user, pass := createStandardUser(t, "djaluf_")
+	sid := userSID(t, user)
+	cleanupThrowawayLogonUser(t, user, sid)
+	probe, denyXML := prepareProbeExe(t, alDenyGUID, sid)
+	hash := extractAppLockerHashData(t, denyXML)
+
+	blockDoc := resolveAssignmentDoc(t, []string{policyprofile.IDBlockExe}, store.AssignmentVars{
+		ChildSID:  sid,
+		ExeSHA256: hash,
+	})
+	mock := startMockPolicyAPI(t)
+	mock.SetDocument(1, blockDoc)
+	installPolicyAgent(t, mock)
+	mock.waitApplied(t, 1, 180*time.Second)
+	assertEffectiveAppLockerHasAppContainerAllows(t)
+	assertProUserDeniedByAppLocker(t, user, pass, probe)
+
+	enableTempAutoLogon(t, user, pass)
+	since := time.Now()
+	logoffConsoleSession(t)
+	sess := waitUserSessionActive(t, user, 3*time.Minute)
+	t.Logf("throwaway user %s Active in session %d under AppLocker enforce", user, sess)
+	scrubAutoLogon(t)
+	assertAutoLogonScrubbed(t)
+
+	deadline := time.Now().Add(90 * time.Second)
+	var pids []int
+	for {
+		pids = sessionProcessPIDs(t, sess, "StartMenuExperienceHost")
+		if len(pids) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("StartMenuExperienceHost never started after fresh logon under AppLocker enforce; session=%d", sess)
+		}
+		time.Sleep(2 * time.Second)
+	}
+	t.Logf("StartMenuExperienceHost pids after fresh logon: %v", pids)
+	assertNoAppLocker8004ForImageSince(t, since, "StartMenuExperienceHost")
+	assertProUserDeniedByAppLocker(t, user, pass, probe)
+
+	logoffUserSession(t, user)
+	if _, _, still := findUserSession(t, user); still {
+		t.Fatalf("throwaway user %s still has a WTS session after logoff", user)
+	}
+	assertAutoLogonScrubbed(t)
+}
+
+func assertEffectiveAppLockerHasAppContainerAllows(t *testing.T) {
+	t.Helper()
+	out := mustPowershell(t, `
+$ErrorActionPreference='Stop'
+(Get-AppLockerPolicy -Local).ToXml()
+`)
+	for _, need := range []string{
+		`UserOrGroupSid="S-1-15-2-1"`,
+		`UserOrGroupSid="S-1-15-2-2"`,
+		`Action="Allow"`,
+		"00000000-0000-4000-8000-0000000000a2",
+		"00000000-0000-4000-8000-0000000000a3",
+	} {
+		if !strings.Contains(out, need) {
+			t.Fatalf("effective AppLocker missing %q; xml=%s", need, truncateAL(out, 1000))
+		}
+	}
+}
+
+func startMenuExperienceHostPath(t *testing.T) string {
+	t.Helper()
+	out := mustPowershell(t, `
+$ErrorActionPreference='Stop'
+$p = Get-ChildItem -Path "$env:windir\SystemApps" -Recurse -Filter 'StartMenuExperienceHost.exe' -ErrorAction SilentlyContinue |
+  Select-Object -First 1 -ExpandProperty FullName
+if (-not $p) { throw 'StartMenuExperienceHost.exe not found under SystemApps' }
+$p
+`)
+	p := strings.TrimSpace(out)
+	if p == "" {
+		t.Fatal("empty StartMenuExperienceHost path")
+	}
+	return p
+}
+
+func sessionProcessPIDs(t *testing.T, sessionID uint32, imageBase string) []int {
+	t.Helper()
+	out, err := powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='SilentlyContinue'
+Get-Process -Name %s |
+  Where-Object { $_.SessionId -eq %d } |
+  ForEach-Object { $_.Id }
+`, quotePS(strings.TrimSuffix(imageBase, ".exe")), sessionID))
+	if err != nil {
+		return nil
+	}
+	var pids []int
+	for _, line := range strings.Fields(out) {
+		var id int
+		if _, err := fmt.Sscanf(line, "%d", &id); err == nil && id > 0 {
+			pids = append(pids, id)
+		}
+	}
+	return pids
+}
+
+func joinInts(vals []int, sep string) string {
+	parts := make([]string, 0, len(vals))
+	for _, v := range vals {
+		parts = append(parts, fmt.Sprintf("%d", v))
+	}
+	return strings.Join(parts, sep)
+}
+
+func jsonMarshalDocMachine(t *testing.T, doc map[string]any) string {
+	t.Helper()
+	b, err := json.Marshal(doc["machine"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func assertAppLocker8004Since(t *testing.T, since time.Time, imageHint string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		out, _ := powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='SilentlyContinue'
+$since = [datetime]'%s'
+$e = Get-WinEvent -LogName 'Microsoft-Windows-AppLocker/EXE and DLL' -MaxEvents 40 -ErrorAction SilentlyContinue |
+  Where-Object { $_.Id -eq 8004 -and $_.TimeCreated -ge $since -and $_.Message -match %s } |
+  Select-Object -First 1
+if ($e) { 'found' } else { 'missing' }
+`, since.UTC().Format(time.RFC3339), quotePS(imageHint)))
+		if strings.TrimSpace(out) == "found" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected AppLocker 8004 for %q since %s", imageHint, since)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+func assertNoAppLocker8004ForImageSince(t *testing.T, since time.Time, imageHint string) {
+	t.Helper()
+	// Brief settle so a racing 8004 would have been logged.
+	time.Sleep(3 * time.Second)
+	out, _ := powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='SilentlyContinue'
+$since = [datetime]'%s'
+$e = Get-WinEvent -LogName 'Microsoft-Windows-AppLocker/EXE and DLL' -MaxEvents 80 -ErrorAction SilentlyContinue |
+  Where-Object { $_.Id -eq 8004 -and $_.TimeCreated -ge $since -and $_.Message -match %s } |
+  Select-Object -First 1
+if ($e) { $e.Message } else { 'none' }
+`, since.UTC().Format(time.RFC3339), quotePS(imageHint)))
+	if strings.TrimSpace(out) != "none" {
+		t.Fatalf("AppLocker 8004 must not fire for packaged shell %q under enforce; got %s", imageHint, truncateAL(out, 400))
 	}
 }

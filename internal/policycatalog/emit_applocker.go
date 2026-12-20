@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	srpExeKey   = `Software\Policies\Microsoft\Windows\SrpV2\Exe`
-	sidEveryone = "S-1-1-0"
+	srpExeKey                           = `Software\Policies\Microsoft\Windows\SrpV2\Exe`
+	sidEveryone                         = "S-1-1-0"
+	sidAllApplicationPackages           = "S-1-15-2-1"
+	sidAllRestrictedApplicationPackages = "S-1-15-2-2"
 )
 
 // sha256FileHashRE matches AppLocker FileHash Data: optional 0x + 64 hex digits.
@@ -96,11 +98,8 @@ func emitAppLockerBlockExe(params map[string]any) (json.RawMessage, error) {
 			"key": srpExeKey, "value": "EnforcementMode", "type": "REG_DWORD",
 			"data": enforcement, "op": "set",
 		},
-		map[string]any{
-			"key": srpExeKey + `\` + allowBaselineGUID, "value": "Value", "type": "REG_SZ",
-			"data": allowAllXML(allowBaselineGUID), "op": "set",
-		},
 	}
+	machine = append(machine, allowBaselineMachineEntries()...)
 
 	if hasHash {
 		id := ruleGUID("hash", sid, hash)
@@ -153,18 +152,35 @@ func emitAppLockerDisabled(params map[string]any) (json.RawMessage, error) {
 			"key": srpExeKey, "value": "EnforcementMode", "type": "REG_DWORD",
 			"data": 0, "op": "set",
 		},
-		map[string]any{
-			"key": srpExeKey + `\` + allowBaselineGUID, "value": "Value", "type": "REG_SZ",
-			"data": allowAllXML(allowBaselineGUID), "op": "set",
-		},
 	}
+	machine = append(machine, allowBaselineMachineEntries()...)
 	doc := emptyDoc()
 	doc["machine"] = machine
 	return marshalDoc(doc)
 }
 
-func allowAllXML(id string) string {
-	return `<FilePathRule Id="` + id + `" Name="Allow All" Description="" UserOrGroupSid="` + sidEveryone + `" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>`
+// allowBaselineMachineEntries is the shared T-27 Exe allow baseline: Everyone
+// Path=* plus AppContainer Path=* Allows so Windows 11 packaged shell hosts
+// keep working under enforce.
+func allowBaselineMachineEntries() []any {
+	return []any{
+		map[string]any{
+			"key": srpExeKey + `\` + allowBaselineGUID, "value": "Value", "type": "REG_SZ",
+			"data": allowPathXML(allowBaselineGUID, sidEveryone, "Allow All"), "op": "set",
+		},
+		map[string]any{
+			"key": srpExeKey + `\` + allowAppPackagesGUID, "value": "Value", "type": "REG_SZ",
+			"data": allowPathXML(allowAppPackagesGUID, sidAllApplicationPackages, "Allow All Application Packages"), "op": "set",
+		},
+		map[string]any{
+			"key": srpExeKey + `\` + allowRestrictedAppPackagesGUID, "value": "Value", "type": "REG_SZ",
+			"data": allowPathXML(allowRestrictedAppPackagesGUID, sidAllRestrictedApplicationPackages, "Allow All Restricted Application Packages"), "op": "set",
+		},
+	}
+}
+
+func allowPathXML(id, sid, name string) string {
+	return `<FilePathRule Id="` + id + `" Name="` + xmlEscapeAttr(name) + `" Description="" UserOrGroupSid="` + sid + `" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>`
 }
 
 func hashDenyXML(id, sid, hash, srcName string) string {
