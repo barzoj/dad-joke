@@ -7,6 +7,23 @@ import (
 	"github.com/barzoj/dad-joke/internal/policy"
 )
 
+// AppxBaselineRegistryEntries emits SrpV2\Appx EnforcementMode + the Everyone
+// signed-packaged Allow. Used when an older Exe-only document is applied so
+// Windows Event 8027 does not block packaged apps.
+func AppxBaselineRegistryEntries(enforcement int) ([]policy.RegistryEntry, error) {
+	doc := emptyDoc()
+	doc["machine"] = appxBaselineMachineEntries(enforcement)
+	raw, err := marshalDoc(doc)
+	if err != nil {
+		return nil, err
+	}
+	decoded, err := policy.Decode(raw)
+	if err != nil {
+		return nil, err
+	}
+	return decoded.Machine, nil
+}
+
 // AppLockerEnforceMachineEntries builds the same SrpV2 Exe+Appx machine[]
 // entries that builtin:applocker.block_exe emit produces (Exe EnforcementMode=1,
 // T-27 Exe allow baseline, SrpV2\Appx Everyone signed-packaged Allow, one Exe

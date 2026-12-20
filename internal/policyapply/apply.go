@@ -8,6 +8,7 @@ import (
 
 	"github.com/barzoj/dad-joke/internal/gpreg"
 	"github.com/barzoj/dad-joke/internal/policy"
+	"github.com/barzoj/dad-joke/internal/policycatalog"
 )
 
 type elementError struct {
@@ -64,6 +65,18 @@ func (l *Loop) applyDocument(ctx context.Context, version int32, doc policy.Docu
 		return []elementError{{Element: "applocker", Err: err}}
 	}
 	if err := ValidateAppxPolicy(appxPol); err != nil {
+		return []elementError{{Element: "applocker", Err: err}}
+	}
+	// Older cached block_exe documents may contain Exe rules with no Appx
+	// collection. Synthesize the Appx baseline so apply (and offline
+	// scheduled/quota auto-unblock) still succeeds and Event 8027 is avoided.
+	if paired, perr := pairAppxWithExe(doc, exePol, appxPol); perr != nil {
+		return []elementError{{Element: "applocker", Err: perr}}
+	} else {
+		doc = paired
+	}
+	exePol, appxPol, err = ExtractAppLockerPolicies(doc.Machine)
+	if err != nil {
 		return []elementError{{Element: "applocker", Err: err}}
 	}
 	if err := ValidateAppLockerPair(exePol, appxPol); err != nil {
@@ -226,6 +239,32 @@ func instructions(in []policy.RegistryEntry) ([]gpreg.Entry, error) {
 		out = append(out, ent)
 	}
 	return out, nil
+}
+
+// pairAppxWithExe appends the catalog Appx baseline when Exe is configured
+// and the document has no Appx rules. Keeps upgraded agents compatible with
+// older Exe-only lastDoc / downloaded policies.
+func pairAppxWithExe(doc policy.Document, exe, appx ExePolicy) (policy.Document, error) {
+	if EmptyExePolicy(exe) || !EmptyExePolicy(appx) {
+		return doc, nil
+	}
+	mode := exe.Mode
+	if mode == "" && len(exe.Rules) > 0 {
+		mode = srpModeEnabled
+	}
+	if mode != srpModeEnabled && mode != srpModeAudit {
+		return doc, nil
+	}
+	enforcement := 1
+	if mode == srpModeAudit {
+		enforcement = 0
+	}
+	extra, err := policycatalog.AppxBaselineRegistryEntries(enforcement)
+	if err != nil {
+		return doc, err
+	}
+	doc.Machine = append(append([]policy.RegistryEntry(nil), doc.Machine...), extra...)
+	return doc, nil
 }
 
 func formatElementErrors(errs []elementError) string {

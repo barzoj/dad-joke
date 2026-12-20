@@ -345,6 +345,35 @@ func TestReconcile_PreservesForeignAppLockerOnTeardown(t *testing.T) {
 	}
 }
 
+func TestReconcile_ExeOnlyDocumentSynthesizesAppx(t *testing.T) {
+	t.Parallel()
+	host := newFakeHost()
+	// Older Exe-only document (no SrpV2\Appx). Apply must synthesize Appx
+	// so Windows Event 8027 does not fire and offline auto-unblock can lift denies.
+	doc := emptyPolicyDoc()
+	doc["machine"] = []any{
+		map[string]any{"key": `Software\Policies\Microsoft\Windows\SrpV2\Exe`, "value": "EnforcementMode", "type": "REG_DWORD", "data": 1, "op": "set"},
+		map[string]any{"key": `Software\Policies\Microsoft\Windows\SrpV2\Exe\` + testAllowGUID, "value": "Value", "type": "REG_SZ", "data": allowAllXML(testAllowGUID), "op": "set"},
+		map[string]any{"key": `Software\Policies\Microsoft\Windows\SrpV2\Exe\` + testDenyGUID, "value": "Value", "type": "REG_SZ", "data": hashDenyXML(testDenyGUID, testUserSID, "0xAA"), "op": "set"},
+	}
+	api := &fakeAPI{body: policyBody(1, doc)}
+	l, _ := testLoop(t, host, api)
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if l.Applied.Get() != 1 {
+		t.Fatalf("applied=%d want 1", l.Applied.Get())
+	}
+	if len(host.appLockerSets) == 0 {
+		t.Fatal("expected Set-AppLockerPolicy")
+	}
+	xml := host.appLockerSets[len(host.appLockerSets)-1]
+	if !strings.Contains(xml, `Type="Appx"`) || !strings.Contains(xml, `PublisherName="*"`) {
+		t.Fatalf("Exe-only document must synthesize Appx Allow; xml=%s", xml)
+	}
+}
+
 func TestApplyDocument_AppLockerValidationBeforeWrite(t *testing.T) {
 	t.Parallel()
 	host := newFakeHost()
