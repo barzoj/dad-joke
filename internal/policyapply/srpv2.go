@@ -15,6 +15,7 @@ import (
 const (
 	srpV2Prefix       = `Software\Policies\Microsoft\Windows\SrpV2`
 	srpExeCol         = "Exe"
+	srpAppxCol        = "Appx"
 	srpValueName      = "Value"
 	srpEnforcement    = "EnforcementMode"
 	srpModeEnabled    = "Enabled"
@@ -46,17 +47,40 @@ type srpEntry struct {
 }
 
 // ExtractExePolicy pulls Exe SrpV2 entries from machine registry instructions.
-// Non-Exe SrpV2 collections are ignored for enforcement in this ticket.
+// Appx is extracted via ExtractAppxPolicy; DLL/Script/MSI remain ignored.
 func ExtractExePolicy(entries []policy.RegistryEntry) (ExePolicy, error) {
+	exe, _, err := ExtractAppLockerPolicies(entries)
+	return exe, err
+}
+
+// ExtractAppxPolicy pulls Appx SrpV2 entries from machine registry instructions.
+func ExtractAppxPolicy(entries []policy.RegistryEntry) (ExePolicy, error) {
+	_, appx, err := ExtractAppLockerPolicies(entries)
+	return appx, err
+}
+
+// ExtractAppLockerPolicies pulls Exe and Appx SrpV2 slices from machine entries.
+func ExtractAppLockerPolicies(entries []policy.RegistryEntry) (exe, appx ExePolicy, err error) {
 	in := make([]srpEntry, 0, len(entries))
 	for _, e := range entries {
 		in = append(in, srpEntry{Key: e.Key, Value: e.Value, Type: e.Type, Data: e.Data})
 	}
-	return extractExePolicy(in)
+	return extractAppLockerPolicies(in)
 }
 
 // ExtractExePolicyFromOwned reads Exe rules we previously wrote (manifest).
 func ExtractExePolicyFromOwned(owned []gpreg.Owned) ExePolicy {
+	exe, _ := extractOwnedAppLocker(owned)
+	return exe
+}
+
+// ExtractAppxPolicyFromOwned reads Appx rules we previously wrote (manifest).
+func ExtractAppxPolicyFromOwned(owned []gpreg.Owned) ExePolicy {
+	_, appx := extractOwnedAppLocker(owned)
+	return appx
+}
+
+func extractOwnedAppLocker(owned []gpreg.Owned) (exe, appx ExePolicy) {
 	in := make([]srpEntry, 0, len(owned))
 	for _, o := range owned {
 		e := o.Entry
@@ -84,47 +108,52 @@ func ExtractExePolicyFromOwned(owned []gpreg.Owned) ExePolicy {
 		}
 		in = append(in, se)
 	}
-	p, err := extractExePolicy(in)
+	exe, appx, err := extractAppLockerPolicies(in)
 	if err != nil {
-		return ExePolicy{}
+		return ExePolicy{}, ExePolicy{}
 	}
-	return p
+	return exe, appx
 }
 
-func extractExePolicy(entries []srpEntry) (ExePolicy, error) {
-	var out ExePolicy
+func extractAppLockerPolicies(entries []srpEntry) (exe, appx ExePolicy, err error) {
 	for i, e := range entries {
-		col, guid, kind, err := classifySrpEntry(e.Key, e.Value)
-		if err != nil {
-			return ExePolicy{}, fmt.Errorf("machine[%d]: %w", i, err)
+		col, guid, kind, cerr := classifySrpEntry(e.Key, e.Value)
+		if cerr != nil {
+			return ExePolicy{}, ExePolicy{}, fmt.Errorf("machine[%d]: %w", i, cerr)
 		}
 		if col == "" {
 			continue
 		}
-		if !strings.EqualFold(col, srpExeCol) {
-			continue // DLL/Script/MSI/Appx: not applied as AppLocker in T-27
+		var dest *ExePolicy
+		switch {
+		case strings.EqualFold(col, srpExeCol):
+			dest = &exe
+		case strings.EqualFold(col, srpAppxCol):
+			dest = &appx
+		default:
+			continue // DLL/Script/MSI: not applied as AppLocker
 		}
 		switch kind {
 		case srpKindEnforcement:
-			mode, err := enforcementModeFromData(e.Type, e.Data)
-			if err != nil {
-				return ExePolicy{}, fmt.Errorf("machine[%d]: %w", i, err)
+			mode, merr := enforcementModeFromData(e.Type, e.Data)
+			if merr != nil {
+				return ExePolicy{}, ExePolicy{}, fmt.Errorf("machine[%d]: %w", i, merr)
 			}
-			out.Mode = mode
+			dest.Mode = mode
 		case srpKindRule:
-			xmlStr, err := szDataString(e.Type, e.Data)
-			if err != nil {
-				return ExePolicy{}, fmt.Errorf("machine[%d]: %w", i, err)
+			xmlStr, serr := szDataString(e.Type, e.Data)
+			if serr != nil {
+				return ExePolicy{}, ExePolicy{}, fmt.Errorf("machine[%d]: %w", i, serr)
 			}
-			rule, err := parseExeRule(guid, xmlStr)
-			if err != nil {
-				return ExePolicy{}, fmt.Errorf("machine[%d]: %w", i, err)
+			rule, perr := parseExeRule(guid, xmlStr)
+			if perr != nil {
+				return ExePolicy{}, ExePolicy{}, fmt.Errorf("machine[%d]: %w", i, perr)
 			}
 			// Keep one rule per UniqueRuleIdConstraint Id (shared T-27 allow
 			// baseline and overlapping scheduled/quota denies share GUIDs).
 			dup := false
 			low := strings.ToLower(strings.Trim(rule.ID, "{}"))
-			for _, existing := range out.Rules {
+			for _, existing := range dest.Rules {
 				if strings.ToLower(strings.Trim(existing.ID, "{}")) == low {
 					dup = true
 					break
@@ -133,10 +162,10 @@ func extractExePolicy(entries []srpEntry) (ExePolicy, error) {
 			if dup {
 				continue
 			}
-			out.Rules = append(out.Rules, rule)
+			dest.Rules = append(dest.Rules, rule)
 		}
 	}
-	return out, nil
+	return exe, appx, nil
 }
 
 func decodeUTF16Z(data []byte) string {
@@ -276,6 +305,61 @@ func parseExeRule(guid, xmlStr string) (ExeRule, error) {
 	id := strings.Trim(guid, "{}")
 	kind := r.XMLName.Local
 	return ExeRule{ID: id, XML: xmlStr, Kind: kind}, nil
+}
+
+// ValidateAppLockerPair refuses Exe enforce/audit without configured Appx
+// rules. Windows Event 8027: "No packaged apps can be executed while Exe
+// rules are being enforced and no Packaged app rules have been configured."
+func ValidateAppLockerPair(exe, appx ExePolicy) error {
+	if EmptyExePolicy(exe) {
+		return nil
+	}
+	mode := exe.Mode
+	if mode == "" && len(exe.Rules) > 0 {
+		mode = srpModeEnabled
+	}
+	if mode != srpModeEnabled && mode != srpModeAudit {
+		return nil
+	}
+	if EmptyExePolicy(appx) {
+		return fmt.Errorf("SrpV2 Exe EnforcementMode=%s requires configured SrpV2\\Appx rules (Windows Event 8027); refuse", mode)
+	}
+	return ValidateAppxPolicy(appx)
+}
+
+// ValidateAppxPolicy enforces Appx safety: Enabled/AuditOnly with zero rules
+// would deny all packaged apps (Windows Event 8027 companion); require an
+// Everyone signed-packaged Allow. Empty is OK.
+func ValidateAppxPolicy(p ExePolicy) error {
+	if len(p.Rules) == 0 && (p.Mode == "" || p.Mode == srpModeNotCfg) {
+		return nil
+	}
+	hasAllow := false
+	for _, rule := range p.Rules {
+		action, sid, _, _, hasPub, err := inspectRule(rule.XML)
+		if err != nil {
+			return fmt.Errorf("appx rule %s: %w", rule.ID, err)
+		}
+		if strings.EqualFold(action, "Allow") && strings.EqualFold(sid, sidEveryone) && hasPub {
+			hasAllow = true
+		}
+		if strings.EqualFold(action, "Deny") && isPrivilegedDenySID(sid) {
+			return fmt.Errorf("appx rule %s: Deny must not target privileged SID %s", rule.ID, sid)
+		}
+	}
+	mode := p.Mode
+	if mode == "" && len(p.Rules) > 0 {
+		mode = srpModeEnabled
+	}
+	if mode == srpModeEnabled || mode == srpModeAudit {
+		if len(p.Rules) == 0 {
+			return fmt.Errorf("appx EnforcementMode=%s with zero rules would deny all packaged apps; refuse", mode)
+		}
+		if !hasAllow {
+			return fmt.Errorf("appx rules missing Everyone signed-packaged Allow baseline; refuse")
+		}
+	}
+	return nil
 }
 
 // ValidateExePolicy enforces T-27 safety: writable path rejection, privileged
@@ -440,6 +524,11 @@ func EmptyExePolicy(p ExePolicy) bool {
 	return len(p.Rules) == 0 && (p.Mode == "" || p.Mode == srpModeNotCfg)
 }
 
+// EmptyAppLocker is true when both owned Exe and Appx collections are empty.
+func EmptyAppLocker(exe, appx ExePolicy) bool {
+	return EmptyExePolicy(exe) && EmptyExePolicy(appx)
+}
+
 // exePolicyEqual reports whether two Exe policies describe the same owned state.
 func exePolicyEqual(a, b ExePolicy) bool {
 	if a.Mode != b.Mode {
@@ -466,23 +555,23 @@ func exePolicyEqual(a, b ExePolicy) bool {
 // MergeAppLockerExeXML merges our desired Exe rules into an existing local
 // AppLockerPolicy XML while preserving foreign Exe rules (and other collections).
 // previousIDs are rule GUIDs we owned last time (removed if not in desired).
+// Prefer MergeAppLockerXML when Appx is also owned.
 func MergeAppLockerExeXML(existingXML string, desired ExePolicy, previousIDs []string) (string, error) {
-	prev := map[string]struct{}{}
-	for _, id := range previousIDs {
-		prev[strings.ToLower(strings.Trim(id, "{}"))] = struct{}{}
-	}
-	desiredIDs := map[string]struct{}{}
-	for _, r := range desired.Rules {
-		desiredIDs[strings.ToLower(strings.Trim(r.ID, "{}"))] = struct{}{}
-	}
+	return MergeAppLockerXML(existingXML, desired, ExePolicy{}, previousIDs, nil)
+}
 
-	type ruleFrag struct {
-		id  string
-		xml string
-	}
-	var foreign []ruleFrag
+// MergeAppLockerXML merges our desired Exe and Appx rules into an existing
+// local AppLockerPolicy XML. Foreign Exe/Appx rules and other collections are
+// preserved. previous*IDs are rule GUIDs we owned last time.
+func MergeAppLockerXML(existingXML string, desiredExe, desiredAppx ExePolicy, previousExeIDs, previousAppxIDs []string) (string, error) {
+	prevExe := idSet(previousExeIDs)
+	prevAppx := idSet(previousAppxIDs)
+	desiredExeIDs := ruleIDSet(desiredExe)
+	desiredAppxIDs := ruleIDSet(desiredAppx)
+
+	var foreignExe, foreignAppx []string
 	otherCollections := ""
-	existingMode := ""
+	existingExeMode, existingAppxMode := "", ""
 
 	if strings.TrimSpace(existingXML) != "" {
 		type collection struct {
@@ -497,67 +586,134 @@ func MergeAppLockerExeXML(existingXML string, desired ExePolicy, previousIDs []s
 		}
 		var doc policyDoc
 		if err := xml.Unmarshal([]byte(existingXML), &doc); err != nil {
-			// Unreadable existing policy: replace with ours only.
-			return BuildAppLockerPolicyXML(desired)
+			return buildAppLockerPolicyXMLBoth(desiredExe, desiredAppx)
 		}
 		for _, c := range doc.Collections {
-			if !strings.EqualFold(c.Type, srpExeCol) {
+			switch {
+			case strings.EqualFold(c.Type, srpExeCol):
+				existingExeMode = c.EnforcementMode
+				foreignExe = append(foreignExe, keepForeignFrags(c.Inner, prevExe, desiredExeIDs)...)
+			case strings.EqualFold(c.Type, srpAppxCol):
+				existingAppxMode = c.EnforcementMode
+				foreignAppx = append(foreignAppx, keepForeignFrags(c.Inner, prevAppx, desiredAppxIDs)...)
+			default:
 				otherCollections += fmt.Sprintf(`<RuleCollection Type="%s" EnforcementMode="%s">%s</RuleCollection>`,
 					xmlEscapeAttr(c.Type), xmlEscapeAttr(c.EnforcementMode), c.Inner)
-				continue
-			}
-			existingMode = c.EnforcementMode
-			// Split child rules roughly by top-level elements.
-			for _, frag := range splitRuleFragments(c.Inner) {
-				id := ruleIDFromFragment(frag)
-				low := strings.ToLower(strings.Trim(id, "{}"))
-				if _, ours := prev[low]; ours {
-					continue
-				}
-				if _, ours := desiredIDs[low]; ours {
-					continue
-				}
-				foreign = append(foreign, ruleFrag{id: id, xml: frag})
 			}
 		}
 	}
 
-	if EmptyExePolicy(desired) && len(foreign) == 0 {
-		// No our rules and no foreign Exe rules → NotConfigured flush-friendly policy.
-		return `<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode="NotConfigured"></RuleCollection></AppLockerPolicy>`, nil
+	if EmptyAppLocker(desiredExe, desiredAppx) && len(foreignExe) == 0 && len(foreignAppx) == 0 {
+		return `<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode="NotConfigured"></RuleCollection><RuleCollection Type="Appx" EnforcementMode="NotConfigured"></RuleCollection></AppLockerPolicy>`, nil
 	}
 
-	mode := desired.Mode
-	if mode == "" || mode == srpModeNotCfg {
-		if len(desired.Rules) == 0 {
-			if existingMode != "" && !strings.EqualFold(existingMode, srpModeNotCfg) {
-				mode = existingMode
-			} else {
-				mode = srpModeNotCfg
-			}
-			if len(foreign) == 0 {
-				mode = srpModeNotCfg
-			}
-		} else {
-			mode = srpModeEnabled
-		}
-	}
+	exeMode := collectionMode(desiredExe, existingExeMode, len(foreignExe) > 0)
+	appxMode := collectionMode(desiredAppx, existingAppxMode, len(foreignAppx) > 0)
 
 	var b strings.Builder
 	b.WriteString(`<AppLockerPolicy Version="1">`)
-	b.WriteString(`<RuleCollection Type="Exe" EnforcementMode="`)
+	writeRuleCollectionXML(&b, srpExeCol, exeMode, foreignExe, desiredExe)
+	// Always emit Appx when we have desired Appx, foreign Appx, or we are
+	// clearing previously owned Appx while Exe may remain.
+	emitAppx := !EmptyExePolicy(desiredAppx) || len(foreignAppx) > 0 || len(previousAppxIDs) > 0
+	if emitAppx {
+		if EmptyExePolicy(desiredAppx) && len(foreignAppx) == 0 {
+			appxMode = srpModeNotCfg
+		}
+		writeRuleCollectionXML(&b, srpAppxCol, appxMode, foreignAppx, desiredAppx)
+	}
+	b.WriteString(otherCollections)
+	b.WriteString(`</AppLockerPolicy>`)
+	return b.String(), nil
+}
+
+func keepForeignFrags(inner string, prev, desired map[string]struct{}) []string {
+	var out []string
+	for _, frag := range splitRuleFragments(inner) {
+		id := ruleIDFromFragment(frag)
+		low := strings.ToLower(strings.Trim(id, "{}"))
+		if _, ours := prev[low]; ours {
+			continue
+		}
+		if _, ours := desired[low]; ours {
+			continue
+		}
+		out = append(out, frag)
+	}
+	return out
+}
+
+func idSet(ids []string) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, id := range ids {
+		out[strings.ToLower(strings.Trim(id, "{}"))] = struct{}{}
+	}
+	return out
+}
+
+func ruleIDSet(p ExePolicy) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, r := range p.Rules {
+		out[strings.ToLower(strings.Trim(r.ID, "{}"))] = struct{}{}
+	}
+	return out
+}
+
+func collectionMode(desired ExePolicy, existingMode string, hasForeign bool) string {
+	mode := desired.Mode
+	if mode == "" || mode == srpModeNotCfg {
+		if len(desired.Rules) == 0 {
+			if hasForeign {
+				if existingMode != "" && !strings.EqualFold(existingMode, srpModeNotCfg) {
+					return existingMode
+				}
+				return srpModeEnabled
+			}
+			return srpModeNotCfg
+		}
+		return srpModeEnabled
+	}
+	return mode
+}
+
+func writeRuleCollectionXML(b *strings.Builder, colType, mode string, foreign []string, desired ExePolicy) {
+	b.WriteString(`<RuleCollection Type="`)
+	b.WriteString(colType)
+	b.WriteString(`" EnforcementMode="`)
 	b.WriteString(mode)
 	b.WriteString(`">`)
 	for _, f := range foreign {
-		b.WriteString(strings.TrimSpace(f.xml))
+		b.WriteString(strings.TrimSpace(f))
 	}
 	for _, r := range desired.Rules {
 		b.WriteString(strings.TrimSpace(r.XML))
 	}
 	b.WriteString(`</RuleCollection>`)
-	b.WriteString(otherCollections)
-	b.WriteString(`</AppLockerPolicy>`)
-	return b.String(), nil
+}
+
+func buildAppLockerPolicyXMLBoth(exe, appx ExePolicy) (string, error) {
+	exeXML, err := BuildAppLockerPolicyXML(exe)
+	if err != nil {
+		return "", err
+	}
+	if EmptyExePolicy(appx) {
+		return exeXML, nil
+	}
+	appxInner := ""
+	for _, r := range appx.Rules {
+		appxInner += strings.TrimSpace(r.XML)
+	}
+	mode := appx.Mode
+	if mode == "" {
+		mode = srpModeEnabled
+	}
+	appxCol := `<RuleCollection Type="Appx" EnforcementMode="` + mode + `">` + appxInner + `</RuleCollection>`
+	const close = `</AppLockerPolicy>`
+	i := strings.LastIndex(exeXML, close)
+	if i < 0 {
+		return exeXML + appxCol, nil
+	}
+	return exeXML[:i] + appxCol + close, nil
 }
 
 func xmlEscapeAttr(s string) string {

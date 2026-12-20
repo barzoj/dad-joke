@@ -8,6 +8,12 @@ import (
 	"testing"
 )
 
+const testAppxPackagedGUID = "00000000-0000-4000-8000-0000000000b1"
+
+func allowAppxPackagedXML(id string) string {
+	return `<FilePublisherRule Id="` + id + `" Name="Allow All signed packaged apps" Description="" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePublisherCondition PublisherName="*" ProductName="*" BinaryName="*"><BinaryVersionRange LowSection="0.0.0.0" HighSection="*" /></FilePublisherCondition></Conditions></FilePublisherRule>`
+}
+
 func srpMachineDoc(mode int, rules ...policyRule) map[string]any {
 	machine := []any{
 		map[string]any{
@@ -21,6 +27,17 @@ func srpMachineDoc(mode int, rules ...policyRule) map[string]any {
 			"value": "Value", "type": "REG_SZ", "data": r.xml, "op": "set",
 		})
 	}
+	// Pair Exe with SrpV2\Appx (Windows Event 8027).
+	machine = append(machine,
+		map[string]any{
+			"key": `Software\Policies\Microsoft\Windows\SrpV2\Appx`, "value": "EnforcementMode",
+			"type": "REG_DWORD", "data": mode, "op": "set",
+		},
+		map[string]any{
+			"key":   `Software\Policies\Microsoft\Windows\SrpV2\Appx\` + testAppxPackagedGUID,
+			"value": "Value", "type": "REG_SZ", "data": allowAppxPackagedXML(testAppxPackagedGUID), "op": "set",
+		},
+	)
 	doc := emptyPolicyDoc()
 	doc["machine"] = machine
 	return doc
@@ -325,6 +342,35 @@ func TestReconcile_PreservesForeignAppLockerOnTeardown(t *testing.T) {
 	}
 	if strings.Contains(last, testDenyGUID) {
 		t.Fatal("ours still present")
+	}
+}
+
+func TestReconcile_ExeOnlyDocumentSynthesizesAppx(t *testing.T) {
+	t.Parallel()
+	host := newFakeHost()
+	// Older Exe-only document (no SrpV2\Appx). Apply must synthesize Appx
+	// so Windows Event 8027 does not fire and offline auto-unblock can lift denies.
+	doc := emptyPolicyDoc()
+	doc["machine"] = []any{
+		map[string]any{"key": `Software\Policies\Microsoft\Windows\SrpV2\Exe`, "value": "EnforcementMode", "type": "REG_DWORD", "data": 1, "op": "set"},
+		map[string]any{"key": `Software\Policies\Microsoft\Windows\SrpV2\Exe\` + testAllowGUID, "value": "Value", "type": "REG_SZ", "data": allowAllXML(testAllowGUID), "op": "set"},
+		map[string]any{"key": `Software\Policies\Microsoft\Windows\SrpV2\Exe\` + testDenyGUID, "value": "Value", "type": "REG_SZ", "data": hashDenyXML(testDenyGUID, testUserSID, "0xAA"), "op": "set"},
+	}
+	api := &fakeAPI{body: policyBody(1, doc)}
+	l, _ := testLoop(t, host, api)
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if l.Applied.Get() != 1 {
+		t.Fatalf("applied=%d want 1", l.Applied.Get())
+	}
+	if len(host.appLockerSets) == 0 {
+		t.Fatal("expected Set-AppLockerPolicy")
+	}
+	xml := host.appLockerSets[len(host.appLockerSets)-1]
+	if !strings.Contains(xml, `Type="Appx"`) || !strings.Contains(xml, `PublisherName="*"`) {
+		t.Fatalf("Exe-only document must synthesize Appx Allow; xml=%s", xml)
 	}
 }
 

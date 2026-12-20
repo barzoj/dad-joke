@@ -246,10 +246,9 @@ func TestPolicyDrift_AppLockerRuleRestored(t *testing.T) {
 	}
 
 	mock := startMockPolicyAPI(t)
-	doc := srpExeDoc(1, map[string]string{
-		alAllowGUID: allowAllRuleXML(alAllowGUID),
-		alDenyGUID:  denyXML,
-	})
+	doc := srpExeDoc(1, withE2EAllowBaseline(map[string]string{
+		alDenyGUID: denyXML,
+	}))
 	mock.SetDocument(1, doc)
 	installPolicyAgentShortDrift(t, mock)
 	registerDriftPolicyCleanup(t, mock, 2, appLockerDenyGone, func(t *testing.T) {

@@ -213,6 +213,80 @@ func TestDrift_AppLockerMissingRuleRestores(t *testing.T) {
 	}
 }
 
+func TestDrift_AppLockerMissingAppContainerAllowRestores(t *testing.T) {
+	t.Parallel()
+	const (
+		appPkgGUID  = "00000000-0000-4000-8000-0000000000a2"
+		restPkgGUID = "00000000-0000-4000-8000-0000000000a3"
+	)
+	host := newFakeHost()
+	doc := srpMachineDoc(1,
+		policyRule{testAllowGUID, allowAllXML(testAllowGUID)},
+		policyRule{appPkgGUID, `<FilePathRule Id="` + appPkgGUID + `" Name="Allow All Application Packages" Description="" UserOrGroupSid="S-1-15-2-1" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>`},
+		policyRule{restPkgGUID, `<FilePathRule Id="` + restPkgGUID + `" Name="Allow All Restricted Application Packages" Description="" UserOrGroupSid="S-1-15-2-2" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>`},
+		policyRule{testDenyGUID, hashDenyXML(testDenyGUID, testUserSID, "0xAA")},
+	)
+	api := &fakeAPI{body: policyBody(1, doc)}
+	l, q := testLoop(t, host, api)
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate tamper that leaves Everyone+deny+Appx but strips AppContainer Exe Allows.
+	host.appLockerXML = `<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode="Enabled">` +
+		allowAllXML(testAllowGUID) +
+		hashDenyXML(testDenyGUID, testUserSID, "0xAA") +
+		`</RuleCollection><RuleCollection Type="Appx" EnforcementMode="Enabled">` +
+		allowAppxPackagedXML(testAppxPackagedGUID) +
+		`</RuleCollection></AppLockerPolicy>`
+
+	if err := l.reconcileDrift(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if q.countKind(agentapi.PolicyDrift) != 1 {
+		t.Fatalf("drift facts=%d want 1", q.countKind(agentapi.PolicyDrift))
+	}
+	if !strings.Contains(host.appLockerXML, appPkgGUID) || !strings.Contains(host.appLockerXML, restPkgGUID) {
+		t.Fatalf("AppContainer allow rules not restored; xml=%s", truncate(host.appLockerXML, 500))
+	}
+	if !strings.Contains(host.appLockerXML, `S-1-15-2-1`) || !strings.Contains(host.appLockerXML, `S-1-15-2-2`) {
+		t.Fatalf("AppContainer SIDs missing after restore; xml=%s", truncate(host.appLockerXML, 500))
+	}
+}
+
+func TestDrift_AppLockerMissingAppxAllowRestores(t *testing.T) {
+	t.Parallel()
+	host := newFakeHost()
+	doc := srpMachineDoc(1,
+		policyRule{testAllowGUID, allowAllXML(testAllowGUID)},
+		policyRule{testDenyGUID, hashDenyXML(testDenyGUID, testUserSID, "0xAA")},
+	)
+	api := &fakeAPI{body: policyBody(1, doc)}
+	l, q := testLoop(t, host, api)
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Tamper: Exe intact, Appx collection stripped (Windows Event 8027 failure mode).
+	host.appLockerXML = `<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode="Enabled">` +
+		allowAllXML(testAllowGUID) +
+		hashDenyXML(testDenyGUID, testUserSID, "0xAA") +
+		`</RuleCollection></AppLockerPolicy>`
+
+	if err := l.reconcileDrift(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if q.countKind(agentapi.PolicyDrift) != 1 {
+		t.Fatalf("drift facts=%d want 1", q.countKind(agentapi.PolicyDrift))
+	}
+	if !strings.Contains(host.appLockerXML, testAppxPackagedGUID) {
+		t.Fatalf("Appx allow rule not restored; xml=%s", truncate(host.appLockerXML, 500))
+	}
+	if !strings.Contains(host.appLockerXML, `Type="Appx"`) || !strings.Contains(host.appLockerXML, `PublisherName="*"`) {
+		t.Fatalf("Appx collection missing after restore; xml=%s", truncate(host.appLockerXML, 500))
+	}
+}
+
 func TestDrift_LogonHoursChangedRestoresNoLogoffWhenAllowed(t *testing.T) {
 	t.Parallel()
 	host := newFakeHost()

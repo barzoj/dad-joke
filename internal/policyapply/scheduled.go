@@ -260,7 +260,18 @@ func (l *Loop) syncScheduledAppLockerLocked(ctx context.Context, doc policy.Docu
 	if err != nil {
 		return err
 	}
-	desiredExe, err := ExtractExePolicy(expanded.Machine)
+	desiredExe, desiredAppx, err := ExtractAppLockerPolicies(expanded.Machine)
+	if err != nil {
+		return err
+	}
+	// Older Exe-only documents omit Appx. Pair before comparing so desired
+	// matches the Appx baseline applyDocument synthesizes and owns.
+	if paired, perr := pairAppxWithExe(expanded, desiredExe, desiredAppx); perr != nil {
+		return perr
+	} else {
+		expanded = paired
+	}
+	desiredExe, desiredAppx, err = ExtractAppLockerPolicies(expanded.Machine)
 	if err != nil {
 		return err
 	}
@@ -269,9 +280,10 @@ func (l *Loop) syncScheduledAppLockerLocked(ctx context.Context, doc policy.Docu
 		return err
 	}
 	prevExe := ExtractExePolicyFromOwned(man.machineOwned())
+	prevAppx := ExtractAppxPolicyFromOwned(man.machineOwned())
 	active := anyScheduledActive(evals) || anyQuotaActive(quotas)
 	force := active && !l.hasActivationStamp()
-	if exePolicyEqual(desiredExe, prevExe) && !force {
+	if exePolicyEqual(desiredExe, prevExe) && exePolicyEqual(desiredAppx, prevAppx) && !force {
 		return nil
 	}
 	// Stamp immediately before the write that adds/refreshes block rules.

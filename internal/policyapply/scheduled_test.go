@@ -939,6 +939,58 @@ func TestScheduledSync_RestartInactiveRemovesDenies(t *testing.T) {
 	}
 }
 
+func TestScheduledSync_ExeOnlyDocumentDoesNotReapplyAppx(t *testing.T) {
+	t.Parallel()
+	// Older cached block_exe documents omit SrpV2\Appx. applyDocument synthesizes
+	// the Appx baseline; an inactive scheduled tick must compare against that
+	// paired Appx or every enforce tick reapplies AppLocker.
+	doc := scheduledBlockPolicyDoc(t)
+	doc["machine"] = []any{
+		map[string]any{
+			"key": `Software\Policies\Microsoft\Windows\SrpV2\Exe`, "value": "EnforcementMode",
+			"type": "REG_DWORD", "data": 1, "op": "set",
+		},
+		map[string]any{
+			"key":   `Software\Policies\Microsoft\Windows\SrpV2\Exe\` + testAllowGUID,
+			"value": "Value", "type": "REG_SZ", "data": allowAllXML(testAllowGUID), "op": "set",
+		},
+	}
+	host := newFakeHost()
+	api := &fakeAPI{body: policyBody(1, doc)}
+	l, _ := testLoop(t, host, api)
+	l.Now = func() time.Time {
+		return time.Date(2026, time.March, 2, 12, 0, 0, 0, time.UTC)
+	}
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(host.appLockerXML, `Type="Appx"`) {
+		t.Fatalf("apply must synthesize Appx; xml=%s", truncate(host.appLockerXML, 400))
+	}
+	setsBefore := len(host.appLockerSets)
+
+	l.mu.Lock()
+	pol, ok := l.scheduledDocLocked()
+	if !ok {
+		l.mu.Unlock()
+		t.Fatal("expected scheduled document")
+	}
+	evals, err := evaluateAllScheduled(pol, l.now())
+	if err != nil {
+		l.mu.Unlock()
+		t.Fatal(err)
+	}
+	if err := l.syncScheduledAppLockerLocked(context.Background(), pol, evals, nil); err != nil {
+		l.mu.Unlock()
+		t.Fatal(err)
+	}
+	l.mu.Unlock()
+	if len(host.appLockerSets) != setsBefore {
+		t.Fatalf("inactive Exe-only sync must not reapply AppLocker; sets before=%d after=%d", setsBefore, len(host.appLockerSets))
+	}
+}
+
 func scheduledBlockPolicyDoc(t *testing.T) map[string]any {
 	t.Helper()
 	hash := "0x" + strings.Repeat("ab", 32)

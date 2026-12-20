@@ -359,8 +359,8 @@ func TestExpandActiveAppLocker_UniqueRuleIDsAcrossSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	ids := collectAppLockerRuleIDs(t, xmlDoc)
-	if len(ids) < 3 {
-		t.Fatalf("expected allow baseline + ≥2 deny rules; ids=%v xml=%s", ids, truncate(xmlDoc, 400))
+	if len(ids) < 5 {
+		t.Fatalf("expected 3 allow baselines + ≥2 deny rules; ids=%v xml=%s", ids, truncate(xmlDoc, 400))
 	}
 	seen := map[string]struct{}{}
 	for _, id := range ids {
@@ -373,8 +373,17 @@ func TestExpandActiveAppLocker_UniqueRuleIDsAcrossSources(t *testing.T) {
 		}
 		seen[low] = struct{}{}
 	}
-	if _, ok := seen["00000000-0000-4000-8000-0000000000a1"]; !ok {
-		t.Fatalf("missing shared T-27 allow baseline Id; ids=%v", ids)
+	for _, id := range []string{
+		"00000000-0000-4000-8000-0000000000a1",
+		"00000000-0000-4000-8000-0000000000a2",
+		"00000000-0000-4000-8000-0000000000a3",
+	} {
+		if _, ok := seen[id]; !ok {
+			t.Fatalf("missing shared T-27 allow baseline Id %s; ids=%v", id, ids)
+		}
+	}
+	if !strings.Contains(xmlDoc, `UserOrGroupSid="S-1-15-2-1"`) || !strings.Contains(xmlDoc, `UserOrGroupSid="S-1-15-2-2"`) {
+		t.Fatalf("merged xml missing AppContainer allow SIDs; xml=%s", truncate(xmlDoc, 400))
 	}
 	// Shared hash must appear once (not twice from sched+quota).
 	normShared := strings.TrimPrefix(strings.ToLower(sharedHash), "0x")

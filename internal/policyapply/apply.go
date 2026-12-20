@@ -8,6 +8,7 @@ import (
 
 	"github.com/barzoj/dad-joke/internal/gpreg"
 	"github.com/barzoj/dad-joke/internal/policy"
+	"github.com/barzoj/dad-joke/internal/policycatalog"
 )
 
 type elementError struct {
@@ -56,15 +57,34 @@ func (l *Loop) applyDocument(ctx context.Context, version int32, doc policy.Docu
 		}
 	}
 
-	exePol, err := ExtractExePolicy(doc.Machine)
+	exePol, appxPol, err := ExtractAppLockerPolicies(doc.Machine)
 	if err != nil {
 		return []elementError{{Element: "applocker", Err: err}}
 	}
 	if err := ValidateExePolicy(exePol); err != nil {
 		return []elementError{{Element: "applocker", Err: err}}
 	}
+	if err := ValidateAppxPolicy(appxPol); err != nil {
+		return []elementError{{Element: "applocker", Err: err}}
+	}
+	// Older cached block_exe documents may contain Exe rules with no Appx
+	// collection. Synthesize the Appx baseline so apply (and offline
+	// scheduled/quota auto-unblock) still succeeds and Event 8027 is avoided.
+	if paired, perr := pairAppxWithExe(doc, exePol, appxPol); perr != nil {
+		return []elementError{{Element: "applocker", Err: perr}}
+	} else {
+		doc = paired
+	}
+	exePol, appxPol, err = ExtractAppLockerPolicies(doc.Machine)
+	if err != nil {
+		return []elementError{{Element: "applocker", Err: err}}
+	}
+	if err := ValidateAppLockerPair(exePol, appxPol); err != nil {
+		return []elementError{{Element: "applocker", Err: err}}
+	}
 	prevExe := ExtractExePolicyFromOwned(man.machineOwned())
-	needAppLocker := !EmptyExePolicy(exePol) || OwnedSrpV2(man.machineOwned()) || !EmptyExePolicy(prevExe)
+	prevAppx := ExtractAppxPolicyFromOwned(man.machineOwned())
+	needAppLocker := !EmptyAppLocker(exePol, appxPol) || OwnedSrpV2(man.machineOwned()) || !EmptyAppLocker(prevExe, prevAppx)
 
 	var errs []elementError
 	machineEntries, err := instructions(doc.Machine)
@@ -87,7 +107,7 @@ func (l *Loop) applyDocument(ctx context.Context, version int32, doc policy.Docu
 	}
 
 	if needAppLocker && len(errs) == 0 {
-		if err := l.applyAppLockerExe(ctx, exePol, prevExe); err != nil {
+		if err := l.applyAppLocker(ctx, exePol, appxPol, prevExe, prevAppx); err != nil {
 			errs = append(errs, elementError{Element: "applocker", Err: err})
 		}
 	}
@@ -109,27 +129,27 @@ func (l *Loop) applyDocument(ctx context.Context, version int32, doc policy.Docu
 	return nil
 }
 
-func (l *Loop) applyAppLockerExe(ctx context.Context, desired, previous ExePolicy) error {
+func (l *Loop) applyAppLocker(ctx context.Context, desiredExe, desiredAppx, previousExe, previousAppx ExePolicy) error {
 	h := l.host()
 	if err := h.EnsureAppIDRunning(ctx); err != nil {
 		return err
 	}
 	existing, err := h.GetAppLockerPolicyXML(ctx)
 	if err != nil {
-		if !EmptyExePolicy(previous) {
+		if !EmptyAppLocker(previousExe, previousAppx) {
 			return fmt.Errorf("Get-AppLockerPolicy: %w", err)
 		}
 		// Empty local policy is fine on a clean machine.
 		existing = ""
 	}
-	xmlDoc, err := MergeAppLockerExeXML(existing, desired, OurExeRuleIDs(previous))
+	xmlDoc, err := MergeAppLockerXML(existing, desiredExe, desiredAppx, OurExeRuleIDs(previousExe), OurExeRuleIDs(previousAppx))
 	if err != nil {
 		return err
 	}
 	if err := h.SetAppLockerPolicyXML(ctx, xmlDoc); err != nil {
 		return err
 	}
-	if EmptyExePolicy(desired) {
+	if EmptyAppLocker(desiredExe, desiredAppx) {
 		// Teardown must flush AppIDSvc effective cache; clearing local store alone
 		// leaves denies in force (issue #62 / T-24). Flush is gpupdate /force plus
 		// policy conversion — not a Restart-Service of AppIDSvc (forbidden).
@@ -219,6 +239,32 @@ func instructions(in []policy.RegistryEntry) ([]gpreg.Entry, error) {
 		out = append(out, ent)
 	}
 	return out, nil
+}
+
+// pairAppxWithExe appends the catalog Appx baseline when Exe is configured
+// and the document has no Appx rules. Keeps upgraded agents compatible with
+// older Exe-only lastDoc / downloaded policies.
+func pairAppxWithExe(doc policy.Document, exe, appx ExePolicy) (policy.Document, error) {
+	if EmptyExePolicy(exe) || !EmptyExePolicy(appx) {
+		return doc, nil
+	}
+	mode := exe.Mode
+	if mode == "" && len(exe.Rules) > 0 {
+		mode = srpModeEnabled
+	}
+	if mode != srpModeEnabled && mode != srpModeAudit {
+		return doc, nil
+	}
+	enforcement := 1
+	if mode == srpModeAudit {
+		enforcement = 0
+	}
+	extra, err := policycatalog.AppxBaselineRegistryEntries(enforcement)
+	if err != nil {
+		return doc, err
+	}
+	doc.Machine = append(append([]policy.RegistryEntry(nil), doc.Machine...), extra...)
+	return doc, nil
 }
 
 func formatElementErrors(errs []elementError) string {
