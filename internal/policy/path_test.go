@@ -46,7 +46,7 @@ func TestPathMatches_AppLockerRecursiveWildcard(t *testing.T) {
 		{"direct_child", `C:\dir\app.exe`, `C:\dir\*`, true},
 		{"sibling_prefix", `C:\dir2\app.exe`, `C:\dir\*`, false},
 		{"prefix_no_sep", `C:\directory\app.exe`, `C:\dir\*`, false},
-		{"other_tree", `C:\other\dir\app.exe`, `C:\dir\*`, false},
+		{"unrelated_tree", `C:\elsewhere\dir\app.exe`, `C:\dir\*`, false},
 		{"empty_got", ``, `C:\dir\*`, false},
 		{"empty_pattern", `C:\dir\app.exe`, ``, false},
 		{"steam_style", `C:\Program Files (x86)\Steam\steamapps\common\GarrysMod\gmod_win64.exe`,
