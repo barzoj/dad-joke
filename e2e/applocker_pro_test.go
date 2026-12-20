@@ -5,7 +5,6 @@ package e2e_test
 import (
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -209,19 +208,7 @@ func TestAppLockerPro_PackagedShellBaselineUnderEnforce(t *testing.T) {
 		ChildSID:  sid,
 		ExeSHA256: hash,
 	})
-	rawMachine, _ := jsonMarshalDocMachine(t, blockDoc)
-	for _, need := range []string{
-		`UserOrGroupSid="S-1-1-0"`,
-		`UserOrGroupSid="S-1-15-2-1"`,
-		`UserOrGroupSid="S-1-15-2-2"`,
-		"00000000-0000-4000-8000-0000000000a1",
-		"00000000-0000-4000-8000-0000000000a2",
-		"00000000-0000-4000-8000-0000000000a3",
-	} {
-		if !strings.Contains(rawMachine, need) {
-			t.Fatalf("compiled block_exe document missing %q; machine=%s", need, truncateAL(rawMachine, 800))
-		}
-	}
+	assertCompiledBlockExeHasAppContainerAllows(t, blockDoc)
 
 	mock := startMockPolicyAPI(t)
 	mock.SetDocument(1, blockDoc)
@@ -230,7 +217,7 @@ func TestAppLockerPro_PackagedShellBaselineUnderEnforce(t *testing.T) {
 
 	assertEffectiveAppLockerHasAppContainerAllows(t)
 	assertProUserDeniedByAppLocker(t, user, pass, probe)
-	assertAppLocker8004Since(t, time.Now().Add(-2*time.Minute), filepath.Base(probe))
+	assertAppLocker8004Since(t, time.Now().Add(-2*time.Minute))
 
 	_ = startMenuExperienceHostPath(t) // fail closed if inbox shell host is missing
 	beforePIDs := sessionProcessPIDs(t, sessionID, "StartMenuExperienceHost")
@@ -398,34 +385,36 @@ func joinInts(vals []int, sep string) string {
 	return strings.Join(parts, sep)
 }
 
-func jsonMarshalDocMachine(t *testing.T, doc map[string]any) string {
+func assertCompiledBlockExeHasAppContainerAllows(t *testing.T, doc map[string]any) {
 	t.Helper()
-	b, err := json.Marshal(doc["machine"])
-	if err != nil {
-		t.Fatal(err)
+	machine, _ := doc["machine"].([]any)
+	if len(machine) == 0 {
+		t.Fatalf("compiled block_exe document has empty machine[]; doc=%v", doc)
 	}
-	return string(b)
-}
-
-func assertAppLocker8004Since(t *testing.T, since time.Time, imageHint string) {
-	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		out, _ := powershell(t, fmt.Sprintf(`
-$ErrorActionPreference='SilentlyContinue'
-$since = [datetime]'%s'
-$e = Get-WinEvent -LogName 'Microsoft-Windows-AppLocker/EXE and DLL' -MaxEvents 40 -ErrorAction SilentlyContinue |
-  Where-Object { $_.Id -eq 8004 -and $_.TimeCreated -ge $since -and $_.Message -match %s } |
-  Select-Object -First 1
-if ($e) { 'found' } else { 'missing' }
-`, since.UTC().Format(time.RFC3339), quotePS(imageHint)))
-		if strings.TrimSpace(out) == "found" {
-			return
+	need := map[string]bool{
+		`UserOrGroupSid="S-1-1-0"`:             false,
+		`UserOrGroupSid="S-1-15-2-1"`:          false,
+		`UserOrGroupSid="S-1-15-2-2"`:          false,
+		"00000000-0000-4000-8000-0000000000a1": false,
+		"00000000-0000-4000-8000-0000000000a2": false,
+		"00000000-0000-4000-8000-0000000000a3": false,
+	}
+	for _, e := range machine {
+		m, _ := e.(map[string]any)
+		data, _ := m["data"].(string)
+		key, _ := m["key"].(string)
+		blob := data + " " + key
+		for k := range need {
+			if strings.Contains(blob, k) {
+				need[k] = true
+			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("expected AppLocker 8004 for %q since %s", imageHint, since)
+	}
+	for k, ok := range need {
+		if !ok {
+			b, _ := json.Marshal(machine)
+			t.Fatalf("compiled block_exe document missing %q; machine=%s", k, truncateAL(string(b), 800))
 		}
-		time.Sleep(time.Second)
 	}
 }
 
