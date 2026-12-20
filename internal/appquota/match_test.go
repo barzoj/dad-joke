@@ -36,6 +36,14 @@ func TestMatchRule_HashPublisherPath(t *testing.T) {
 	if !MatchRule(obs, policy.AppLockerRule{Path: `C:\Games\*`}) {
 		t.Fatal("path wildcard")
 	}
+	if !MatchRule(Observation{Path: `C:\Games\Steam\common\GarrysMod\gmod.exe`, FgSeconds: 1},
+		policy.AppLockerRule{Path: `C:\Games\*`}) {
+		t.Fatal("path wildcard must match nested subdirectory (AppLocker recursive *)")
+	}
+	if MatchRule(Observation{Path: `C:\Games2\game.exe`, FgSeconds: 1},
+		policy.AppLockerRule{Path: `C:\Games\*`}) {
+		t.Fatal("sibling prefix path must not match")
+	}
 	if MatchRule(obs, policy.AppLockerRule{Path: `C:\Other\*`}) {
 		t.Fatal("path miss")
 	}

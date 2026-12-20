@@ -622,6 +622,59 @@ func TestRuleMatchesProcess_HashAndPath(t *testing.T) {
 	_ = filepath.Base(path)
 }
 
+func TestRuleMatchesProcess_PathWildcardNested(t *testing.T) {
+	t.Parallel()
+	host := newFakeHost()
+	nested := `C:\Program Files\Games\Steam\common\GarrysMod\gmod.exe`
+	sibling := `C:\Program Files\Games2\gmod.exe`
+	prefix := `C:\Program Files\GamesExtra\gmod.exe`
+	rule := policy.AppLockerRule{Path: `C:\Program Files\Games\*`}
+
+	if !ruleMatchesProcess(host, HostProcess{Path: nested}, rule) {
+		t.Fatal("C:\\dir\\* must match nested subdirectory (AppLocker recursive *)")
+	}
+	if !ruleMatchesProcess(host, HostProcess{Path: strings.ToLower(nested)}, rule) {
+		t.Fatal("path wildcard match must be case-insensitive")
+	}
+	if !processMayMatchRules(nested, []policy.AppLockerRule{rule}) {
+		t.Fatal("prefilter must accept nested path under wildcard rule")
+	}
+	if ruleMatchesProcess(host, HostProcess{Path: sibling}, rule) {
+		t.Fatal("sibling tree C:\\dir2 must not match C:\\dir\\*")
+	}
+	if processMayMatchRules(sibling, []policy.AppLockerRule{rule}) {
+		t.Fatal("prefilter must reject sibling prefix path")
+	}
+	if ruleMatchesProcess(host, HostProcess{Path: prefix}, rule) {
+		t.Fatal("path prefix without separator boundary must not match")
+	}
+	deeper := `C:\Program Files\Games\a\b\c\d\app.exe`
+	if !ruleMatchesProcess(host, HostProcess{Path: deeper}, rule) {
+		t.Fatal("wildcard must match arbitrarily deep nesting")
+	}
+}
+
+func TestRuleMatchesProcess_PathBasenameFallback(t *testing.T) {
+	t.Parallel()
+	host := newFakeHost()
+	rule := policy.AppLockerRule{Path: `C:\Program Files\Games\probe.exe`}
+	if !ruleMatchesProcess(host, HostProcess{Path: `probe.exe`}, rule) {
+		t.Fatal("basename-only enumeration must still match an exact path rule")
+	}
+	if !processMayMatchRules(`probe.exe`, []policy.AppLockerRule{rule}) {
+		t.Fatal("prefilter must keep basename-only image for exact path rule")
+	}
+	if ruleMatchesProcess(host, HostProcess{Path: `C:\Program Files\Other\probe.exe`}, rule) {
+		t.Fatal("full path with same basename in another directory must not match")
+	}
+	if processPathMatchesRule(`gmod.exe`, `C:\Program Files\Games\*`) {
+		t.Fatal("basename-only image must not match a directory wildcard without a full path")
+	}
+	if processPathMatchesRule(`C:\Program Files\Other\game.exe`, `game.exe`) {
+		t.Fatal("bare path rule must not match a full image path by basename alone")
+	}
+}
+
 func TestRuleMatchesProcess_PublisherBinaryName(t *testing.T) {
 	t.Parallel()
 	host := newFakeHost()

@@ -744,7 +744,8 @@ func processMayMatchRules(path string, rules []policy.AppLockerRule) bool {
 	base := winImageBase(path)
 	for _, r := range rules {
 		if rp := strings.TrimSpace(r.Path); rp != "" {
-			if pathsEqualFold(path, rp) {
+			// AppLocker-style recursive `*` (not filepath.Match / exact equality).
+			if processPathMatchesRule(path, rp) {
 				return true
 			}
 		}
@@ -789,7 +790,9 @@ func ruleMatchesProcessCached(h Host, rt *scheduledRuntime, p HostProcess, r pol
 		return false
 	}
 	if rp := strings.TrimSpace(r.Path); rp != "" {
-		if pathsEqualFold(path, rp) {
+		// Match AppLocker FilePathCondition / server usage accounting:
+		// `C:\dir\*` covers nested subdirectories (not exact equality).
+		if processPathMatchesRule(path, rp) {
 			return true
 		}
 	}
@@ -896,15 +899,25 @@ func cachedFilePublisher(h Host, rt *scheduledRuntime, path string) (string, err
 	return pub, nil
 }
 
-func pathsEqualFold(a, b string) bool {
-	a = winCleanPath(a)
-	b = winCleanPath(b)
-	if strings.EqualFold(a, b) {
+// processPathMatchesRule applies AppLocker-style PathMatches, then the
+// historical basename fallback when process enumeration only yielded an
+// image name (QueryFullProcessImageName unavailable). Basename fallback is
+// agent-only: server usage accounting must not treat a bare exe name as a
+// directory wildcard hit.
+func processPathMatchesRule(processPath, rulePath string) bool {
+	if policy.PathMatches(processPath, rulePath) {
 		return true
 	}
-	// Basename fallback when enumeration only yielded an image name.
-	ab, bb := winImageBase(a), winImageBase(b)
-	return strings.EqualFold(ab, bb) && (strings.EqualFold(a, ab) || strings.EqualFold(b, bb))
+	got := winCleanPath(strings.TrimSpace(processPath))
+	want := winCleanPath(strings.TrimSpace(rulePath))
+	if got == "" || want == "" {
+		return false
+	}
+	// Only when the process image is basename-only. A full path must match
+	// the rule via PathMatches so a bare rule like "game.exe" cannot kill
+	// unrelated same-named binaries whose directory is known.
+	gb, wb := winImageBase(got), winImageBase(want)
+	return strings.EqualFold(got, gb) && strings.EqualFold(gb, wb)
 }
 
 func winCleanPath(p string) string {
