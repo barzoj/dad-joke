@@ -119,6 +119,122 @@ func TestDailyQuota_ActiveBlockedDateAppliesConfirmKills(t *testing.T) {
 	}
 }
 
+func TestDailyQuota_PathWildcardNestedTerminates(t *testing.T) {
+	t.Parallel()
+	// Path-only rule (no sha256): termination must use AppLocker recursive `*`
+	// matching. Exact equality / filepath.Match would miss nested images.
+	dir := t.TempDir()
+	host := newFakeHost()
+	host.processSID = "S-1-5-18"
+	nested := `C:\Program Files\Games\Steam\common\GarrysMod\gmod.exe`
+	sibling := `C:\Program Files\Games2\gmod.exe`
+	pattern := `C:\Program Files\Games\*`
+	host.appLockerXML = scheduledXMLWithPath(pattern)
+	host.procs = []HostProcess{
+		{PID: 7001, SessionID: 2, OwnerSID: testChildSID, Path: nested},
+		{PID: 7002, SessionID: 2, OwnerSID: testChildSID, Path: sibling},
+		{PID: 7003, SessionID: 3, OwnerSID: "S-1-5-21-9-9-9-1001", Path: nested},
+		{PID: 7004, SessionID: 0, OwnerSID: testChildSID, Path: nested},
+	}
+	cfg := testCfg()
+	loop := &Loop{
+		Host:   host,
+		Paths:  Paths{DataDir: dir},
+		Queue:  &fakeQueue{},
+		Config: &cfg,
+		Zone:   func() (string, int32) { return "UTC", 0 },
+		Now: func() time.Time {
+			return time.Date(2026, time.March, 2, 15, 0, 0, 0, time.FixedZone("test", 0))
+		},
+		Log: NopLogger{},
+	}
+	doc := policy.Document{
+		DailyAppQuotas: []policy.DailyAppQuota{{
+			SID:         testChildSID,
+			Rules:       []policy.AppLockerRule{{Path: pattern}},
+			WarnMinutes: 10,
+			BlockedDate: "2026-03-02",
+		}},
+	}
+	loop.markScheduledRulesApplied(loop.now().Add(-time.Second))
+	if err := callScheduledEdges(t, loop, doc); err != nil {
+		t.Fatal(err)
+	}
+	host.mu.Lock()
+	terminated := append([]uint32(nil), host.terminated...)
+	host.mu.Unlock()
+	if len(terminated) != 1 || terminated[0] != 7001 {
+		t.Fatalf("terminated=%v want [7001] (nested under wildcard only)", terminated)
+	}
+}
+
+func TestDailyQuota_SameDayReapplyAfterRemovalKills(t *testing.T) {
+	t.Parallel()
+	// Reproduce: enforced once, briefly removed (process starts), re-assigned
+	// same blocked_date. Terminate must run again — no "already killed for
+	// blocked_date" cache may skip a still-running match.
+	host := newFakeHost()
+	host.processSID = "S-1-5-18"
+	host.appIDAlreadyRunning = true
+	pattern := `C:\Program Files\Games\*`
+	nested := `C:\Program Files\Games\Steam\common\GarrysMod\gmod.exe`
+	host.appLockerXML = scheduledXMLWithPath(pattern)
+
+	blocked := dailyQuotaPathPolicyDoc(t, pattern, "2026-03-02")
+	api := &fakeAPI{body: policyBody(1, blocked)}
+	l, q := testLoop(t, host, api)
+	l.EnforceConfirmTimeout = 1500 * time.Millisecond
+	l.EnforceConfirmPoll = 15 * time.Millisecond
+	l.Now = func() time.Time {
+		return time.Date(2026, time.March, 2, 15, 0, 0, 0, time.UTC)
+	}
+
+	host.procs = []HostProcess{{
+		PID: 8101, SessionID: 2, OwnerSID: testChildSID, Path: nested,
+	}}
+	l.desired.Store(1)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	host.mu.Lock()
+	first := append([]uint32(nil), host.terminated...)
+	host.terminated = nil
+	host.mu.Unlock()
+	if len(first) != 1 || first[0] != 8101 {
+		t.Fatalf("first enforce terminated=%v want [8101]", first)
+	}
+	if !q.hasTitleContaining("daily_quota terminate pid=8101") {
+		t.Fatal("expected first daily_quota terminate fact")
+	}
+
+	// Temporary removal while a new matching process starts.
+	api.body = policyBody(2, emptyPolicyDoc())
+	l.desired.Store(2)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	host.procs = []HostProcess{{
+		PID: 8102, SessionID: 2, OwnerSID: testChildSID, Path: nested,
+	}}
+	host.appLockerXML = scheduledXMLWithPath(pattern)
+
+	// Re-assign same blocked_date today.
+	api.body = policyBody(3, blocked)
+	l.desired.Store(3)
+	if err := l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	host.mu.Lock()
+	second := append([]uint32(nil), host.terminated...)
+	host.mu.Unlock()
+	if len(second) != 1 || second[0] != 8102 {
+		t.Fatalf("same-day re-apply terminated=%v want [8102]", second)
+	}
+	if !q.hasTitleContaining("daily_quota terminate pid=8102") {
+		t.Fatal("expected re-apply daily_quota terminate fact")
+	}
+}
+
 func TestDailyQuota_YesterdayBlockedDateOfflineRemoves(t *testing.T) {
 	t.Parallel()
 	hash := "0x" + strings.Repeat("ab", 32)
@@ -680,4 +796,27 @@ func dailyQuotaPolicyDoc(t *testing.T, hash, blockedDate, warnDate string) map[s
 		"daily_app_quotas": []any{q},
 	}
 	return doc
+}
+
+func dailyQuotaPathPolicyDoc(t *testing.T, pathPattern, blockedDate string) map[string]any {
+	t.Helper()
+	doc := emptyPolicyDoc()
+	q := map[string]any{
+		"sid": testChildSID,
+		"rules": []any{
+			map[string]any{"path": pathPattern},
+		},
+		"warn_minutes": 10,
+	}
+	if blockedDate != "" {
+		q["blocked_date"] = blockedDate
+	}
+	doc["extras"] = map[string]any{
+		"daily_app_quotas": []any{q},
+	}
+	return doc
+}
+
+func scheduledXMLWithPath(pathPattern string) string {
+	return `<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode="Enabled"><FilePathRule Id="{x}" Name="deny" UserOrGroupSid="S-1-1-0" Action="Deny"><Conditions><FilePathCondition Path="` + pathPattern + `" /></Conditions></FilePathRule></RuleCollection></AppLockerPolicy>`
 }

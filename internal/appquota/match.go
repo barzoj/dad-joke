@@ -71,7 +71,7 @@ func MatchRule(o Observation, r policy.AppLockerRule) bool {
 	if !hasHash && !hasPub && !hasPath {
 		return false
 	}
-	if hasPath && pathMatches(o.Path, r.Path) {
+	if hasPath && policy.PathMatches(o.Path, r.Path) {
 		return true
 	}
 	if src := strings.TrimSpace(r.SourceFileName); src != "" && (hasHash || hasPub) {
@@ -131,52 +131,3 @@ func basename(p string) string {
 	return p
 }
 
-// pathMatches implements AppLocker-style path matching with `*` wildcards
-// (case-insensitive). Exact equal-fold also matches.
-func pathMatches(got, pattern string) bool {
-	got = normalizeWinPath(got)
-	pattern = normalizeWinPath(pattern)
-	if got == "" || pattern == "" {
-		return false
-	}
-	if strings.EqualFold(got, pattern) {
-		return true
-	}
-	return matchWildcard(strings.ToLower(got), strings.ToLower(pattern))
-}
-
-func normalizeWinPath(p string) string {
-	p = strings.TrimSpace(p)
-	p = strings.ReplaceAll(p, "/", `\`)
-	return p
-}
-
-func matchWildcard(s, pattern string) bool {
-	// Simple `*` glob: split on *, require sequential containment.
-	parts := strings.Split(pattern, "*")
-	if len(parts) == 1 {
-		return s == pattern
-	}
-	if !strings.HasPrefix(pattern, "*") && !strings.HasPrefix(s, parts[0]) {
-		return false
-	}
-	if parts[0] != "" {
-		s = s[len(parts[0]):]
-	}
-	for i := 1; i < len(parts)-1; i++ {
-		p := parts[i]
-		if p == "" {
-			continue
-		}
-		idx := strings.Index(s, p)
-		if idx < 0 {
-			return false
-		}
-		s = s[idx+len(p):]
-	}
-	last := parts[len(parts)-1]
-	if last == "" {
-		return true
-	}
-	return strings.HasSuffix(s, last)
-}

@@ -376,6 +376,30 @@ func probeExeDir() string {
 	return `C:\Program Files\DadJokeE2E`
 }
 
+// prepareNestedProbeExe copies ping.exe under a nested Program Files path so
+// path rules like `C:\Program Files\DadJokeE2E\games\*` can exercise recursive
+// AppLocker-style matching against a subdirectory image.
+func prepareNestedProbeExe(t *testing.T) (exePath, pathPattern string) {
+	t.Helper()
+	root := probeExeDir()
+	dir := filepath.Join(root, "games", "nested")
+	exePath = filepath.Join(dir, "probe.exe")
+	pathPattern = root + `\games\*`
+	mustPowershell(t, fmt.Sprintf(`
+$ErrorActionPreference='Stop'
+New-Item -ItemType Directory -Force -Path %s | Out-Null
+Copy-Item -Force -Path $env:WINDIR\System32\ping.exe -Destination %s
+`, quotePS(dir), quotePS(exePath)))
+	t.Cleanup(func() {
+		_, _ = powershell(t, fmt.Sprintf(`
+$ErrorActionPreference='SilentlyContinue'
+Get-Process | Where-Object { $_.Path -eq %s } | Stop-Process -Force
+Remove-Item -LiteralPath %s -Recurse -Force
+`, quotePS(exePath), quotePS(root)))
+	})
+	return exePath, pathPattern
+}
+
 // prepareProbeExe copies ping.exe under Program Files (not user-writable) and
 // returns a FileHashRule Deny XML built by New-AppLockerPolicy so the hash
 // encoding matches what AppIDSvc expects.

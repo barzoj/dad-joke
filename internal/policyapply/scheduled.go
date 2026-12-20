@@ -744,7 +744,8 @@ func processMayMatchRules(path string, rules []policy.AppLockerRule) bool {
 	base := winImageBase(path)
 	for _, r := range rules {
 		if rp := strings.TrimSpace(r.Path); rp != "" {
-			if pathsEqualFold(path, rp) {
+			// AppLocker-style recursive `*` (not filepath.Match / exact equality).
+			if policy.PathMatches(path, rp) {
 				return true
 			}
 		}
@@ -789,7 +790,9 @@ func ruleMatchesProcessCached(h Host, rt *scheduledRuntime, p HostProcess, r pol
 		return false
 	}
 	if rp := strings.TrimSpace(r.Path); rp != "" {
-		if pathsEqualFold(path, rp) {
+		// Match AppLocker FilePathCondition / server usage accounting:
+		// `C:\dir\*` covers nested subdirectories (not exact equality).
+		if policy.PathMatches(path, rp) {
 			return true
 		}
 	}
@@ -894,17 +897,6 @@ func cachedFilePublisher(h Host, rt *scheduledRuntime, path string) (string, err
 	rt.identCache[key] = ent
 	rt.mu.Unlock()
 	return pub, nil
-}
-
-func pathsEqualFold(a, b string) bool {
-	a = winCleanPath(a)
-	b = winCleanPath(b)
-	if strings.EqualFold(a, b) {
-		return true
-	}
-	// Basename fallback when enumeration only yielded an image name.
-	ab, bb := winImageBase(a), winImageBase(b)
-	return strings.EqualFold(ab, bb) && (strings.EqualFold(a, ab) || strings.EqualFold(b, bb))
 }
 
 func winCleanPath(p string) string {

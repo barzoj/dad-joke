@@ -21,6 +21,8 @@ import (
 //	$env:DAD_JOKE_BIN='C:\path\to\dad-joke.exe'
 //	go test -v -count=1 -tags=e2e -timeout 45m ./e2e -run 'TestDailyQuotaPro_'
 //
+// Includes path-only nested wildcard terminate + same-day re-apply
+// (TestDailyQuotaPro_WildcardNestedPathKillAndSameDayReapply).
 // These tests were NOT executed in this cloud agent environment (no local
 // Windows 11 Pro workstation). Maintainers run them on Pro after CI is green.
 func TestDailyQuotaPro_WarnKillBlockThenAllowUnrelated(t *testing.T) {
@@ -462,6 +464,91 @@ func TestDailyQuotaPro_CoexistsWithScheduledBlock(t *testing.T) {
 	t.Log("lifting scheduled_app_blocks kept daily quota enforced")
 }
 
+func TestDailyQuotaPro_WildcardNestedPathKillAndSameDayReapply(t *testing.T) {
+	win11ProInteractive(t)
+	_, sid, sessionID := requireActiveConsoleUser(t)
+	if sessionID == 0 {
+		t.Fatal("console session id must be non-zero")
+	}
+
+	backupLocalGPO(t)
+	backupAppLocker(t)
+	t.Cleanup(func() {
+		killProbeLeftovers(t)
+		clearAppLockerE2E(t)
+	})
+
+	// Path-only rule under a nested subdirectory — must not rely on sha256
+	// (hash matching would hide a broken path matcher).
+	probe, pathPattern := prepareNestedProbeExe(t)
+	today := time.Now().Format("2006-01-02")
+	unrelated := `C:\Windows\System32\hostname.exe`
+
+	mock := startMockPolicyAPI(t)
+	t.Cleanup(func() {
+		if t.Failed() {
+			dumpDailyQuotaDiagnostics(t, mock)
+		}
+	})
+	mock.SetDocument(1, e2eEmptyDoc())
+	installPolicyAgent(t, mock)
+	mock.waitApplied(t, 1, 180*time.Second)
+
+	pid, err := e2eLaunchInSessionAsync(t, sessionID, probe, []string{"-n", "600", "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("nested probe launch: %v", err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if !processAlive(t, pid) {
+		t.Fatal("nested probe exited before quota apply")
+	}
+	if got := processImagePath(t, pid); !strings.EqualFold(got, probe) {
+		t.Fatalf("probe path=%q want nested %q", got, probe)
+	}
+
+	mock.SetDocument(2, dailyQuotaPathDoc(sid, pathPattern, today))
+	blockAt := time.Now()
+	mock.waitApplied(t, 2, 180*time.Second)
+	waitDailyQuotaTerminateFactForPID(t, mock, pid, 90*time.Second)
+	deadline := time.Now().Add(90 * time.Second)
+	for processAlive(t, pid) {
+		if time.Now().After(deadline) {
+			t.Fatalf("nested probe under %s still alive after path-wildcard daily_quota (pid=%d)", pathPattern, pid)
+		}
+		time.Sleep(time.Second)
+	}
+	assertConsoleSessionDeniedExe(t, sessionID, probe, blockAt)
+	assertConsoleSessionAllowedExe(t, sessionID, unrelated)
+
+	// Same-day re-application: remove quota, start nested process again, re-stamp.
+	mock.SetDocument(3, e2eEmptyDoc())
+	mock.waitApplied(t, 3, 180*time.Second)
+	assertConsoleSessionAllowedExe(t, sessionID, probe)
+
+	pid2, err := e2eLaunchInSessionAsync(t, sessionID, probe, []string{"-n", "600", "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("relaunch nested probe after temporary removal: %v", err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if !processAlive(t, pid2) {
+		t.Fatal("nested probe exited before same-day re-apply")
+	}
+
+	mock.SetDocument(4, dailyQuotaPathDoc(sid, pathPattern, today))
+	reapplyAt := time.Now()
+	mock.waitApplied(t, 4, 180*time.Second)
+	waitDailyQuotaTerminateFactForPID(t, mock, pid2, 90*time.Second)
+	deadline = time.Now().Add(90 * time.Second)
+	for processAlive(t, pid2) {
+		if time.Now().After(deadline) {
+			t.Fatalf("nested probe still alive after same-day re-apply (pid=%d)", pid2)
+		}
+		time.Sleep(time.Second)
+	}
+	assertConsoleSessionDeniedExe(t, sessionID, probe, reapplyAt)
+	assertConsoleSessionAllowedExe(t, sessionID, unrelated)
+}
+
 func TestDailyQuotaPro_CleanTeardown(t *testing.T) {
 	win11ProInteractive(t)
 	_, sid, sessionID := requireActiveConsoleUser(t)
@@ -523,6 +610,26 @@ func dailyQuotaDoc(sid, hash, probe, blockedDate, warnDate string) map[string]an
 	}
 	if warnDate != "" {
 		q["warn_date"] = warnDate
+	}
+	doc["extras"] = map[string]any{
+		"daily_app_quotas": []any{q},
+	}
+	return doc
+}
+
+// dailyQuotaPathDoc is path-only (no sha256) so Pro E2E asserts recursive
+// wildcard path termination rather than falling through to hash identity.
+func dailyQuotaPathDoc(sid, pathPattern, blockedDate string) map[string]any {
+	doc := e2eEmptyDoc()
+	q := map[string]any{
+		"sid": sid,
+		"rules": []any{
+			map[string]any{"path": pathPattern},
+		},
+		"warn_minutes": 10,
+	}
+	if blockedDate != "" {
+		q["blocked_date"] = blockedDate
 	}
 	doc["extras"] = map[string]any{
 		"daily_app_quotas": []any{q},
