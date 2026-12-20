@@ -913,8 +913,11 @@ func processPathMatchesRule(processPath, rulePath string) bool {
 	if got == "" || want == "" {
 		return false
 	}
+	// Only when the process image is basename-only. A full path must match
+	// the rule via PathMatches so a bare rule like "game.exe" cannot kill
+	// unrelated same-named binaries whose directory is known.
 	gb, wb := winImageBase(got), winImageBase(want)
-	return strings.EqualFold(gb, wb) && (strings.EqualFold(got, gb) || strings.EqualFold(want, wb))
+	return strings.EqualFold(got, gb) && strings.EqualFold(gb, wb)
 }
 
 func winCleanPath(p string) string {

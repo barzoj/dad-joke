@@ -670,6 +670,9 @@ func TestRuleMatchesProcess_PathBasenameFallback(t *testing.T) {
 	if processPathMatchesRule(`gmod.exe`, `C:\Program Files\Games\*`) {
 		t.Fatal("basename-only image must not match a directory wildcard without a full path")
 	}
+	if processPathMatchesRule(`C:\Program Files\Other\game.exe`, `game.exe`) {
+		t.Fatal("bare path rule must not match a full image path by basename alone")
+	}
 }
 
 func TestRuleMatchesProcess_PublisherBinaryName(t *testing.T) {
